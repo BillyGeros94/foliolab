@@ -1,0 +1,40 @@
+# What git must never track, from the first commit on: anything committed once, even locally,
+# is pushed later with the history. Check before every push: git status, then git ls-files.
+
+# ---- private: our working record and the reviewed rules (kept on the private Hugging Face dataset, D54)
+# No documentation is tracked yet: every .md file (README included) and docs/ stay local until we
+# choose what to publish; then add an exception here, e.g.  !README.md
+*.md
+docs/
+.claude/
+reference/
+
+# ---- data (downloaded and built; on the private Hugging Face dataset, D54)
+data/
+*.duckdb
+*.duckdb.wal
+*.parquet
+*.tmp
+
+# ---- secrets: keys and tokens only in .env (local) or GitHub secrets, never in a file git tracks
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+*.pem
+*.key
+
+# ---- python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# ---- logs and editor / system files
+*.log
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store

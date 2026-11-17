@@ -1,0 +1,288 @@
+"""Download, extract and verify the annual reports of every European company in the
+universe (data/reference/universe.csv), largest first.
+
+Per LEI:
+  1. list its filings (cached in data/raw/esef_index/<LEI>.json),
+  2. pick the fiscal year-end month: the only month it files in, else Yahoo's
+     lastFiscalYearEnd, else December (recorded as 'fy_month_source'),
+  3. keep one annual report per year-end from FY2020 (choose_annual: English, home country, latest),
+  4. download the JSON, extract all numeric facts to Parquet, verify, delete the JSON (D22),
+  5. check the report really is annual: a ~12-month ProfitLoss or Revenue ending on its date.
+Every report gets a manifest row immediately (data/processed/esef_manifest.csv), so the run
+can stop and resume at any point. A filing already in the manifest (by fxo_id) is never
+fetched again.
+
+Second pass (--second-pass), after review_esef_reports: every company with no annual report
+yet - deferred ones (Yahoo data arrived later), failed ones, and those whose chosen month gave
+no annual report (Gimv: March year-end) - tries each month it files in, most frequent first,
+until one gives annual reports.
+
+Gap fill (--fill-gaps), after the second pass and review_esef_reports: a company-year with no
+annual report although the company files around then. Two causes found on 2026-11-15:
+52/53-week years ending in early January (Ahold FY2021 ends 2 Jan 2022: "month 1") and
+metadata dates that are the publication date (Unilever "2023-02-09", Tenaris "2024-04-30").
+Every filing from 10 days before to 200 days after the expected year end is fetched (one per
+date, English / home country / latest first); review_esef_reports then finds its true period
+end or marks it not annual. These files are named with the filing id, so a second filing with
+the same metadata date never reuses the first one's file.
+
+Run from the repo root:  python -m pipeline.fetch_esef_universe [--second-pass | --fill-gaps]
+"""
+
+import argparse
+import csv
+import json
+from collections import Counter
+import logging
+import sys
+import time
+from datetime import date
+from pathlib import Path
+
+import pandas as pd
+
+from pipeline import logs, paths
+from pipeline.esef_dims import own_statements
+
+from pipeline.extract_esef import PROCESSED, extract
+from pipeline.hints import Session
+from pipeline.http import download, get_json, make_session
+from pipeline.yahoo_files import read_yahoo
+
+BASE = "https://filings.xbrl.org"
+UNIVERSE = paths.UNIVERSE
+INDEX_DIR = paths.ESEF_INDEX
+RAW_DIR = paths.RAW_ESEF
+YAHOO_DIR = paths.YAHOO_INFO
+MANIFEST = paths.ESEF_MANIFEST
+FIRST_PERIOD = "2020-01-01"
+PAUSE_SECONDS = 1.5
+MANIFEST_COLS = ["yf_ticker", "lei", "country", "period_end", "fxo_id", "filing_country", "date_added", "json_url",
+                 "fy_month", "fy_month_source", "facts", "facts_nondimensional", "json_mb", "parquet_kb",
+                 "annual_check", "file", "status", "error"]
+
+log = logging.getLogger("fetch_esef_universe")
+
+
+def choose_annual(filings: list[dict], fy_end_month: int, home_country: str) -> list[dict]:
+    """One annual filing per period end. Preference: has JSON, English version,
+    filed in the home country, then the most recently added (a correction)."""
+    rows = [f for f in filings if f["json_url"] and f["period_end"] and int(f["period_end"][5:7]) == fy_end_month]
+    def rank(f):
+        name = f["json_url"].rsplit("/", 1)[-1]
+        return ("-en" in name, f["country"] == home_country, f["date_added"])
+    best = {}
+    for f in rows:
+        if f["period_end"] not in best or rank(f) > rank(best[f["period_end"]]):
+            best[f["period_end"]] = f
+    return [best[k] for k in sorted(best)]
+
+
+def list_filings_cached(session: Session, lei: str) -> list[dict]:
+    path = INDEX_DIR / f"{lei}.json"
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    out, page = [], 1
+    while True:
+        d = get_json(session, f"{BASE}/api/entities/{lei}/filings?page%5Bsize%5D=100&page%5Bnumber%5D={page}")
+        if d is None:
+            break
+        for f in d["data"]:
+            a = f["attributes"]
+            out.append({"lei": lei, "fxo_id": a["fxo_id"], "period_end": a["period_end"], "country": a["country"],
+                        "date_added": a["date_added"], "json_url": a["json_url"], "sha256": a.get("sha256")})
+        if len(d["data"]) < 100:
+            break
+        page += 1
+        time.sleep(PAUSE_SECONDS)
+    INDEX_DIR.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(out), encoding="utf-8")
+    time.sleep(PAUSE_SECONDS)
+    return out
+
+
+def fiscal_month(filings: list[dict], ticker: str) -> tuple[int, str]:
+    months = {int(f["period_end"][5:7]) for f in filings if f["json_url"] and f["period_end"] and f["period_end"][:2] in ("19", "20")}
+    if len(months) == 1:
+        return months.pop(), "only_month_filed"
+    y = read_yahoo(YAHOO_DIR, ticker)
+    if y is None:
+        return 0, "deferred_no_yahoo_yet"          # several months filed and no Yahoo data yet: decide later
+    ts = y["info"].get("lastFiscalYearEnd")
+    if ts:
+        m = pd.Timestamp(ts, unit="s").month
+        if not months or m in months:
+            return m, "yahoo_lastFiscalYearEnd"
+    return 12, "default_december"
+
+
+def months_by_frequency(filings: list[dict]) -> list[int]:
+    c = Counter(int(f["period_end"][5:7]) for f in filings if f["json_url"] and f["period_end"] and f["period_end"][:2] in ("19", "20"))
+    return [m for m, _ in c.most_common()]
+
+
+def is_annual(parquet: Path, period_end: str, lei: str | None = None) -> bool:
+    df = own_statements(pd.read_parquet(parquet, columns=["concept", "period_type", "start", "end", "dimensions"]), lei)
+    end = date.fromisoformat(period_end)
+    d = df[(df.period_type == "duration") & (df.dimensions == "") & (df.end == end)
+           & df.concept.isin(["ifrs-full:ProfitLoss", "ifrs-full:Revenue", "ifrs-full:ProfitLossAttributableToOwnersOfParent"])]
+    days = (pd.to_datetime(d.end) - pd.to_datetime(d.start)).dt.days
+    return bool(days.between(350, 380).any())
+
+
+def done_filings() -> set:
+    """fxo_ids already extracted. (Not lei + period_end: review_esef_reports corrects period ends.)"""
+    if not MANIFEST.exists():
+        return set()
+    m = pd.read_csv(MANIFEST, dtype=str)
+    return set(m[m.status == "ok"].fxo_id)
+
+
+def append(row: dict) -> None:
+    """Append under the file's OWN header: review_esef_reports adds columns, and a row written
+    with a shorter column list would shift every value into the wrong column."""
+    new = not MANIFEST.exists()
+    MANIFEST.parent.mkdir(parents=True, exist_ok=True)
+    cols = MANIFEST_COLS
+    if not new:
+        with open(MANIFEST, encoding="utf-8") as fh:
+            cols = next(csv.reader(fh))
+    with open(MANIFEST, "a", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
+        if new:
+            w.writeheader()
+        w.writerow(row)
+
+
+def gap_candidates(annual_ends: list[date], filings: list[dict], done: set, first_year: int = 2020) -> list[tuple[date, dict]]:
+    """(expected year end, filing) for every year with no annual report within 10 days of its
+    expected end, and every unfetched filing dated -10..+200 days from that end."""
+    ends = pd.to_datetime(pd.Series(annual_ends))
+    month = int(ends.dt.month.mode().iloc[0])
+    fl = [f for f in filings if f["json_url"] and f["period_end"] and f["period_end"][:2] in ("19", "20")]
+    if not fl:
+        return []
+    first = min(pd.Timestamp(f["period_end"]) for f in fl)
+    last = max(pd.Timestamp(f["period_end"]) for f in fl)
+    out = []
+    for y in range(max(first_year, first.year - 1), last.year + 1):
+        exp = pd.Timestamp(year=y, month=month, day=1) + pd.offsets.MonthEnd(0)
+        if exp > last + pd.Timedelta(days=10) or ((ends - exp).dt.days.abs() <= 10).any():
+            continue
+        for f in fl:
+            if f["fxo_id"] not in done and -10 <= (pd.Timestamp(f["period_end"]) - exp).days <= 200:
+                out.append((exp.date(), f))
+    return out
+
+
+def process(session: Session, c: tuple, filings: list[dict], month: int, source: str, done: set,
+            chosen: list[dict] | None = None) -> int:
+    """Fetch, extract and check the annual reports of one company for one year-end month
+    (or the given filings: gap fill). Returns how many are annual."""
+    annual = 0
+    gap_fill = chosen is not None
+    if chosen is None:
+        chosen = [f for f in choose_annual(filings, month, c.country) if f["period_end"] >= FIRST_PERIOD]
+    for f in chosen:
+        if f["fxo_id"] in done:
+            continue
+        row = {"yf_ticker": c.yf_ticker, "lei": c.lei, "country": c.country, "period_end": f["period_end"],
+               "period_end_meta": f["period_end"], "fxo_id": f["fxo_id"], "filing_country": f["country"],
+               "date_added": f["date_added"], "json_url": f["json_url"], "fy_month": month, "fy_month_source": source}
+        stem = f"{f['period_end']}__{f['fxo_id']}" if gap_fill else f["period_end"]
+        raw = RAW_DIR / c.lei / f"{stem}.json"
+        out = PROCESSED / c.lei / f"{stem}.parquet"
+        try:
+            if not out.exists():
+                if not raw.exists():
+                    download(session, BASE + f["json_url"], raw)
+                    time.sleep(PAUSE_SECONDS)
+                row.update(extract(raw, out))
+                if not int(row.get("facts") or 0):
+                    # the site's own JSON can be a failed conversion: facts with no concept and
+                    # no value (Bluenord 2025, HAKI Safety 2024) - nothing to use, say so
+                    out.unlink(missing_ok=True)
+                    raise ValueError("no numeric facts in the site's JSON (conversion error on filings.xbrl.org)")
+            row["annual_check"] = "annual" if is_annual(out, f["period_end"], c.lei) else "NOT_ANNUAL"
+            row.update({"file": out.as_posix(), "status": "ok"})
+            annual += row["annual_check"] == "annual"
+            done.add(f["fxo_id"])
+        except Exception as e:
+            row.update({"status": "failed", "error": str(e)[:300]})
+            log.warning("%s %s: %s", c.yf_ticker, f["period_end"], e)
+        append(row)
+    return annual
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--second-pass", action="store_true", help="companies with no annual report yet: try every month")
+    ap.add_argument("--fill-gaps", action="store_true", help="years with no annual report: fetch filings near the year end")
+    args = ap.parse_args(argv)
+    if args.fill_gaps:
+        return fill_gaps()
+    logs.setup()
+    u = pd.read_csv(UNIVERSE).sort_values("market_cap_eur", ascending=False, na_position="last")
+    done = done_filings()
+    if args.second_pass:
+        m = pd.read_csv(MANIFEST, dtype=str)
+        have = set(m[(m.status == "ok") & (m.annual_check == "annual")].lei)
+        failed = set(m[(m.status == "failed") & ~m.fxo_id.isin(done)].lei)          # retried with today's extractor
+        u = u[~u.lei.isin(have) | u.lei.isin(failed)]
+        log.info("second pass: %d companies without an annual report or with a failed filing", len(u))
+    session = make_session()
+    for i, c in enumerate(u.itertuples(), 1):
+        try:
+            filings = list_filings_cached(session, c.lei)
+        except Exception as e:
+            log.warning("%s %s: listing failed: %s", c.yf_ticker, c.lei, e)
+            continue
+        month, source = fiscal_month(filings, c.yf_ticker)
+        if not args.second_pass:
+            if month == 0:
+                continue                                # second pass, once Yahoo's fiscal year end is known
+            process(session, c, filings, month, source, done)
+        else:
+            order = ([month] if month else []) + [x for x in months_by_frequency(filings) if x != month]
+            for k, mo in enumerate(order):
+                n = process(session, c, filings, mo, source if mo == month else f"second_pass_month_{k + 1}", done)
+                if n:
+                    log.info("%s: %d annual reports with year-end month %d", c.yf_ticker, n, mo)
+                    break
+            else:
+                log.info("%s: no annual report in any month %s", c.yf_ticker, order)
+        if i % 50 == 0:
+            log.info("%d/%d companies processed", i, len(u))
+    log.info("done: %d companies", len(u))
+    return 0
+
+
+def fill_gaps() -> int:
+    logs.setup()
+    u = pd.read_csv(UNIVERSE).set_index("lei")
+    m = pd.read_csv(MANIFEST, dtype=str)
+    done = set(m.fxo_id)                      # every filing tried once, ok or not
+    a = m[(m.status == "ok") & (m.annual_check == "annual")]
+    session, n = make_session(), 0
+    for lei, g in a.groupby("lei"):
+        if lei not in u.index:
+            continue
+        c = u.loc[lei]
+        c = pd.Series({**c.to_dict(), "lei": lei}).to_frame().T.itertuples().__next__()
+        filings = list_filings_cached(session, lei)
+        cands = gap_candidates([date.fromisoformat(x) for x in g.period_end], filings, done)
+        # one filing per metadata date: English, home country, latest
+        picked = {}
+        for _, f in cands:
+            for best in choose_annual([f2 for _, f2 in cands], int(f["period_end"][5:7]), c.country):
+                picked[best["fxo_id"]] = best
+        if picked:
+            k = process(session, c, filings, 0, "gap_fill", done, chosen=sorted(picked.values(), key=lambda f: f["period_end"]))
+            n += len(picked)
+            log.info("%s: %d filings fetched for missing years, %d annual by their own date", c.yf_ticker, len(picked), k)
+    log.info("done: %d gap filings; now run review_esef_reports", n)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

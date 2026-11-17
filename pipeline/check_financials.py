@@ -1,0 +1,85 @@
+"""Checks on the standard metrics (data/processed/financials.parquet).
+
+1. identity      total assets = total liabilities + temporary equity + total equity (reported, not derived),
+                 0.5%. When the filing's own 'total liabilities and equity' equals total assets, the gap is
+                 items under company-specific tags: warning if under 10% of assets, else error.
+2. eps_scale     basic EPS x weighted shares = net income within 5% (catches thousands-vs-units errors)
+   eps_implied   years without a share count: net income / EPS 20x off the company's other years
+   wrong_accounts  total assets 5x or more from Yahoo's: the year's figures from that report are errors (parent-only statements)
+                 (error); EPS 20x off Yahoo's EPS of the year only (warning: Yahoo adjusts for splits)
+3. vs_yahoo      revenue, net income, equity, cash, liabilities vs Yahoo's statements (latest values,
+                 period ends within 7 days, same currency): <=2% ok, 2-20% definition difference
+                 (warning), >20% error
+4. plausibility  assets > 0; |value| < 1e14 (errors); revenue < 0 and cash < 0 (net of overdrafts) are warnings
+
+Every warning gets an explanation (a rule, or reference/reviewed_warnings.csv) or stays open.
+Writes data/checks/financials_issues.csv and data/checks/financials_vs_yahoo.csv.
+Run from the repo root:  python -m pipeline.check_financials
+"""
+
+import argparse
+import sys
+
+import pandas as pd
+
+from pipeline import logs, paths
+# the checks, by topic; re-exported so `from pipeline.check_financials import X` works for all of them
+from pipeline.financial_checks.common import (BALANCE_METRICS, YAHOO, YAHOO_LINES, issue, log, yahoo_line)
+from pipeline.financial_checks.statements import (JUMP_METRICS, check_currency, check_identity, check_jumps,
+                                                  check_plausibility, check_scale_breaks, check_sign)
+from pipeline.financial_checks.eps import (check_eps_diluted, check_eps_implied, check_eps_scale,
+                                           consensus_shares)
+from pipeline.financial_checks.yahoo import (_shown_filing, check_wrong_accounts, compare_yahoo)
+from pipeline.financial_checks.reviews import (REVIEWED, SECTOR_TOP_LINES, VOLATILE, explain, row_value,
+                                               same_figure, stamp_reviews)
+from pipeline.safe_write import write_csv
+
+
+__all__ = [
+    'BALANCE_METRICS', 'JUMP_METRICS', 'REVIEWED', 'SECTOR_TOP_LINES', 'VOLATILE', 'YAHOO', 'YAHOO_LINES',
+    '_shown_filing', 'check_currency', 'check_eps_diluted', 'check_eps_implied', 'check_eps_scale',
+    'check_identity', 'check_jumps', 'check_plausibility', 'check_scale_breaks', 'check_sign',
+    'check_wrong_accounts', 'compare_yahoo', 'consensus_shares', 'explain', 'issue', 'log', 'row_value',
+    'same_figure', 'stamp_reviews', 'yahoo_line', 'FIN', 'OUT', 'OUT_Y', 'main',
+]
+
+
+FIN = paths.FINANCIALS
+OUT = paths.FINANCIALS_ISSUES
+OUT_Y = paths.FINANCIALS_VS_YAHOO
+
+
+def main(argv: list[str] | None = None) -> int:
+    logs.setup()
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--stamp-reviews", action="store_true",
+                    help="fill empty checked_value in reference/reviewed_warnings.csv with the current figure (D52), then check")
+    args = ap.parse_args(argv)
+    from pipeline.build_db import companies_frames
+    companies, _ = companies_frames()
+    w = pd.read_parquet(FIN)
+    w = w[w.company_id.isin(companies.company_id)]      # companies in reference/excluded_companies.csv are out
+    if args.stamp_reviews:
+        rv, n = stamp_reviews(pd.read_csv(REVIEWED, dtype=str), w)
+        write_csv(rv, REVIEWED, index=False)
+        log.info("reviews stamped with their figure: %d", n)
+    tickers = dict(zip(companies.company_id, companies.yf_ticker))
+    issues = check_identity(w) + check_eps_scale(w, tickers) + check_eps_implied(w, tickers) + check_eps_diluted(w, tickers) + check_sign(w) + check_currency(w) +         check_jumps(w) + check_scale_breaks(w) + check_plausibility(w) + check_wrong_accounts(w, tickers)
+    y = compare_yahoo(w, tickers)
+    y["band"] = pd.cut(y["diff"].abs(), [-1, 0.02, 0.20, float("inf")], labels=["ok", "definition", "error"])
+    for r in y[y.band == "error"].itertuples():
+        issues.append(issue("vs_yahoo", "warning", r.company_id, r.fiscal_year_end, r.metric,
+                            f"ours {r.ours:,.0f} vs Yahoo {r.yahoo:,.0f} ({r.diff:+.1%})"))
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    issues = explain(pd.DataFrame(issues, columns=["check", "severity", "company_id", "fiscal_year_end", "metric", "detail"]), w, y)
+    write_csv(issues, OUT, index=False)
+    warn = issues[issues.severity == "warning"]
+    log.info("warnings: %d explained, %d open (open ones need review)", warn.explanation.notna().sum(), warn.explanation.isna().sum())
+    write_csv(y, OUT_Y, index=False)
+    log.info("vs Yahoo by metric:\n%s", y.groupby(["metric", "band"], observed=True).size().unstack(fill_value=0).to_string())
+    log.info("issues: %s", issues.groupby(["check", "severity"]).size().to_dict() if len(issues) else {})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
