@@ -61,3 +61,27 @@ def test_any_twelve_month_figure_makes_it_annual():
 def test_fact_without_value_is_skipped():
     doc = {"facts": {"1": {"dimensions": {"concept": "x:Y", "entity": "e", "period": "2025-01-01T00:00:00", "unit": "iso4217:EUR"}}}}
     assert numeric_facts(doc).empty
+
+
+def test_rerun_changes_nothing_and_says_so(tmp_path, monkeypatch, caplog):
+    import logging
+    from pipeline import review_esef_reports as rv
+    f = facts(*year("ifrs-full:Revenue", date(2024, 1, 1), date(2024, 12, 31), 5))
+    f.to_parquet(tmp_path / "a.parquet")
+    cols = ["yf_ticker", "lei", "period_end", "fxo_id", "date_added", "file", "status", "annual_check"]
+    pd.DataFrame([["X", "L1", "2024-12-31", "f1", "2025-03-01", (tmp_path / "a.parquet").as_posix(), "ok", "annual"],
+                  ["X", "L1", "2024-12-31", "f2", "2025-04-01", (tmp_path / "a.parquet").as_posix(), "ok", "annual"],
+                  ["X", "L1", "2023-12-31", "f3", "2024-03-01", None, "failed", None]],
+                 columns=cols).to_csv(tmp_path / "m.csv", index=False)
+    for k, v in {"MANIFEST": tmp_path / "m.csv", "UNIVERSE": tmp_path / "none.csv", "SHIFTS": tmp_path / "none.csv",
+                 "PARENT_ONLY": tmp_path / "none.csv"}.items():
+        monkeypatch.setattr(rv, k, v)
+    monkeypatch.setattr(rv.logs, "setup", lambda: None)
+    caplog.set_level(logging.INFO, logger="review_esef_reports")
+    rv.main()                                                   # first run: f1 becomes the duplicate of the later f2
+    assert "1 reports changed" in caplog.text
+    first = (tmp_path / "m.csv").read_bytes()
+    caplog.clear()
+    rv.main()
+    assert "0 reports changed" in caplog.text
+    assert (tmp_path / "m.csv").read_bytes() == first

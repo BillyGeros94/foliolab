@@ -19,6 +19,7 @@ import zipfile
 import pandas as pd
 
 from pipeline import logs, paths
+from pipeline.safe_write import write_csv, write_parquet
 
 ZIP = paths.SEC_COMPANYFACTS
 UNIVERSE = paths.SEC_UNIVERSE
@@ -59,12 +60,12 @@ def main() -> int:
                 continue
             doc = json.loads(z.read(fn))
             df = company_frame(doc, r.cik).assign(origin="companyfacts", date_approx=False)
-            df.to_parquet(OUT_DIR / f"{r.cik}.parquet", index=False)
+            write_parquet(df, OUT_DIR / f"{r.cik}.parquet", index=False)
             annual = df[df.form.isin(["10-K", "20-F", "40-F", "10-K/A", "20-F/A"])]
             out.append({"cik": r.cik, "our_name": r.name, "sec_entity_name": doc.get("entityName"), "status": "ok",
                         "facts": len(df), "taxonomies": ",".join(sorted(df.taxonomy.unique())),
                         "first_end": str(annual.end.min()) if len(annual) else None, "last_end": str(annual.end.max()) if len(annual) else None})
-    pd.DataFrame(out).to_csv(LOG, index=False)
+    write_csv(pd.DataFrame(out), LOG, index=False)
     s = pd.DataFrame(out)
     log.info("done: %s", s.status.value_counts().to_dict())
     return 0

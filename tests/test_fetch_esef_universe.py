@@ -85,3 +85,50 @@ def test_empty_report_is_failed_not_ok(tmp_path, monkeypatch):
     row = pd.read_csv(tmp_path / "m.csv").iloc[0]
     assert row.status == "failed" and "no numeric facts" in row.error
     assert not (tmp_path / "facts" / "L1" / "2025-12-31.parquet").exists()      # a retry downloads again
+
+
+def _manifest(rows):
+    return pd.DataFrame(rows, columns=["lei", "period_end", "fy_month", "status", "annual_check"])
+
+
+def test_due_leis_window_d55():
+    # last report Dec 2024 -> next year end Dec 2025: due from 30 Apr 2026 until 31 Dec 2027
+    m = _manifest([("A", "2024-12-31", "12", "ok", "annual"),
+                   ("A", "2023-12-31", "12", "ok", "annual"),
+                   ("B", "2025-12-31", "12", "ok", "annual"),          # next report not due before Apr 2027
+                   ("C", "2022-12-31", "12", "ok", "annual"),          # over 24 months late: stopped filing here
+                   ("D", "2024-12-31", "12", "ok", "NOT_ANNUAL")])     # no annual report yet: always looked for
+    leis = ["A", "B", "C", "D", "E"]
+    assert fu.due_leis(m, leis, date(2026, 4, 29)) == {"D", "E"}
+    assert fu.due_leis(m, leis, date(2026, 4, 30)) == {"A", "D", "E"}
+    assert fu.due_leis(m, leis, date(2027, 12, 30)) == {"A", "B", "D", "E"}
+    assert fu.due_leis(m, leis, date(2027, 12, 31)) == {"B", "D", "E"}
+
+
+def test_known_months_ignores_gap_fill_rows():
+    m = _manifest([("A", "2024-03-31", "3", "ok", "annual"),
+                   ("A", "2023-04-02", "0", "ok", "annual"),           # gap fill: month 0
+                   ("A", "2024-06-30", "6", "ok", "NOT_ANNUAL"),
+                   ("B", "2024-06-30", "6", "failed", "annual")])
+    assert fu.known_months(m) == {"A": 3}
+
+
+def _listing(*ids):
+    return {"data": [{"attributes": {"fxo_id": i, "period_end": "2025-12-31", "country": "FR", "date_added": "2026-04-01",
+                                      "json_url": f"/{i}.json"}} for i in ids]}
+
+
+def test_list_filings_cached_refresh_only_adds(tmp_path, monkeypatch):
+    monkeypatch.setattr(fu, "INDEX_DIR", tmp_path)
+    monkeypatch.setattr(fu.time, "sleep", lambda s: None)
+    calls = []
+    answers = iter([_listing("old1", "old2"), _listing("old2", "new1"), None])
+    monkeypatch.setattr(fu, "get_json", lambda s, url: calls.append(url) or next(answers))
+    assert [f["fxo_id"] for f in fu.list_filings_cached(None, "L1")] == ["old1", "old2"]
+    assert [f["fxo_id"] for f in fu.list_filings_cached(None, "L1")] == ["old1", "old2"]     # cached: no call
+    assert len(calls) == 1
+    got = fu.list_filings_cached(None, "L1", refresh=True)                              # old1 gone from the site
+    assert sorted(f["fxo_id"] for f in got) == ["new1", "old1", "old2"]
+    got = fu.list_filings_cached(None, "L1", refresh=True)                              # site answers 404
+    assert sorted(f["fxo_id"] for f in got) == ["new1", "old1", "old2"]
+    assert sorted(f["fxo_id"] for f in json.loads((tmp_path / "L1.json").read_text())) == ["new1", "old1", "old2"]

@@ -5,6 +5,7 @@ Run from the repo root:
     python -m pipeline.fetch_sec --start 2024q1     # a narrower range
     python -m pipeline.fetch_sec --companyfacts     # also the ~1.2 GB companyfacts.zip
     python -m pipeline.fetch_sec --dry-run          # show what would be downloaded
+    python -m pipeline.fetch_sec --companyfacts --refresh   # update (D55): companyfacts.zip again
 
 The SEC requires a User-Agent with a name and contact email (no account or key).
 Set it once:  setx SEC_USER_AGENT "Your Name your@email.com"
@@ -90,6 +91,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--start", default="2021q1")
     p.add_argument("--end", default=last_finished_quarter(date.today()))
     p.add_argument("--companyfacts", action="store_true", help="also download companyfacts.zip (~1.2 GB)")
+    p.add_argument("--refresh", action="store_true", help="update (D55): download companyfacts.zip again (it changes daily)")
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args(argv)
     logs.setup()
@@ -98,6 +100,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.companyfacts:
         jobs.append((COMPANYFACTS_URL, RAW_DIR / "companyfacts.zip"))
     refresh = {RAW_DIR / "company_tickers_exchange.json"}                 # changes daily: always re-download
+    if args.refresh:
+        refresh.add(RAW_DIR / "companyfacts.zip")
     jobs.insert(0, (TICKERS_URL, RAW_DIR / "company_tickers_exchange.json"))
 
     if args.dry_run:

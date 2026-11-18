@@ -25,6 +25,8 @@ def explain(issues: pd.DataFrame, w: pd.DataFrame, y: pd.DataFrame, reviewed: pd
     wk = w.assign(fiscal_year_end=w.fiscal_year_end.astype(str).str[:10]).drop_duplicates(key).set_index(key)
     yk = y.assign(fiscal_year_end=y.fiscal_year_end.astype(str).str[:10]).drop_duplicates(key).set_index(key) if len(y) else None
     for i, r in out[out.severity == "warning"].iterrows():
+        if "opposite signs: a sign slip" in str(r.detail):
+            continue                    # EPS or Yahoo with the other sign (battery round 4): a person looks
         k = (r.company_id, str(r.fiscal_year_end)[:10], r.metric)
         row = wk.loc[k] if k in wk.index else None
         ydiff = yk.loc[k, "diff"] if yk is not None and k in yk.index else None
@@ -43,6 +45,26 @@ def explain(issues: pd.DataFrame, w: pd.DataFrame, y: pd.DataFrame, reviewed: pd
             e = "Yahoo shows the same figure"
         elif r.check == "jump" and row is not None and row.filing_id != row.filing_id_latest and near(row.value_reported, row.value_latest):
             e = "a later report repeats the figure"
+        elif r.check == "eps_scale" and "the first report fits" in str(r.detail):
+            e = None                    # a later report broke EPS = net income / shares: never explained by a rule
+        elif r.check == "newest_jump" and ydiff is not None and pd.notna(ydiff) and abs(ydiff) <= 0.02:
+            e = "Yahoo shows the same figure"
+        elif r.check == "newest_jump" and "changed shape, not scale" in str(r.detail):
+            e = "the balance sheet changed shape too (equity against assets): a real change in the company, not a scale error"
+        elif r.check == "newest_jump" and "the currency changed this year" in str(r.detail):
+            e = "the currency changed this year: the switch itself is checked under currency_switch"
+        elif r.check == "newest_flow" and r.metric == "cash" and ydiff is not None and pd.notna(ydiff) and abs(ydiff) <= 0.02:
+            e = "Yahoo shows the same figure"
+        elif r.check == "vs_assets" and "covered by the year before's total assets" in str(r.detail):
+            e = "dividends paid out of the year before's assets: the proceeds of a sale distributed"
+        elif r.check == "vs_assets" and "tiny asset base that Yahoo confirms" in str(r.detail):
+            e = "a company spending more cash than its tiny asset base, funded by loans or new shares; Yahoo shows the same total assets"
+        elif r.check == "restated_scale" and "in line with the company's other years" in str(r.detail):
+            e = "the database shows the report in line with the company's other years; the other report has the wrong scale"
+        elif r.check in ("currency_vs_yahoo", "currency_switch") and "use it in every year" in str(r.detail):
+            e = "the company reports in this currency in every year; Yahoo labels the company with another currency"
+        elif r.check in ("currency_vs_yahoo", "currency_switch") and "one switch, and Yahoo" in str(r.detail):
+            e = "the company switched its reporting currency once; Yahoo's financial currency is the new one"
         elif r.check == "eps_scale" and "Yahoo shows the same" in str(r.detail):
             e = "Yahoo shows the same EPS: the company's own EPS basis (preference dividends, hybrid coupons, share weighting)"
         elif r.check == "eps_scale":

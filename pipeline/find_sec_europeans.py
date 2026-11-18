@@ -23,6 +23,7 @@ import zipfile
 import pandas as pd
 
 from pipeline import logs, paths
+from pipeline.safe_write import write_csv
 
 QUARTERLY = f"{paths.SEC_QUARTERLY.as_posix()}/*.zip"
 TICKERS = paths.SEC_TICKERS
@@ -68,12 +69,14 @@ def main() -> int:
     e = europeans(latest, tickers)
     uni = pd.read_csv(UNIVERSE, dtype=str)
     covered = pd.read_csv(COVERED, dtype=str)
-    known = set(uni.cik.str.lstrip("0"))
+    # a company that left the S&P 500 (sync_sp500) is known no more: as a European filer it comes back here
+    left = uni.excluded.fillna("").str.startswith("left the S&P 500")
+    known = set(uni.cik[~left].str.lstrip("0"))
     new = e[~e.cik.isin(known)]
     rows = pd.DataFrame({"cik": new.cik, "name": new.name, "sec_ticker": new.ticker, "country": new.country,
                          "group": new.group, "sector": None, "yf_ticker": new.ticker,
                          "excluded": new.cik.map(dict(zip(covered.cik, covered.reason))), "predecessor_of": None})
-    pd.concat([uni, rows], ignore_index=True).to_csv(UNIVERSE, index=False)
+    write_csv(pd.concat([uni, rows], ignore_index=True), UNIVERSE, index=False)
     log.info("%d European NYSE/Nasdaq filers; %d already listed; added %d (%d of them covered by ESEF or note-only)",
              len(e), len(e) - len(new), len(rows), rows.excluded.notna().sum())
     return 0

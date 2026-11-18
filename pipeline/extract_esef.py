@@ -14,6 +14,7 @@ import pandas as pd
 
 from pipeline import paths
 from pipeline.parse_esef import CORE_KEYS, parse_period
+from pipeline.safe_write import write_parquet
 
 PROCESSED = paths.ESEF_FACTS
 
@@ -44,7 +45,7 @@ def extract(json_path: Path, out_path: Path, delete_json: bool = True) -> dict:
         doc = json.load(fh)
     df = numeric_facts(doc)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(out_path, index=False)
+    write_parquet(df, out_path, index=False)
     back = pd.read_parquet(out_path)
     ok = len(back) == len(df) and abs(back.value.sum() - df.value.sum()) <= 1e-6 * max(1.0, abs(df.value.sum()))
     if not ok:

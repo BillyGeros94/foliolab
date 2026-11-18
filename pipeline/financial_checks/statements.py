@@ -2,9 +2,11 @@
 
 Part of the financials checks: pipeline/check_financials.py runs them in order."""
 
+import numpy as np
 import pandas as pd
 
-from pipeline.financial_checks.common import issue
+from pipeline.financial_checks.common import YAHOO, issue
+from pipeline.yahoo_files import read_yahoo
 
 
 def check_identity(w: pd.DataFrame) -> list[dict]:
@@ -135,6 +137,231 @@ def check_scale_breaks(w: pd.DataFrame) -> list[dict]:
                                      + ("equity/assets changes too: a real collapse, not a scale error" if moved
                                         else "one report probably mis-scaled")))
     return out
+
+
+NEWEST_METRICS = ("total_assets", "revenue", "total_equity")
+NEWEST_RATIO = 8                      # as check_scale_breaks: a scale error is 10x, 100x or 1000x
+
+
+def _ends(w: pd.DataFrame) -> pd.Series:
+    return pd.to_datetime(w.fiscal_year_end.astype(str).str[:10])
+
+
+def check_newest_year(w: pd.DataFrame) -> list[dict]:
+    """The newest year against the year before (stress test 2026-11-17). check_jumps and
+    check_scale_breaks need a year on both sides, so they never see a company's newest year - and
+    every update brings exactly that year. Revenue x1000, or a whole report x1000, passed whenever
+    Yahoo had no figures for the year. Total assets, revenue or equity 8x or more either way from
+    the year before: a warning, explained when Yahoo shows the same figure, when the balance sheet
+    changed shape too (equity against assets; a scale error keeps the shape, as check_scale_breaks
+    reasons), or when the currency changed that year (reviewed under currency_switch); else reviewed.
+    A revenue jump alone is never explained by a rule: it is the very pattern of a revenue scale slip."""
+    out = []
+    x = w[w.metric.isin(NEWEST_METRICS) & w.value.notna()].assign(end=lambda d: _ends(d))
+    last = w.assign(end=_ends(w)).groupby("company_id").end.max()
+    bal = w[w.metric.isin(["total_assets", "total_equity"])].assign(end=lambda d: _ends(d))
+    bal = bal.drop_duplicates(["company_id", "end", "metric"], keep="last").set_index(["company_id", "end", "metric"])
+    for (cid, metric), g in x.sort_values("end").groupby(["company_id", "metric"]):
+        g = g.drop_duplicates("end", keep="last")
+        if len(g) < 2 or g.end.iloc[-1] != last[cid]:
+            continue
+        a, b = g.value.iloc[-2], g.value.iloc[-1]
+        if not a or not b or (a > 0) != (b > 0):       # crossing zero (equity turning negative) is not a scale
+            continue
+        r = abs(b / a)
+        if r >= NEWEST_RATIO or r <= 1 / NEWEST_RATIO:
+            note = ""
+            e0, e1 = g.end.iloc[-2], g.end.iloc[-1]
+            get = lambda e, m: bal.value.get((cid, e, m))
+            u0, u1 = bal.unit.get((cid, e0, "total_assets")), bal.unit.get((cid, e1, "total_assets"))
+            if u0 is not None and u1 is not None and str(u0).split("/")[0] != str(u1).split("/")[0]:
+                note = f"; {CURRENCY_CHANGED} ({str(u0).split('/')[0]} -> {str(u1).split('/')[0]})"
+            elif metric != "revenue":
+                a0, q0, a1, q1 = get(e0, "total_assets"), get(e0, "total_equity"), get(e1, "total_assets"), get(e1, "total_equity")
+                if all(v is not None and pd.notna(v) for v in (a0, q0, a1, q1)) and a0 and a1:
+                    s0, s1 = q0 / a0, q1 / a1
+                    if (s0 > 0) != (s1 > 0) or not s0 or not 0.5 <= abs(s1 / s0) <= 2:
+                        note = f"; equity/assets {s0:.2f} -> {s1:.2f}: {CHANGED_SHAPE}"
+            out.append(issue("newest_jump", "warning", cid, g.fiscal_year_end.iloc[-1], metric,
+                             f"{a:,.0f} -> {b:,.0f} ({r:.3g}x the year before; the newest year, no later year to compare){note}"))
+    return out
+
+
+CHANGED_SHAPE = "the balance sheet changed shape, not scale"
+CURRENCY_CHANGED = "the currency changed this year"
+IN_LINE = "the one in line with the company's other years"
+
+
+NOT_SCALED = {"eps_basic", "eps_diluted", "shares_weighted_basic"}    # splits change these by whole ratios
+
+
+def check_restated_scale(w: pd.DataFrame) -> list[dict]:
+    """A figure as first reported and as a later report repeats it, 100x or more apart and exactly a
+    power of ten: one of the two reports has the wrong scale (found 2026-11-17: total assets
+    31,780,000,000 first reported, 31,000,000 in the next report). Not EPS or share counts: splits.
+    A warning: which report is right needs a look (the shown figure may be either)."""
+    out = []
+    if not {"value_reported", "value_latest"} <= set(w.columns):
+        return out
+    m = (~w.metric.isin(NOT_SCALED) & w.value_reported.notna() & w.value_latest.notna()
+         & (w.value_reported != 0) & (w.value_latest != 0)
+         & ((w.value_reported > 0) == (w.value_latest > 0)))       # a sign change is another figure, not a scale (MGM 2011)
+    x = w[m]
+    series = w[w.value.notna()].assign(e=lambda d: d.fiscal_year_end.astype(str).str[:10]).groupby(["company_id", "metric"])
+    lg = np.log10((x.value_latest / x.value_reported).abs())
+    k = lg.round()
+    hit = (k.abs() >= 2) & ((lg - k).abs() < 0.02)
+    for r, kk in zip(x[hit].itertuples(), k[hit]):
+        s = series.get_group((r.company_id, r.metric))
+        others = s[s.e != str(r.fiscal_year_end)[:10]].value.abs()
+        note = ""
+        if len(others) >= 2 and others.median() > 0 and r.value:
+            alt = r.value_latest if r.value == r.value_reported else r.value_reported
+            dist = lambda v: abs(np.log10(abs(v) / others.median()))
+            if dist(r.value) < dist(alt):
+                note = f": {IN_LINE}"
+        out.append(issue("restated_scale", "warning", r.company_id, r.fiscal_year_end, r.metric,
+                         f"first reported {r.value_reported:,.6g}, a later report {r.value_latest:,.6g} (10^{kk:+.0f}); "
+                         f"the database shows {r.value:,.6g}{note}"))
+    return out
+
+
+def currency_history(w: pd.DataFrame) -> dict:
+    """company_id -> the currencies of its total assets in year order, repeats merged: ['NOK', 'USD']."""
+    x = w[w.metric == "total_assets"].assign(end=lambda d: _ends(d), cur=lambda d: d.unit.astype(str).str.split("/").str[0])
+    x = x.sort_values("end").drop_duplicates(["company_id", "end"], keep="last")
+    out = {}
+    for cid, g in x.groupby("company_id"):
+        runs = []
+        for c in g.cur:
+            if not runs or runs[-1] != c:
+                runs.append(c)
+        out[cid] = runs
+    return out
+
+
+ONE_CURRENCY = "the company's own reports use it in every year: Yahoo's label differs"
+ONE_SWITCH = "one switch, and Yahoo's financial currency is the new one"
+
+
+def currency_note(runs: list[str], ours: str, ycur: str | None) -> str:
+    """Evidence for a currency finding: one currency throughout, or one clean switch to Yahoo's currency.
+    Anything else (A, B, A; or a switch Yahoo does not show) is left for review: a mislabelled unit."""
+    if len(runs) == 1 and runs[0] == ours:
+        return f"; {ONE_CURRENCY}"
+    if len(runs) == 2 and ycur and runs[1] == ycur:
+        return f"; {runs[0]} then {runs[1]}: {ONE_SWITCH}"
+    return ""
+
+
+def check_currency_switch(w: pd.DataFrame, tickers: dict | None = None) -> list[dict]:
+    """The newest year's currency (of total assets) differs from the year before. Companies do
+    switch (a Norwegian company to USD), but a mislabelled unit looks the same (stress test
+    2026-11-17), and it also hides the figure from the Yahoo comparison, which needs the same
+    currency. A warning, explained when Yahoo's financial currency is the new one."""
+    out = []
+    hist = currency_history(w)
+    x = w[w.metric == "total_assets"].assign(end=lambda d: _ends(d), cur=lambda d: d.unit.astype(str).str.split("/").str[0])
+    last = w.assign(end=_ends(w)).groupby("company_id").end.max()
+    for cid, g in x.sort_values("end").groupby("company_id"):
+        g = g.drop_duplicates("end", keep="last")
+        if len(g) < 2 or g.end.iloc[-1] != last[cid]:
+            continue
+        a, b = g.cur.iloc[-2], g.cur.iloc[-1]
+        if a != b:
+            y = read_yahoo(YAHOO, str((tickers or {}).get(cid))) if tickers else None
+            ycur = (y or {}).get("info", {}).get("financialCurrency")
+            note = currency_note(hist.get(cid, []), b, ycur)
+            out.append(issue("currency_switch", "warning", cid, g.fiscal_year_end.iloc[-1], "total_assets",
+                             f"reported in {b}; the year before in {a}{note}"))
+    return out
+
+
+def check_currency_blip(w: pd.DataFrame) -> list[dict]:
+    """A year whose currency (of total assets) differs from both the year before and the year after
+    (EUR, DKK, EUR): a mislabelled report, in any year - Yahoo covers only recent years (found
+    2026-11-17: 6 such years, all mislabels proven by the next report's comparatives). A warning:
+    a fix (reference/value_fixes.csv, action currency) or a review."""
+    out = []
+    x = w[w.metric == "total_assets"].assign(end=lambda d: _ends(d), cur=lambda d: d.unit.astype(str).str.split("/").str[0])
+    x = x.sort_values("end").drop_duplicates(["company_id", "end"], keep="last")
+    for cid, g in x.groupby("company_id"):
+        c, ends = g.cur.tolist(), g.fiscal_year_end.tolist()
+        for i in range(1, len(c) - 1):
+            if c[i] != c[i - 1] and c[i] != c[i + 1]:
+                out.append(issue("currency_blip", "warning", cid, ends[i], "total_assets",
+                                 f"reported in {c[i]}; the year before in {c[i - 1]}, the year after in {c[i + 1]}"))
+    return out
+
+
+FLOW_METRICS = ("cash", "capex", "dividends_paid", "operating_cash_flow")
+FLOW_RATIO = 300              # newest year vs the year before: scale-slip size (x1000), far beyond normal swings
+
+
+def check_newest_flows(w: pd.DataFrame) -> list[dict]:
+    """Cash, capex, dividends and operating cash flow in the newest year, 300x or more either way from the
+    year before (battery round 3, 2026-11-18: capex x1000 that stays below total assets passed every check;
+    these lines swing 8x often, so only a jump of scale-slip size is flagged; found: cash 1,344,000,000 ->
+    1,344,000). A warning; cash is explained when Yahoo shows the same figure, the others are reviewed."""
+    out = []
+    x = w[w.metric.isin(FLOW_METRICS) & w.value.notna()].assign(end=lambda d: _ends(d))
+    last = w.assign(end=_ends(w)).groupby("company_id").end.max()
+    for (cid, metric), g in x.sort_values("end").groupby(["company_id", "metric"]):
+        g = g.drop_duplicates("end", keep="last")
+        if len(g) < 2 or g.end.iloc[-1] != last[cid]:
+            continue
+        a, b = g.value.iloc[-2], g.value.iloc[-1]
+        if not a or not b:
+            continue
+        r = abs(b / a)
+        if r >= FLOW_RATIO or r <= 1 / FLOW_RATIO:
+            out.append(issue("newest_flow", "warning", cid, g.fiscal_year_end.iloc[-1], metric,
+                             f"{a:,.0f} -> {b:,.0f} ({r:.3g}x the year before; the newest year)"))
+    return out
+
+
+VS_ASSETS = {"cash": 1, "capex": 1, "dividends_paid": 1, "operating_cash_flow": 5}   # at most this x total assets
+
+
+def check_vs_assets(w: pd.DataFrame, tickers: dict | None = None) -> list[dict]:
+    """Cash, capex, dividends and operating cash flow against the same year's total assets (bad-data
+    battery round 2, 2026-11-18: capex x1000 and operating cash flow x50 reached the database - Yahoo's
+    files have no cash-flow statement, so no outside check sees them). Cash is part of total assets;
+    a year's capex or dividends above them, or operating cash flow 5x them, means one of the figures is
+    off (found: TechnipFMC 2016 and Linde 2017 with a pre-merger shell's balance sheet next to the group's
+    figures). Warnings; explained: dividends paid out of an earlier year's assets (a sale's proceeds), and
+    cash burnt by a company with almost no assets when Yahoo shows the same total assets (a shell living
+    on loans)."""
+    out, yahoo = [], {}
+    p = w.pivot_table(index=["company_id", "fiscal_year_end"], columns="metric", values="value", aggfunc="first")
+    if "total_assets" not in p.columns:
+        return out
+    p = p[p.total_assets > 0].reset_index()
+    p["prev_assets"] = p.sort_values("fiscal_year_end").groupby("company_id").total_assets.shift(1)
+    for metric, limit in VS_ASSETS.items():
+        if metric not in p.columns:
+            continue
+        x = p[(p[metric].abs() / p.total_assets) > limit]
+        for r in x.itertuples():
+            v = getattr(r, metric)
+            note = ""
+            if metric == "dividends_paid" and pd.notna(r.prev_assets) and abs(v) <= r.prev_assets:
+                note = f"; {PAID_FROM_EARLIER} ({r.prev_assets:,.0f})"
+            elif metric == "operating_cash_flow" and v < 0 and tickers:
+                if r.company_id not in yahoo:
+                    y = read_yahoo(YAHOO, str(tickers.get(r.company_id))) or {}
+                    yahoo[r.company_id] = {pd.Timestamp(d): b.get("Total Assets") for d, b in y.get("balance", {}).items()}
+                ya = next((a for d, a in yahoo[r.company_id].items()
+                           if a and abs((d - pd.Timestamp(r.fiscal_year_end)).days) <= 7), None)
+                if ya and abs(r.total_assets / ya - 1) <= 0.02:
+                    note = f"; {SHELL_CONFIRMED}"
+            out.append(issue("vs_assets", "warning", r.company_id, r.fiscal_year_end, metric,
+                             f"{metric} {v:,.0f} is {abs(v) / r.total_assets:.3g}x total assets {r.total_assets:,.0f}{note}"))
+    return out
+
+
+PAID_FROM_EARLIER = "covered by the year before's total assets"
+SHELL_CONFIRMED = "cash burnt on a tiny asset base that Yahoo confirms"
 
 
 def check_plausibility(w: pd.DataFrame) -> list[dict]:

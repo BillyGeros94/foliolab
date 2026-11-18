@@ -20,6 +20,30 @@ class AccessDenied(RuntimeError):
     """The server refused access (403); retrying will not help."""
 
 
+class SourceDown(RuntimeError):
+    """Too many failures in a row: the source or the network is down. The step stops instead of
+    trying every remaining item (each failure costs minutes of retries)."""
+
+
+NETWORK_ERRORS = (requests.ConnectionError, requests.Timeout, requests.HTTPError)
+
+
+class Streak:
+    """Counts failures in a row in a download loop; `limit` of them raise SourceDown. A success
+    resets the count, so a few items without data (normal) never stop a run."""
+
+    def __init__(self, limit: int, source: str):
+        self.limit, self.source, self.n = limit, source, 0
+
+    def ok(self) -> None:
+        self.n = 0
+
+    def failed(self, err: object = None) -> None:
+        self.n += 1
+        if self.n >= self.limit:
+            raise SourceDown(f"{self.source}: {self.n} failures in a row (last: {err}); the source or the network is down")
+
+
 def make_session(user_agent: str = DEFAULT_UA) -> requests.Session:
     session = requests.Session()
     session.headers.update({"User-Agent": user_agent, "Accept-Encoding": "gzip, deflate"})

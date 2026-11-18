@@ -26,7 +26,12 @@ date, English / home country / latest first); review_esef_reports then finds its
 end or marks it not annual. These files are named with the filing id, so a second filing with
 the same metadata date never reuses the first one's file.
 
-Run from the repo root:  python -m pipeline.fetch_esef_universe [--second-pass | --fill-gaps]
+Update (--refresh-due, D55): the filings list of a company with a report due is read again
+(its next year end plus 4 months has passed, up to 24 months; and every company with no annual
+report yet). A refreshed list only adds filings, and a company with annual reports keeps the
+year-end month they have, so a new half-year filing cannot switch it to another month.
+
+Run from the repo root:  python -m pipeline.fetch_esef_universe [--second-pass | --fill-gaps | --refresh-due]
 """
 
 import argparse
@@ -46,7 +51,8 @@ from pipeline.esef_dims import own_statements
 
 from pipeline.extract_esef import PROCESSED, extract
 from pipeline.hints import Session
-from pipeline.http import download, get_json, make_session
+from pipeline.http import NETWORK_ERRORS, SourceDown, Streak, download, get_json, make_session
+from pipeline.safe_write import write_text
 from pipeline.yahoo_files import read_yahoo
 
 BASE = "https://filings.xbrl.org"
@@ -57,6 +63,9 @@ YAHOO_DIR = paths.YAHOO_INFO
 MANIFEST = paths.ESEF_MANIFEST
 FIRST_PERIOD = "2020-01-01"
 PAUSE_SECONDS = 1.5
+DOWN_AFTER = 5                # failures in a row before the site counts as down (each costs minutes of retries)
+DUE_AFTER_MONTHS = 4          # D55: a report is looked for from 4 months after the year end ...
+GIVE_UP_MONTHS = 24           # ... until 24 months after it (later: the company stopped filing here)
 MANIFEST_COLS = ["yf_ticker", "lei", "country", "period_end", "fxo_id", "filing_country", "date_added", "json_url",
                  "fy_month", "fy_month_source", "facts", "facts_nondimensional", "json_mb", "parquet_kb",
                  "annual_check", "file", "status", "error"]
@@ -78,10 +87,13 @@ def choose_annual(filings: list[dict], fy_end_month: int, home_country: str) -> 
     return [best[k] for k in sorted(best)]
 
 
-def list_filings_cached(session: Session, lei: str) -> list[dict]:
+def list_filings_cached(session: Session, lei: str, refresh: bool = False) -> list[dict]:
+    """The company's filings on filings.xbrl.org, cached. refresh=True reads the list again and
+    keeps every filing the cache knew (a site hiccup can never shrink a good list)."""
     path = INDEX_DIR / f"{lei}.json"
-    if path.exists():
-        return json.loads(path.read_text(encoding="utf-8"))
+    old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    if old is not None and not refresh:
+        return old
     out, page = [], 1
     while True:
         d = get_json(session, f"{BASE}/api/entities/{lei}/filings?page%5Bsize%5D=100&page%5Bnumber%5D={page}")
@@ -95,10 +107,38 @@ def list_filings_cached(session: Session, lei: str) -> list[dict]:
             break
         page += 1
         time.sleep(PAUSE_SECONDS)
+    if old:
+        seen = {f["fxo_id"] for f in out}
+        out += [f for f in old if f["fxo_id"] not in seen]
     INDEX_DIR.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(out), encoding="utf-8")
+    write_text(path, json.dumps(out), encoding="utf-8")
     time.sleep(PAUSE_SECONDS)
     return out
+
+
+def due_leis(manifest: pd.DataFrame, leis, today: date) -> set:
+    """D55: companies whose filings list is worth reading again: no annual report yet, or the next
+    year end plus DUE_AFTER_MONTHS has passed (up to GIVE_UP_MONTHS) with no report for it."""
+    a = manifest[(manifest.status == "ok") & (manifest.annual_check == "annual")]
+    last = pd.to_datetime(a.groupby("lei").period_end.max())
+    today = pd.Timestamp(today)
+    out = set()
+    for lei in leis:
+        if lei not in last.index:
+            out.add(lei)
+            continue
+        nxt = last[lei] + pd.DateOffset(years=1)
+        if nxt + pd.DateOffset(months=DUE_AFTER_MONTHS) <= today < nxt + pd.DateOffset(months=GIVE_UP_MONTHS):
+            out.add(lei)
+    return out
+
+
+def known_months(manifest: pd.DataFrame) -> dict:
+    """lei -> the year-end month its annual reports were chosen with (gap-fill rows carry 0)."""
+    a = manifest[(manifest.status == "ok") & (manifest.annual_check == "annual")]
+    fm = pd.to_numeric(a.fy_month, errors="coerce").fillna(0).astype(int)
+    a = a.assign(fm=fm)[fm > 0]
+    return {lei: int(g.fm.mode().iloc[0]) for lei, g in a.groupby("lei")}
 
 
 def fiscal_month(filings: list[dict], ticker: str) -> tuple[int, str]:
@@ -207,6 +247,8 @@ def process(session: Session, c: tuple, filings: list[dict], month: int, source:
             row.update({"file": out.as_posix(), "status": "ok"})
             annual += row["annual_check"] == "annual"
             done.add(f["fxo_id"])
+        except NETWORK_ERRORS:
+            raise                       # not the file's fault: no manifest row, tried again next time
         except Exception as e:
             row.update({"status": "failed", "error": str(e)[:300]})
             log.warning("%s %s: %s", c.yf_ticker, f["period_end"], e)
@@ -218,6 +260,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--second-pass", action="store_true", help="companies with no annual report yet: try every month")
     ap.add_argument("--fill-gaps", action="store_true", help="years with no annual report: fetch filings near the year end")
+    ap.add_argument("--refresh-due", action="store_true", help="update (D55): read again the filings lists of companies with a report due")
     args = ap.parse_args(argv)
     if args.fill_gaps:
         return fill_gaps()
@@ -230,29 +273,50 @@ def main(argv: list[str] | None = None) -> int:
         failed = set(m[(m.status == "failed") & ~m.fxo_id.isin(done)].lei)          # retried with today's extractor
         u = u[~u.lei.isin(have) | u.lei.isin(failed)]
         log.info("second pass: %d companies without an annual report or with a failed filing", len(u))
+    due, months = set(), {}
+    if args.refresh_due and MANIFEST.exists():
+        m = pd.read_csv(MANIFEST, dtype=str)
+        due, months = due_leis(m, u.lei, date.today()), known_months(m)
+        log.info("update: %d companies with a report due; their filings lists are read again", len(due))
     session = make_session()
-    for i, c in enumerate(u.itertuples(), 1):
-        try:
-            filings = list_filings_cached(session, c.lei)
-        except Exception as e:
-            log.warning("%s %s: listing failed: %s", c.yf_ticker, c.lei, e)
-            continue
-        month, source = fiscal_month(filings, c.yf_ticker)
-        if not args.second_pass:
-            if month == 0:
-                continue                                # second pass, once Yahoo's fiscal year end is known
-            process(session, c, filings, month, source, done)
-        else:
-            order = ([month] if month else []) + [x for x in months_by_frequency(filings) if x != month]
-            for k, mo in enumerate(order):
-                n = process(session, c, filings, mo, source if mo == month else f"second_pass_month_{k + 1}", done)
-                if n:
-                    log.info("%s: %d annual reports with year-end month %d", c.yf_ticker, n, mo)
-                    break
-            else:
-                log.info("%s: no annual report in any month %s", c.yf_ticker, order)
-        if i % 50 == 0:
-            log.info("%d/%d companies processed", i, len(u))
+    streak = Streak(DOWN_AFTER, "filings.xbrl.org")
+    try:
+        for i, c in enumerate(u.itertuples(), 1):
+            fetched = c.lei in due or not (INDEX_DIR / f"{c.lei}.json").exists()      # a cached list proves nothing
+            try:
+                filings = list_filings_cached(session, c.lei, refresh=c.lei in due)
+            except NETWORK_ERRORS as e:
+                log.warning("%s %s: listing failed: %s", c.yf_ticker, c.lei, e)
+                streak.failed(e)
+                continue
+            except Exception as e:
+                log.warning("%s %s: listing failed: %s", c.yf_ticker, c.lei, e)
+                continue
+            if fetched:
+                streak.ok()
+            month, source = (months[c.lei], "known_month") if c.lei in months else fiscal_month(filings, c.yf_ticker)
+            try:
+                if not args.second_pass:
+                    if month == 0:
+                        continue                        # second pass, once Yahoo's fiscal year end is known
+                    process(session, c, filings, month, source, done)
+                else:
+                    order = ([month] if month else []) + [x for x in months_by_frequency(filings) if x != month]
+                    for k, mo in enumerate(order):
+                        n = process(session, c, filings, mo, source if mo == month else f"second_pass_month_{k + 1}", done)
+                        if n:
+                            log.info("%s: %d annual reports with year-end month %d", c.yf_ticker, n, mo)
+                            break
+                    else:
+                        log.info("%s: no annual report in any month %s", c.yf_ticker, order)
+            except NETWORK_ERRORS as e:
+                log.warning("%s: a download failed (tried again next time): %s", c.yf_ticker, e)
+                streak.failed(e)
+            if i % 50 == 0:
+                log.info("%d/%d companies processed", i, len(u))
+    except SourceDown as e:
+        log.error("stopped: %s", e)
+        return 1
     log.info("done: %d companies", len(u))
     return 0
 
@@ -263,13 +327,27 @@ def fill_gaps() -> int:
     m = pd.read_csv(MANIFEST, dtype=str)
     done = set(m.fxo_id)                      # every filing tried once, ok or not
     a = m[(m.status == "ok") & (m.annual_check == "annual")]
-    session, n = make_session(), 0
+    session = make_session()
+    streak = Streak(DOWN_AFTER, "filings.xbrl.org")
+    try:
+        return _fill_gaps(u, a, done, session, streak)
+    except SourceDown as e:
+        log.error("stopped: %s", e)
+        return 1
+
+
+def _fill_gaps(u: pd.DataFrame, a: pd.DataFrame, done: set, session: Session, streak: Streak) -> int:
+    n = 0
     for lei, g in a.groupby("lei"):
         if lei not in u.index:
             continue
         c = u.loc[lei]
         c = pd.Series({**c.to_dict(), "lei": lei}).to_frame().T.itertuples().__next__()
-        filings = list_filings_cached(session, lei)
+        try:
+            filings = list_filings_cached(session, lei)
+        except NETWORK_ERRORS as e:
+            streak.failed(e)
+            continue
         cands = gap_candidates([date.fromisoformat(x) for x in g.period_end], filings, done)
         # one filing per metadata date: English, home country, latest
         picked = {}
@@ -277,7 +355,13 @@ def fill_gaps() -> int:
             for best in choose_annual([f2 for _, f2 in cands], int(f["period_end"][5:7]), c.country):
                 picked[best["fxo_id"]] = best
         if picked:
-            k = process(session, c, filings, 0, "gap_fill", done, chosen=sorted(picked.values(), key=lambda f: f["period_end"]))
+            try:
+                k = process(session, c, filings, 0, "gap_fill", done, chosen=sorted(picked.values(), key=lambda f: f["period_end"]))
+            except NETWORK_ERRORS as e:
+                log.warning("%s: a download failed (tried again next time): %s", c.yf_ticker, e)
+                streak.failed(e)
+                continue
+            streak.ok()
             n += len(picked)
             log.info("%s: %d filings fetched for missing years, %d annual by their own date", c.yf_ticker, len(picked), k)
     log.info("done: %d gap filings; now run review_esef_reports", n)

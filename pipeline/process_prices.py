@@ -24,6 +24,7 @@ from pipeline import logs, paths
 from pipeline.companies import ticker_from_stem
 from pipeline.checks import (PRICE_HISTORY_START, STALE_DAYS, closure_mask, first_regular_trading,
                              spike_glitches, zero_volume_moves)
+from pipeline.safe_write import write_csv, write_parquet
 from pipeline.yahoo_files import read_yahoo
 
 RAW = paths.RAW_PRICES
@@ -92,11 +93,11 @@ def main() -> int:
         ticker = ticker_from_stem(p.stem)
         cur = quote_currency(ticker)
         df = process(ticker, pd.read_parquet(p), cur)
-        df.to_parquet(OUT / p.name, index=False)
+        write_parquet(df, OUT / p.name, index=False)
         stats.append({"ticker": ticker, "currency": df.currency.iloc[0], "rows": len(df),
                       **df.quality_flag.replace("", "ok").value_counts().to_dict()})
     s = pd.DataFrame(stats).fillna(0)
-    s.to_csv(paths.PRICE_FLAGS, index=False)
+    write_csv(s, paths.PRICE_FLAGS, index=False)
     log.info("done: %d tickers; rows by flag: %s", len(s), s.drop(columns=["ticker", "currency"]).sum().to_dict())
     return 0
 

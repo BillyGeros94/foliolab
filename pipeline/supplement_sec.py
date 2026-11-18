@@ -19,6 +19,7 @@ import zipfile
 import pandas as pd
 
 from pipeline import logs, paths
+from pipeline.safe_write import write_csv, write_parquet
 
 FACTS = paths.SEC_FACTS
 UNIVERSE = paths.SEC_UNIVERSE
@@ -69,10 +70,10 @@ def main() -> int:
             old = pd.read_parquet(p) if p.exists() else pd.DataFrame()
             if "origin" not in old:
                 old = old.assign(origin="companyfacts", date_approx=False)
-            pd.concat([old, rows], ignore_index=True).to_parquet(p, index=False)
+            write_parquet(pd.concat([old, rows], ignore_index=True), p, index=False)
             added.append({"cik": s.cik, "name": s.name, "form": s.form, "period": s.period, "filed": s.filed, "facts_added": len(rows)})
             log.info("%s %s %s: %d facts added", s.name, s.form, s.period, len(rows))
-    pd.DataFrame(added).to_csv(paths.SEC_SUPPLEMENTED, index=False)
+    write_csv(pd.DataFrame(added), paths.SEC_SUPPLEMENTED, index=False)
     log.info("done: %d filings supplemented", len(added))
     return 0
 

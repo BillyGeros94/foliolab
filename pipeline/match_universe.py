@@ -37,6 +37,7 @@ import pandas as pd
 from pipeline import logs, paths
 from pipeline.hints import Session, Sleep
 from pipeline.http import get_json, make_session
+from pipeline.safe_write import write_csv
 
 ENTITIES = paths.ESEF_ENTITIES
 LISTINGS = paths.YAHOO_EQUITIES
@@ -70,7 +71,12 @@ LEGAL_FORMS = r"\b(plc|p l c|public limited company|limited|ltd|s a|sa|s p a|spa
               r"societe anonyme|sociedad anonima|societe europeenne|(societe )?en commandite par actions|o n|" \
               r"anonymi|anonymos|anonimi|etaireia|etairia|abee|a b e e|aebe|a e b e|s a i c|" \
               r"aktiebolag|aktiengesellschaft|aktieselskab|allmennaksjeselskap|osakeyhtio|julkinen|societa per azioni|" \
-              r"groep|groupe|gruppo|grupo|gruppe|koncern|in breve|s e|sas|s a s|ae|a e|nyrt|s r o|a g|kgaa|spolka akcyjna|grupa|dd|d d|hf)\b"
+              r"groep|groupe|gruppo|grupo|gruppe|koncern|in breve|s e|sas|s a s|ae|a e|nyrt|s r o|a g|kgaa|spolka akcyjna|grupa|dd|d d|hf|" \
+              r"nyilvanosan mukodo reszvenytarsasag|nyilvanosan mukodo|reszvenytarsasag|akciova spolecnost|akciova spolocnost|" \
+              r"akcine bendrove|akciju sabiedriba|aktsiaselts|dionicko drustvo|delniska druzba|societate pe actiuni|" \
+              r"sociedade aberta|sociedade anonima|naamloze vennootschap|julkinen osakeyhtio)\b"
+# the legal forms written in full too (2026-11-18): 'MBH Bank Nyilvanosan Mukodo Reszvenytarsasag' matched DM-KER's
+# listing at 0.907 on the spelled-out Hungarian 'Nyrt' alone
 
 log = logging.getLogger("match_universe")
 
@@ -109,7 +115,7 @@ def gleif_info(leis: list[str], session: Session, sleep: Sleep = time.sleep) -> 
         sleep(1.5)
     out = pd.concat([cached, pd.DataFrame(rows)], ignore_index=True)
     GLEIF_CACHE.parent.mkdir(parents=True, exist_ok=True)
-    out.to_csv(GLEIF_CACHE, index=False)
+    write_csv(out, GLEIF_CACHE, index=False)
     return out
 
 
@@ -323,10 +329,10 @@ def main() -> int:
     info = gleif_info(entities.lei.tolist(), make_session())
     by_isin = pd.read_csv(BY_ISIN, dtype=str) if BY_ISIN.exists() else None
     out = match(entities, listings, info, eur_rates(), load_overrides(), by_isin)
-    out.to_csv(OUT, index=False)
+    write_csv(out, OUT, index=False)
     # the universe (D35): reviewed overrides, listings found by ISIN, name matches scoring >= 0.90
     uni = out[out.status.isin(IN_UNIVERSE)]
-    uni.to_csv(UNIVERSE, index=False)
+    write_csv(uni, UNIVERSE, index=False)
     log.info("universe: %d companies -> %s", len(uni), UNIVERSE)
     summary = out.pivot_table(index="country", columns="status", values="lei", aggfunc="count", fill_value=0)
     log.info("by country and status:\n%s", summary.to_string())

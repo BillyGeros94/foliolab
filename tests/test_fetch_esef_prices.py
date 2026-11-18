@@ -63,3 +63,44 @@ def test_windows_reserved_ticker_names():
     assert file_stem("PRN.L") == "_PRN.L" and ticker_from_stem("_PRN.L") == "PRN.L"
     assert file_stem("AAPL") == "AAPL" and ticker_from_stem("AAPL") == "AAPL"
     assert file_stem("CON.DE") == "_CON.DE"
+
+
+def test_current_tolerates_a_few_tickers_without_data(tmp_path, monkeypatch):
+    from pipeline import build_db, fetch_prices as fp
+    tickers = [f"T{i}" for i in range(40)]
+    monkeypatch.setattr(build_db, "companies_frames", lambda: (pd.DataFrame({"yf_ticker": tickers}), None))
+    monkeypatch.setattr(fp, "RAW_DIR", tmp_path)
+    monkeypatch.setattr(fp, "PAUSE_SECONDS", 0)
+    monkeypatch.setattr(fp, "CURRENT_PAUSE_SECONDS", 0)
+    monkeypatch.setattr(fp.logs, "setup", lambda: None)
+
+    class NoShares:
+        def __init__(self, t): pass
+        def get_shares_full(self, start): return None
+    monkeypatch.setattr(fp.yf, "Ticker", NoShares)
+    day = pd.DataFrame({"Close": [1.0]}, index=pd.DatetimeIndex(["2026-11-16"], name="date"))
+
+    def history(no_data):
+        def f(t, start=None, sleep=None):
+            if t in no_data:
+                raise ValueError("empty response")
+            return day
+        return f
+    monkeypatch.setattr(fp, "fetch_history", history({"T1", "T2"}))           # 2 of 40: normal
+    assert fp.main(["--current"]) == 0
+    assert len(list(tmp_path.glob("*.parquet"))) == 38
+    monkeypatch.setattr(fp, "fetch_history", history({"T1", "T2", "T3"}))     # 3 of 40 (over 5%): Yahoo trouble
+    assert fp.main(["--current"]) == 1
+
+
+def test_shares_due_after_four_weeks(tmp_path):
+    import os
+    from pipeline import fetch_prices as fp
+    f = tmp_path / "X_shares.parquet"
+    assert fp.shares_due(f)                                    # no file yet
+    f.write_bytes(b"x")
+    now = f.stat().st_mtime
+    assert not fp.shares_due(f, now + 27 * 86400)
+    assert fp.shares_due(f, now + 29 * 86400)
+    os.utime(f, (now - 29 * 86400, now - 29 * 86400))
+    assert fp.shares_due(f)

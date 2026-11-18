@@ -26,6 +26,7 @@ import pandas as pd
 
 from pipeline import logs, paths
 from pipeline.esef_dims import own_statements
+from pipeline.safe_write import write_csv
 from pipeline.sec_forms import ANNUAL_FORMS
 from pipeline.yahoo_files import read_yahoo
 
@@ -205,8 +206,8 @@ def main() -> int:
 
     res = pd.DataFrame(out)
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    res.to_csv(OUT, index=False)
-    pd.DataFrame(years_out).to_csv(OUT_YEARS, index=False)
+    write_csv(res, OUT, index=False)
+    write_csv(pd.DataFrame(years_out), OUT_YEARS, index=False)
     log.info("by source and status:\n%s", res.groupby(["source", "status"]).size().to_string())
     return 0
 

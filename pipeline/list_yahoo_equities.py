@@ -18,6 +18,7 @@ import yfinance as yf
 from yfinance import EquityQuery as Q
 
 from pipeline import logs, paths
+from pipeline.safe_write import write_csv
 
 HOME_SUFFIX = {"gb": ".L", "fr": ".PA", "it": ".MI", "es": ".MC", "nl": ".AS", "be": ".BR", "se": ".ST",
                "fi": ".HE", "dk": ".CO", "no": ".OL", "gr": ".AT", "pl": ".WA", "pt": ".LS", "at": ".VI",
@@ -58,7 +59,7 @@ def main() -> int:
         frames.append(home)
     out = pd.concat(frames).drop_duplicates("symbol")
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    out.to_csv(OUT, index=False)
+    write_csv(out, OUT, index=False)
     log.info("done: %d listings -> %s", len(out), OUT)
     return 0
 

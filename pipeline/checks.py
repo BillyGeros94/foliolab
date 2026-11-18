@@ -3,10 +3,14 @@
   warning  suspicious; must be explained (restatement, filler prices...)
   info     a fact worth knowing (coverage, currency differs from home country...)
 
-Run from the repo root:  python -m pipeline.checks
+Run from the repo root:  python -m pipeline.checks [--report]
+  --report (the update): write the findings and exit 0. They describe the raw sources (about 4,700
+  errors always: download failures, price glitches, conflicting facts) and the build handles them;
+  without it the step exits 1 when any error is found (first live update, 2026-11-18: this stopped it).
 Writes data/checks/issues.csv and prints a summary per source and check.
 """
 
+import argparse
 import logging
 import sys
 import zipfile
@@ -17,6 +21,7 @@ import pandas as pd
 from pipeline import logs, paths
 from pipeline.companies import load_companies, ticker_from_stem
 from pipeline.hints import DateLike
+from pipeline.safe_write import write_csv
 from pipeline.sec_forms import ANNUAL_FORMS
 
 ESEF_MANIFEST = paths.ESEF_MANIFEST
@@ -372,16 +377,21 @@ def run_fx() -> list[dict]:
     return check_fx(fx)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Checks of the raw sources")
+    ap.add_argument("--report", action="store_true", help="write the findings and exit 0 (the update)")
+    args = ap.parse_args(argv)
     logs.setup()
     issues = run_esef() + run_sec() + run_prices() + run_fx()
     df = pd.DataFrame(issues, columns=["source", "check", "severity", "company", "detail"])
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(OUT, index=False)
+    write_csv(df, OUT, index=False)
     if len(df):
         log.info("issues by source, check and severity:\n%s",
                  df.groupby(["source", "check", "severity"]).size().to_string())
     log.info("done: %d issues (%d errors) -> %s", len(df), int((df.severity == "error").sum()) if len(df) else 0, OUT)
+    if args.report:
+        return 0
     return 1 if len(df) and (df.severity == "error").any() else 0
 
 

@@ -1089,3 +1089,30 @@ def test_sec_year_end_is_not_an_opening_balance():
     cur = pd.Series({"A": d(2018, 10, 1), "B": d(2019, 12, 31)})
     out = sec_year_ends(f, cur)
     assert out["A"] == d(2018, 9, 30) and out["B"] == d(2019, 12, 31)    # Air Products FY2018: 1 Oct is the ASC 606 opening balance
+
+
+def test_value_fix_relabels_a_wrong_currency_code_and_nothing_else(monkeypatch):
+    import pipeline.build_financials as bf
+    monkeypatch.setattr("pipeline.financials.fixes._FIXES", pd.DataFrame([{"company_id": "LEI:M", "fiscal_year_end": "2025-12-31",
+                                                     "metric": "*", "action": "currency", "value": "EUR", "reason": "x"}]))
+
+    def r(metric, v, unit):
+        return {"fiscal_year_end": "2025-12-31", "metric": metric, "value": v, "value_reported": v, "value_latest": v,
+                "unit": unit, "correction": None}
+    rows = [r("total_assets", 166367000.0, "FJD"), r("eps_basic", 2.6, "FJD/shares"),
+            r("shares_weighted_basic", 1.9e6, "shares"), r("revenue", 304316000.0, "EUR"),
+            {**r("revenue", 1.0, "FJD"), "fiscal_year_end": "2024-12-31"}]                      # another year: untouched
+    out = bf.apply_value_fixes(rows, "LEI:M", pd.DataFrame())
+    assert [x["unit"] for x in out] == ["EUR", "EUR/shares", "shares", "EUR", "FJD"]
+    assert [x["value"] for x in out] == [166367000.0, 2.6, 1.9e6, 304316000.0, 1.0]           # no number changes
+    assert "tags FJD for EUR" in out[0]["correction"] and out[2]["correction"] is None and out[3]["correction"] is None
+
+
+def test_value_fix_currency_refuses_a_bad_code(monkeypatch):
+    import pytest
+    import pipeline.build_financials as bf
+    monkeypatch.setattr("pipeline.financials.fixes._FIXES", pd.DataFrame([{"company_id": "LEI:M", "fiscal_year_end": "2025-12-31",
+                                                     "metric": "*", "action": "currency", "value": "Euro", "reason": "x"}]))
+    rows = [{"fiscal_year_end": "2025-12-31", "metric": "total_assets", "value": 1.0, "unit": "FJD", "correction": None}]
+    with pytest.raises(AssertionError, match="not a currency code"):
+        bf.apply_value_fixes(rows, "LEI:M", pd.DataFrame())

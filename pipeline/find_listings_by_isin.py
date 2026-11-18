@@ -25,6 +25,7 @@ import pandas as pd
 from pipeline import logs, paths
 from pipeline.hints import Session
 from pipeline.http import get_json, make_session
+from pipeline.safe_write import write_csv
 
 CANDIDATES = paths.UNIVERSE_CANDIDATES
 LEI_ISINS = paths.LEI_ISINS
@@ -87,7 +88,7 @@ def gleif_isins(leis: list[str], session: Session) -> pd.DataFrame:
         time.sleep(GLEIF_PAUSE)
         if n % 100 == 0 or n == len(todo):
             done = pd.concat([done, pd.DataFrame(rows)], ignore_index=True)
-            done.to_csv(LEI_ISINS, index=False)
+            write_csv(done, LEI_ISINS, index=False)
             rows = []
             log.info("GLEIF %d/%d", n, len(todo))
     return done
@@ -114,10 +115,10 @@ def figi_listings(isins: list[str], session: Session) -> pd.DataFrame:
                 or [{"isin": isin, "ticker": "", "exch_code": "", "security_type": "", "name": ""}]
         done = pd.concat([done, pd.DataFrame(rows, columns=cols)], ignore_index=True)
         if (k // FIGI_BATCH) % 20 == 0 or k + FIGI_BATCH >= len(todo):
-            done.to_csv(ISIN_FIGI, index=False)
+            write_csv(done, ISIN_FIGI, index=False)
             log.info("OpenFIGI %d/%d ISINs", min(k + FIGI_BATCH, len(todo)), len(todo))
         time.sleep(FIGI_PAUSE)
-    done.to_csv(ISIN_FIGI, index=False)
+    write_csv(done, ISIN_FIGI, index=False)
     return done
 
 
@@ -138,7 +139,7 @@ def main() -> int:
         hit = pick_listing(g, known)
         if hit:
             out.append({"lei": lei, **hit})
-    pd.DataFrame(out, columns=["lei", "isin", "figi_ticker", "exch_code", "yf_ticker"]).to_csv(OUT, index=False)
+    write_csv(pd.DataFrame(out, columns=["lei", "isin", "figi_ticker", "exch_code", "yf_ticker"]), OUT, index=False)
     log.info("%d of %d companies have one listing found by ISIN -> %s", len(out), cand.lei.nunique(), OUT)
     return 0
 

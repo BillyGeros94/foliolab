@@ -52,6 +52,71 @@ def check_wrong_accounts(w: pd.DataFrame, tickers: dict) -> list[dict]:
     return out
 
 
+def check_currency_vs_yahoo(w: pd.DataFrame, tickers: dict) -> list[dict]:
+    """Our currency (of total assets) against Yahoo's financial currency, for the years Yahoo's
+    balance sheets cover. compare_yahoo skips a figure in another currency, so a mislabelled unit
+    would switch off the one outside check (found 2026-11-17: Wise plc total assets tagged GIP,
+    Josef Manner tagged FJD). When the numbers equal Yahoo's anyway, the unit is mislabelled."""
+    from pipeline.financial_checks.statements import currency_history, currency_note
+    out = []
+    hist = currency_history(w)
+    ta = w[w.metric == "total_assets"]
+    for cid, g in ta.groupby("company_id"):
+        y = read_yahoo(YAHOO, str(tickers.get(cid)))
+        ycur = (y or {}).get("info", {}).get("financialCurrency")
+        if not ycur:
+            continue
+        ya = {pd.Timestamp(d): v.get("Total Assets") for d, v in y.get("balance", {}).items() if v.get("Total Assets")}
+        for r in g.itertuples():
+            ours = str(r.unit).split("/")[0]
+            if ours == ycur:
+                continue
+            yv = next((v for d, v in ya.items() if abs((d - pd.Timestamp(r.fiscal_year_end)).days) <= 7), None)
+            if yv is None:
+                continue
+            same = bool(r.value) and abs(r.value / yv - 1) <= 0.02
+            out.append(issue("currency_vs_yahoo", "warning", cid, r.fiscal_year_end, "total_assets",
+                             f"reported in {ours}; Yahoo's statements are in {ycur}"
+                             + (": the figures are the same, so one label is wrong" if same else "")
+                             + currency_note(hist.get(cid, []), ours, ycur)))
+    return out
+
+
+PB_RANGE = (0.02, 200)       # market value / book equity: a real company sits far inside this (median 1.75)
+
+
+def check_market_value(w: pd.DataFrame, tickers: dict, rates: dict | None = None) -> list[dict]:
+    """The stock market as an outside reference for every listed company (2026-11-17): a report that
+    is consistent with itself (all figures x1000, or under the wrong currency) passes every internal
+    check, and Yahoo's statements cover only recent years of some companies. Market value (Yahoo's
+    market cap) against the newest year's book equity, both in EUR at the latest ECB rates: outside
+    0.02-200x is a warning to review (found: Immo Moury's report in thousands tagged as units, Reitir's
+    ISK figures tagged EUR). Real cases exist (equity cut by buybacks or a special dividend; a share
+    price that collapsed): those get a review with evidence."""
+    if rates is None:
+        from pipeline.match_universe import eur_rates
+        rates = eur_rates()
+    out = []
+    x = w[w.metric == "total_equity"].assign(e=lambda d: d.fiscal_year_end.astype(str).str[:10])
+    last = w.assign(e=w.fiscal_year_end.astype(str).str[:10]).groupby("company_id").e.max()
+    x = x[x.e == x.company_id.map(last)].drop_duplicates("company_id")
+    for r in x.itertuples():
+        if not r.value or r.value <= 0:
+            continue
+        y = read_yahoo(YAHOO, str(tickers.get(r.company_id)))
+        info = (y or {}).get("info", {})
+        mc, mcur = info.get("marketCap"), info.get("currency")
+        fcur = str(r.unit).split("/")[0]
+        if not mc or mcur not in rates or fcur not in rates:
+            continue                                   # no market value, or a currency the ECB does not publish
+        pb = (mc / rates[mcur]) / (r.value / rates[fcur])
+        if not PB_RANGE[0] <= pb <= PB_RANGE[1]:
+            out.append(issue("market_value", "warning", r.company_id, r.fiscal_year_end, "total_equity",
+                             f"market value {mc / rates[mcur]:,.0f} EUR is {pb:.3g}x the book equity "
+                             f"{r.value / rates[fcur]:,.0f} EUR ({r.value:,.0f} {fcur}, newest year)"))
+    return out
+
+
 def compare_yahoo(w: pd.DataFrame, tickers: dict) -> pd.DataFrame:
     rows = []
     for cid, g in w.groupby("company_id"):

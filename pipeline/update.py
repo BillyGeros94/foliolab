@@ -14,14 +14,32 @@
   5. summary  printed and written to data/checks/update_summary.txt.
 
 Any failure stops the update before build_db: the database in use stays as it was.
-Downloading new reports, prices and rates comes first (to add: refresh options for the
-download steps); --no-fetch skips it.
+Downloading comes first (D55; --no-fetch skips it), for the current company list:
+  European reports  filings lists of companies with a report due, their new reports, the
+                    report review, gap fill for misdated reports, the review again;
+  SEC               companyfacts.zip again and new quarterly files, extract, supplement;
+  rates, prices     the ECB rates, every current company's new prices;
+  Yahoo             company data again only for companies whose inputs changed;
+  checks            link verification, source checks, cross-listings.
+--universe first rebuilds the company list with D35's rules (D55): SEC files, the S&P 500 as it is
+today (sync_sp500), European SEC filers, the ESEF filers and their listings. It is compared with
+the list before: joins, leaves and ticker changes go in the summary, and if more than 25 European
+or 40 SEC companies would leave at once (an incomplete answer from a source) the old list is put
+back and the update stops; --accept-universe lets it through after a look.
+Data files a crash left damaged are found first (verify_files): removed so the downloads bring them
+back, or, with --no-fetch, the update stops naming them; checked again after the downloads.
+Only one update runs at a time (data/update.lock; a lock left by a crash is taken over).
+Each update keeps a folder (data/checks/updates/<date_time>/: summary, changes, held, extremes; update_report).
+An update killed half-way (a crash, a power cut, Ctrl+C) leaves a marker in the backup folder;
+the next update first puts back what it had changed, so unchecked figures are never taken as
+up to date.
 
-Run from the repo root:  python -m pipeline.update [--no-fetch] [--allow-full]
+Run from the repo root:  python -m pipeline.update [--no-fetch | --universe [--accept-universe]] [--allow-full]
 """
 
 import argparse
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -30,7 +48,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from pipeline import build_cache, logs, paths
+from pipeline import build_cache, logs, paths, update_report
 from pipeline.safe_write import write_csv, write_parquet, write_text
 
 FIN = paths.FINANCIALS
@@ -40,7 +58,46 @@ BACKUP = paths.UPDATE_BACKUP
 HELD = paths.UPDATE_HELD
 HELD_FIGURES = paths.UPDATE_HELD_FIGURES
 SUMMARY = paths.UPDATE_SUMMARY
-FETCH_STEPS: list[list[str]] = []      # filled in with the download refresh options (next step)
+FETCH_STEPS: list[list[str]] = [       # D55: in this order; each later step reads the earlier ones' files
+    ["pipeline.fetch_esef_universe", "--refresh-due"],
+    ["pipeline.review_esef_reports"],
+    ["pipeline.fetch_esef_universe", "--fill-gaps"],
+    ["pipeline.review_esef_reports"],
+    ["pipeline.fetch_sec", "--companyfacts", "--refresh"],
+    ["pipeline.extract_sec"],
+    ["pipeline.supplement_sec"],
+    ["pipeline.fetch_fx"],
+    ["pipeline.fetch_prices", "--current"],
+    ["pipeline.process_prices"],
+    ["pipeline.fetch_yahoo_info", "--changed"],     # after reports and prices: it asks which inputs changed
+    ["pipeline.verify_links"],
+    ["pipeline.checks", "--report"],              # findings on the raw sources: a report, not a gate
+    ["pipeline.cross_listings"],
+]
+
+UNIVERSE_STEPS: list[list[str]] = [    # --universe (D35, D55), before the downloads
+    ["pipeline.fetch_sec"],                         # the SEC's ticker file and quarterly data sets
+    ["pipeline.sync_sp500"],
+    ["pipeline.find_sec_europeans"],
+    ["pipeline.list_esef_entities"],
+    ["pipeline.list_yahoo_equities"],
+    ["pipeline.find_listings_by_isin"],
+    ["pipeline.match_universe"],
+    ["pipeline.search_listings"],
+    ["pipeline.match_universe"],
+    ["pipeline.fetch_yahoo_info"],                  # new companies: Yahoo's year end picks their reports' month
+]
+SECOND_PASS = ["pipeline.fetch_esef_universe", "--second-pass"]    # --universe: new companies, every month
+VERIFY = ["pipeline.verify_files"]                                   # damaged files (a crash): before and after downloads
+EXTREMES = ["pipeline.extremes"]                                     # after publishing: the edges, where errors show
+EXTREMES_FILE = Path("data/checks/update_extremes.txt")
+UNIVERSE_FILES = [paths.UNIVERSE, paths.UNIVERSE_CANDIDATES, paths.SEC_UNIVERSE]
+MAX_LEFT = {"European": 25, "SEC": 40}
+LOCK = Path("data/update.lock")
+BUILDING = BACKUP / "IN_PROGRESS"                  # a build not finished: its backup must be put back
+UNI_BACKUP = BACKUP / "universe"
+UNI_CHANGING = UNI_BACKUP / "IN_PROGRESS"          # a company list not yet accepted
+MANIFEST_BEFORE = BACKUP / "esef_manifest_before.csv"   # for the report folder: the reports before the downloads
 
 log = logging.getLogger("update")
 
@@ -59,12 +116,128 @@ def run(module: str, *args: str) -> None:
     log.info("%s done in %.1f min", module, (time.time() - t) / 60)
 
 
+def pid_alive(pid: int) -> bool:
+    """Is a process with this id running? (A lock whose process is gone was left by a crash.)"""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, pid)          # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok) and code.value == 259          # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)                                # signal 0 only asks (never on Windows: there it would kill)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def take_lock() -> None:
+    """One update at a time: two would overwrite each other's figures and backups."""
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                pid = int(LOCK.read_text().strip() or 0)
+            except (OSError, ValueError):
+                pid = 0
+            if pid_alive(pid):
+                raise UpdateStopped(f"another update is running (process {pid}); if it is not, delete {LOCK}")
+            log.warning("lock left by an update that stopped (process %s): taken over", pid)
+            LOCK.unlink(missing_ok=True)
+            continue
+        with os.fdopen(fd, "w") as fh:
+            fh.write(str(os.getpid()))
+        return
+    raise UpdateStopped(f"could not take {LOCK}")
+
+
+def release_lock() -> None:
+    try:
+        if LOCK.read_text().strip() == str(os.getpid()):
+            LOCK.unlink()
+    except OSError:
+        pass
+
+
+def _active_eu(path: Path) -> pd.Series:
+    if not path.exists():
+        return pd.Series(dtype=str)
+    u = pd.read_csv(path, dtype=str)
+    return u.drop_duplicates("lei").set_index("lei").yf_ticker
+
+
+def _active_sec(path: Path) -> pd.Series:
+    if not path.exists():
+        return pd.Series(dtype=str)
+    u = pd.read_csv(path, dtype=str)
+    u = u[u.excluded.isna() & u.predecessor_of.isna()]
+    return u.drop_duplicates("cik").set_index("cik").yf_ticker
+
+
+def universe_changes(old_eu: pd.Series, new_eu: pd.Series, old_sec: pd.Series, new_sec: pd.Series) -> tuple[list[str], dict]:
+    """Joins, leaves and ticker changes by LEI and CIK (never names); and how many left per side."""
+    lines, left = [], {}
+    for side, old, new in (("European", old_eu, new_eu), ("SEC", old_sec, new_sec)):
+        joined = sorted(set(new.index) - set(old.index))
+        gone = sorted(set(old.index) - set(new.index))
+        moved = sorted(k for k in set(old.index) & set(new.index) if old[k] != new[k])
+        left[side] = len(gone)
+        lines.append(f"universe, {side}: {len(new)} companies; joined {len(joined)}, left {len(gone)}, ticker changed {len(moved)}")
+        lines += [f"  joined {k} {new[k]}" for k in joined[:30]]
+        lines += [f"  left {k} {old[k]}" for k in gone[:30]]
+        lines += [f"  ticker {k}: {old[k]} -> {new[k]}" for k in moved[:30]]
+    return lines, left
+
+
 def snapshot() -> None:
     """Copies of what a hold restores: the figures, the fingerprints and the dropped list."""
     BACKUP.mkdir(parents=True, exist_ok=True)
     for f in (FIN, build_cache.STORE, DROPPED):
+        (BACKUP / f.name).unlink(missing_ok=True)      # a file that did not exist must not come back from an old copy
         if f.exists():
             shutil.copy2(f, BACKUP / f.name)
+    BUILDING.write_text("build in progress\n")       # written last: only a complete backup is ever put back
+
+
+def save_universe() -> None:
+    UNI_BACKUP.mkdir(parents=True, exist_ok=True)
+    for f in UNIVERSE_FILES:
+        (UNI_BACKUP / f.name).unlink(missing_ok=True)
+        if f.exists():
+            shutil.copy2(f, UNI_BACKUP / f.name)
+    UNI_CHANGING.write_text("company list not accepted yet\n")
+
+
+def restore_universe() -> None:
+    for f in UNIVERSE_FILES:
+        b = UNI_BACKUP / f.name
+        if b.exists():
+            shutil.copy2(b, f)
+        else:
+            f.unlink(missing_ok=True)
+    UNI_CHANGING.unlink(missing_ok=True)
+
+
+def recover() -> list[str]:
+    """An update killed half-way: put back what it changed before anything else runs."""
+    out = []
+    if UNI_CHANGING.exists():
+        restore_universe()
+        out.append("the last update stopped while changing the company list: the list before it was put back")
+    if BUILDING.exists():
+        restore()
+        out.append("the last update stopped during its build: its figures and fingerprints were put back")
+    return out
 
 
 def restore() -> None:
@@ -76,6 +249,7 @@ def restore() -> None:
             shutil.copy2(b, f)
         else:
             f.unlink(missing_ok=True)
+    BUILDING.unlink(missing_ok=True)
 
 
 def _fingerprints(path: Path) -> pd.Series:
@@ -127,17 +301,52 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Bring the database up to date (D51-D53)")
     ap.add_argument("--no-fetch", action="store_true", help="skip downloads; use the data already on disk")
     ap.add_argument("--allow-full", action="store_true", help="allow a full rebuild (about 2 h) when the shared rules changed")
+    ap.add_argument("--universe", action="store_true", help="rebuild the company list first (D35, D55)")
+    ap.add_argument("--accept-universe", action="store_true", help="with --universe: accept many companies leaving at once")
     args = ap.parse_args(argv)
+    if args.universe and args.no_fetch:
+        ap.error("--universe downloads the company lists: it cannot run with --no-fetch")
     logs.setup()
-    t0, lines, built = time.time(), [], False
     try:
-        if not args.no_fetch:
-            for step in FETCH_STEPS:
-                run(*step)
+        take_lock()
+    except UpdateStopped as x:
+        print(f"\nUPDATE NOT STARTED: {x}")
+        return 1
+    t0, lines, built, uni_saved = time.time(), [], False, False
+    stamp, extremes_ok = time.strftime("%Y-%m-%d_%H%M"), False
+    try:
+        lines += recover()
+        BACKUP.mkdir(parents=True, exist_ok=True)
+        MANIFEST_BEFORE.unlink(missing_ok=True)
+        if paths.ESEF_MANIFEST.exists():               # for the report folder: which European reports are new
+            shutil.copy2(paths.ESEF_MANIFEST, MANIFEST_BEFORE)
+        # checked before any download: a refused run should refuse at once, not after an hour
         rules_ok = build_cache.RULES_STORE.exists() and build_cache.RULES_STORE.read_text().strip() == build_cache.rules_fingerprint()
         if not rules_ok and not args.allow_full:
             raise UpdateStopped("the shared rules changed (build code, metric map, definitions or sector table): "
                                 "a full rebuild is needed, about 2 h. Run again with --allow-full")
+        # files a crash left damaged: removed so the downloads below bring them back (only checked without them)
+        run(*VERIFY, *([] if args.no_fetch else ["--repair"]))
+        if args.universe:
+            save_universe()
+            uni_saved = True
+            old_eu, old_sec = _active_eu(paths.UNIVERSE), _active_sec(paths.SEC_UNIVERSE)
+            for step in UNIVERSE_STEPS:
+                run(*step)
+            ch, left = universe_changes(old_eu, _active_eu(paths.UNIVERSE), old_sec, _active_sec(paths.SEC_UNIVERSE))
+            lines += ch
+            over = {k: v for k, v in left.items() if v > MAX_LEFT[k]}
+            if over and not args.accept_universe:
+                raise UpdateStopped(f"{over} companies would leave the universe at once (limits {MAX_LEFT}): an incomplete "
+                                    "answer from a source? The old company list is back; check, then run with --accept-universe")
+            uni_saved = False                          # accepted: the new list stays
+            UNI_CHANGING.unlink(missing_ok=True)
+        if not args.no_fetch:
+            for step in FETCH_STEPS:
+                run(*step)
+                if args.universe and step == FETCH_STEPS[0]:
+                    run(*SECOND_PASS)
+            run(*VERIFY)                               # every file the build reads is whole, or the update stops here
         snapshot()
         old_fp = _fingerprints(BACKUP / build_cache.STORE.name)
         built = True
@@ -178,19 +387,35 @@ def main(argv: list[str] | None = None) -> int:
             lines.append("companies held back: 0")
 
         run("pipeline.build_db")
+        BUILDING.unlink(missing_ok=True)       # the build is published: nothing to put back any more
         fin = pd.read_parquet(FIN, columns=["company_id"])
         e, o = open_counts()
         lines.append(f"database: {len(fin):,} figures, {fin.company_id.nunique():,} companies; errors {e}, open warnings {o}")
         status = 0
-    except Exception as x:                 # any failure, expected or not: nothing half-done is kept
+        try:                                   # a two-minute read; the database is already published, so never a stop
+            run(*EXTREMES)
+            extremes_ok = True
+            lines.append(f"extremes to read: {EXTREMES_FILE}")
+        except Exception as x:
+            lines.append(f"extremes list not written: {x}")
+    except BaseException as x:             # any failure, expected or not, and Ctrl+C: nothing half-done is kept
+        if uni_saved:                      # the company list as before this update
+            restore_universe()
         if built:
             restore()
         lines.append(f"STOPPED: {x}. The database in use was not changed" + ("; the figures were put back as before the update." if built else "."))
         status = 1
     lines.append(f"time: {(time.time() - t0) / 60:.1f} min")
+    lines.append(f"report folder: {update_report.ROOT / stamp}")
     SUMMARY.parent.mkdir(parents=True, exist_ok=True)
     write_text(SUMMARY, "\n".join(lines) + "\n", encoding="utf-8")
+    try:                                       # this update's own folder (owner, 2026-11-18): never a stop
+        update_report.write_folder(stamp, SUMMARY, HELD, EXTREMES_FILE, BACKUP / FIN.name if built else None, FIN,
+                                   MANIFEST_BEFORE, paths.ESEF_MANIFEST, extremes_ok)
+    except Exception as x:
+        lines.append(f"report folder not written: {x}")
     print("\n".join(["", "UPDATE SUMMARY", *lines]))
+    release_lock()
     return status
 
 

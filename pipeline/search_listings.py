@@ -22,6 +22,8 @@ import yfinance as yf
 from pipeline import logs, paths
 from pipeline.list_yahoo_equities import HOME_SUFFIX
 from pipeline.match_universe import normalise
+from pipeline.http import SourceDown, Streak
+from pipeline.safe_write import write_csv
 
 CANDIDATES = paths.UNIVERSE_CANDIDATES
 GLEIF = paths.GLEIF_INFO
@@ -29,6 +31,7 @@ OUT = paths.YAHOO_SEARCH
 PAUSE_SECONDS = 0.7
 SUFFIX_TO_REGION = {v: k for k, v in HOME_SUFFIX.items()}
 
+DOWN_AFTER = 10               # searches failing in a row before Yahoo counts as down
 log = logging.getLogger("search_listings")
 
 
@@ -46,6 +49,10 @@ def region_of(symbol: str) -> str | None:
     return SUFFIX_TO_REGION.get(m.group(1)) if m else None
 
 
+class SearchFailed(RuntimeError):
+    """Yahoo did not answer: the company is not recorded as searched, so it is searched again."""
+
+
 def search(query: str) -> list[dict]:
     for wait in (5, 20, None):
         try:
@@ -55,7 +62,7 @@ def search(query: str) -> list[dict]:
         except Exception as e:
             if wait is None:
                 log.warning("search failed for %r: %s", query, e)
-                return []
+                raise SearchFailed(str(e)) from e
             time.sleep(wait)
 
 
@@ -69,26 +76,37 @@ def main() -> int:
     log.info("%d companies to search", len(todo))
 
     rows = []
+    streak = Streak(DOWN_AFTER, "Yahoo search")
     for i, c in enumerate(todo.itertuples(), 1):
         query = latin_name([c.filing_name] + names.get(c.lei, []))
         hits = {}
-        for q in dict.fromkeys([query, normalise(query)]):      # 'KBC Groep' misses KBC.BR; 'kbc' finds it
-            for h in search(q):
-                if h["quote_type"] == "EQUITY" and region_of(h["symbol"]):
-                    hits[h["symbol"]] = h
-            if any(region_of(s) == c.country.lower() for s in hits):
-                break
+        try:
+            for q in dict.fromkeys([query, normalise(query)]):      # 'KBC Groep' misses KBC.BR; 'kbc' finds it
+                for h in search(q):
+                    if h["quote_type"] == "EQUITY" and region_of(h["symbol"]):
+                        hits[h["symbol"]] = h
+                if any(region_of(s) == c.country.lower() for s in hits):
+                    break
+        except SearchFailed as e:
+            try:
+                streak.failed(e)
+            except SourceDown as down:
+                write_csv(pd.concat([done, pd.DataFrame(rows)], ignore_index=True), OUT, index=False)    # keep what was found
+                log.error("stopped: %s", down)
+                return 1
+            continue                                            # not recorded: searched again next time
+        streak.ok()
         hits = list(hits.values())
         rows += [{"lei": c.lei, "query": query, **h, "region": region_of(h["symbol"])} for h in hits] \
             or [{"lei": c.lei, "query": query}]                 # remember "searched, nothing found"
         if i % 100 == 0:
             log.info("%d/%d searched", i, len(todo))
-            pd.concat([done, pd.DataFrame(rows)]).to_csv(OUT, index=False)
+            write_csv(pd.concat([done, pd.DataFrame(rows)]), OUT, index=False)
         time.sleep(PAUSE_SECONDS)
 
     out = pd.concat([done, pd.DataFrame(rows)], ignore_index=True)
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    out.to_csv(OUT, index=False)
+    write_csv(out, OUT, index=False)
     log.info("done: %d companies searched, %d listings found", out.lei.nunique(), out.symbol.notna().sum())
     return 0
 

@@ -16,6 +16,7 @@ import pandas as pd
 from pipeline import logs, paths
 from pipeline.hints import Session
 from pipeline.http import get_json, make_session
+from pipeline.safe_write import write_csv
 
 BASE = "https://filings.xbrl.org"
 TOP_ECONOMIES = ["GB", "FR", "IT", "ES", "NL", "BE", "SE", "FI", "DK", "NO", "GR"]
@@ -60,7 +61,7 @@ def main() -> int:
         log.info("%s: %d filings", c, len(got))
     out = summarise(pd.DataFrame(rows))
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    out.to_csv(OUT, index=False)
+    write_csv(out, OUT, index=False)
     log.info("done: %d companies -> %s", len(out), OUT)
     return 0
 

@@ -20,6 +20,7 @@ import sys
 import pandas as pd
 
 from pipeline import logs, paths
+from pipeline.safe_write import write_csv
 
 FIN = paths.FINANCIALS
 OUT = paths.CROSS_LISTINGS
@@ -60,7 +61,7 @@ def main() -> int:
     # one SEC company should match one ESEF company: more than one means a coincidence to review
     res["ambiguous"] = res.duplicated("sec_company_id", keep=False) | res.duplicated("esef_company_id", keep=False)
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    res.to_csv(OUT, index=False)
+    write_csv(res, OUT, index=False)
     log.info("%d pairs, %d ambiguous -> %s", len(res), int(res.ambiguous.sum()), OUT)
     return 0
 

@@ -78,6 +78,21 @@ def apply_value_fixes(rows: list[dict], cid: str, facts: pd.DataFrame) -> list[d
                 if r.get("filing_id_latest") == r.get("filing_id") and r.get("value_latest") is not None and pd.notna(r.get("value_latest")):
                     r["value_latest"] = r["value_latest"] * float(f.value)
                 _add_note(r, f"value_fix: the report is tagged without its scale, x{float(f.value):g} (reference/value_fixes.csv)")
+        elif f.action == "currency":
+            # a report tagged with the wrong currency code: the numbers are right, the label is not (found
+            # 2026-11-17: Josef Manner FY2025 'FJD' for EUR, Wise FY2025 'GIP' for GBP; the next report repeats
+            # the same numbers under the right code). Only the label of money and per-share figures changes.
+            new = str(f.value).strip().upper()
+            assert re.fullmatch(r"[A-Z]{3}", new), f"currency fix {cid} {f.fiscal_year_end}: {f.value!r} is not a currency code"
+            for r in hit:
+                if unit_kind(r.get("unit", "")) not in ("currency", "currency_per_share"):
+                    continue
+                u = str(r["unit"])
+                cur = re.sub(r"(?i)iso4217:", "", u).split("/")[0]
+                if cur != new:
+                    r["unit"] = u.replace(cur, new, 1)
+                    _add_note(r, f"value_fix: the report tags {cur} for {new}; the next report repeats the numbers as {new} "
+                                 "(reference/value_fixes.csv)")
         elif f.action == "negate":
             # the page prints the figure in brackets (a loss) but the tag lacks sign="-" (Digital Bros FY2024)
             r = hit[0]

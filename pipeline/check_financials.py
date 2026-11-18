@@ -11,6 +11,16 @@
                  period ends within 7 days, same currency): <=2% ok, 2-20% definition difference
                  (warning), >20% error
 4. plausibility  assets > 0; |value| < 1e14 (errors); revenue < 0 and cash < 0 (net of overdrafts) are warnings
+5. newest year (stress test 2026-11-17: the checks needing a year on both sides never see it)
+   newest_jump        total assets, revenue or equity 8x or more from the year before (warning)
+   currency_switch    the newest year's currency differs from the year before (warning)
+   currency_vs_yahoo  any year's currency differs from Yahoo's financial currency (warning)
+   currency_blip      any year's currency differs from both neighbouring years (warning)
+   market_value       market value 0.02-200x the newest book equity, else a warning (a consistent scale or currency error)
+   vs_assets          cash, capex, dividends above total assets, operating cash flow above 5x (warning)
+   newest_flow        the newest year's cash, capex, dividends or operating cash flow 300x from the year before (warning)
+   restated_scale     first and later report 100x+ apart by a power of ten (warning)
+   and an EPS warning whose first report fits is never explained by a rule
 
 Every warning gets an explanation (a rule, or reference/reviewed_warnings.csv) or stays open.
 Writes data/checks/financials_issues.csv and data/checks/financials_vs_yahoo.csv.
@@ -25,26 +35,31 @@ import pandas as pd
 from pipeline import logs, paths
 # the checks, by topic; re-exported so `from pipeline.check_financials import X` works for all of them
 from pipeline.financial_checks.common import (BALANCE_METRICS, YAHOO, YAHOO_LINES, issue, log, yahoo_line)
-from pipeline.financial_checks.statements import (JUMP_METRICS, check_currency, check_identity, check_jumps,
-                                                  check_plausibility, check_scale_breaks, check_sign)
+from pipeline.financial_checks.statements import (JUMP_METRICS, NEWEST_METRICS, check_currency, check_currency_blip, check_currency_switch,
+                                                  check_newest_flows, check_vs_assets,
+                                                  check_identity, check_jumps, check_newest_year, check_plausibility,
+                                                  check_restated_scale, check_scale_breaks, check_sign)
 from pipeline.financial_checks.eps import (check_eps_diluted, check_eps_implied, check_eps_scale,
                                            consensus_shares)
-from pipeline.financial_checks.yahoo import (_shown_filing, check_wrong_accounts, compare_yahoo)
+from pipeline.financial_checks.yahoo import (_shown_filing, check_currency_vs_yahoo, check_market_value, check_wrong_accounts,
+                                             compare_yahoo)
 from pipeline.financial_checks.reviews import (REVIEWED, SECTOR_TOP_LINES, VOLATILE, explain, row_value,
                                                same_figure, stamp_reviews)
 from pipeline.safe_write import write_csv
 
 
 __all__ = [
-    'BALANCE_METRICS', 'JUMP_METRICS', 'REVIEWED', 'SECTOR_TOP_LINES', 'VOLATILE', 'YAHOO', 'YAHOO_LINES',
+    'BALANCE_METRICS', 'JUMP_METRICS', 'NEWEST_METRICS', 'REVIEWED', 'SECTOR_TOP_LINES', 'VOLATILE', 'YAHOO', 'YAHOO_LINES',
     '_shown_filing', 'check_currency', 'check_eps_diluted', 'check_eps_implied', 'check_eps_scale',
     'check_identity', 'check_jumps', 'check_plausibility', 'check_scale_breaks', 'check_sign',
+    'check_newest_year', 'check_restated_scale', 'check_currency_switch', 'check_currency_vs_yahoo', 'check_currency_blip', 'check_market_value', 'check_vs_assets', 'check_newest_flows',
     'check_wrong_accounts', 'compare_yahoo', 'consensus_shares', 'explain', 'issue', 'log', 'row_value',
     'same_figure', 'stamp_reviews', 'yahoo_line', 'FIN', 'OUT', 'OUT_Y', 'main',
 ]
 
 
 FIN = paths.FINANCIALS
+MIRROR = "opposite signs: a sign slip, never explained by a rule"
 OUT = paths.FINANCIALS_ISSUES
 OUT_Y = paths.FINANCIALS_VS_YAHOO
 
@@ -64,12 +79,19 @@ def main(argv: list[str] | None = None) -> int:
         write_csv(rv, REVIEWED, index=False)
         log.info("reviews stamped with their figure: %d", n)
     tickers = dict(zip(companies.company_id, companies.yf_ticker))
-    issues = check_identity(w) + check_eps_scale(w, tickers) + check_eps_implied(w, tickers) + check_eps_diluted(w, tickers) + check_sign(w) + check_currency(w) +         check_jumps(w) + check_scale_breaks(w) + check_plausibility(w) + check_wrong_accounts(w, tickers)
+    issues = (check_identity(w) + check_eps_scale(w, tickers) + check_eps_implied(w, tickers) + check_eps_diluted(w, tickers)
+              + check_sign(w) + check_currency(w) + check_jumps(w) + check_scale_breaks(w) + check_plausibility(w)
+              + check_wrong_accounts(w, tickers)
+              + check_newest_year(w) + check_restated_scale(w) + check_currency_switch(w, tickers)
+              + check_currency_vs_yahoo(w, tickers) + check_currency_blip(w) + check_market_value(w, tickers)
+              + check_vs_assets(w, tickers) + check_newest_flows(w))
     y = compare_yahoo(w, tickers)
     y["band"] = pd.cut(y["diff"].abs(), [-1, 0.02, 0.20, float("inf")], labels=["ok", "definition", "error"])
     for r in y[y.band == "error"].itertuples():
+        mirror = -1.02 <= r.ours / r.yahoo <= -0.98          # the same figure with the other sign (battery round 4)
         issues.append(issue("vs_yahoo", "warning", r.company_id, r.fiscal_year_end, r.metric,
-                            f"ours {r.ours:,.0f} vs Yahoo {r.yahoo:,.0f} ({r.diff:+.1%})"))
+                            f"ours {r.ours:,.0f} vs Yahoo {r.yahoo:,.0f} ({r.diff:+.1%})"
+                            + (f" ({MIRROR})" if mirror else "")))
     OUT.parent.mkdir(parents=True, exist_ok=True)
     issues = explain(pd.DataFrame(issues, columns=["check", "severity", "company_id", "fiscal_year_end", "metric", "detail"]), w, y)
     write_csv(issues, OUT, index=False)

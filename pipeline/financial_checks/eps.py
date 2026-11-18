@@ -18,13 +18,42 @@ def check_eps_scale(w: pd.DataFrame, tickers: dict | None = None) -> list[dict]:
     ratio = p.eps_basic * p.shares_weighted_basic / p.net_income
     # EPS is printed rounded (to the cent): half a cent per share is within the fit (D41)
     rounding = (p.eps_basic * p.shares_weighted_basic - p.net_income).abs() <= 0.005 * p.shares_weighted_basic.abs()
+    first = first_report_fits(w)
     for (cid, end), r in ratio[((ratio - 1).abs() > 0.05) & ~rounding].items():
         sev = "error" if (r > 50 or 0 < r < 0.02) else "warning"     # x1000 scale errors; negative or small gaps: preferred dividends etc.
         ye = yahoo_line(tickers, cid, end, "Basic EPS", cache) if tickers else None
         same = bool(ye) and abs(p.eps_basic[(cid, end)] / ye - 1) <= 0.02
         out.append(issue("eps_scale", sev, cid, end, "eps_basic", f"EPS x shares / net income = {r:.3f}"
-                         + (" (Yahoo shows the same EPS)" if same else "")))
+                         + (" (Yahoo shows the same EPS)" if same else "")
+                         + (" (opposite signs: a sign slip, never explained by a rule)" if r < 0 else "")
+                         + (f" ({FIRST_FITS})" if first.get((cid, end), False) else "")))
     return out
+
+
+FIRST_FITS = "the first report fits: a later report's figure breaks it"
+RESTATED_LIMIT = 0.20     # restatements up to 20% with EPS as first reported are common (discontinued operations)
+
+
+def first_report_fits(w: pd.DataFrame) -> dict:
+    """(company_id, fiscal_year_end) -> True when EPS x shares = net income holds on the figures as
+    first reported but a later report changed one of them by more than 20% (stress test 2026-11-17: a
+    10-K/A with net income 1.25x and the same EPS was explained away as the company's own EPS basis).
+    Such a warning is never explained by the EPS-basis rules: the later report needs a look. Smaller
+    restatements with EPS as first reported are common (9 in the data, 5-17%: discontinued operations)."""
+    if "value_reported" not in w.columns:
+        return {}
+    need = ["eps_basic", "shares_weighted_basic", "net_income"]
+    v = w.pivot_table(index=["company_id", "fiscal_year_end"], columns="metric", values="value", aggfunc="first")
+    f = w.pivot_table(index=["company_id", "fiscal_year_end"], columns="metric", values="value_reported", aggfunc="first")
+    if not set(need) <= set(v.columns) or not set(need) <= set(f.columns):
+        return {}
+    f = f[need].dropna()
+    f = f[f.net_income != 0]
+    fits = ((f.eps_basic * f.shares_weighted_basic / f.net_income - 1).abs() <= 0.05) | \
+        ((f.eps_basic * f.shares_weighted_basic - f.net_income).abs() <= 0.005 * f.shares_weighted_basic.abs())
+    v = v.reindex(f.index)[need]
+    moved = ((v - f).abs() > RESTATED_LIMIT * f.abs()).any(axis=1)
+    return (fits & moved).to_dict()
 
 
 def check_eps_diluted(w: pd.DataFrame, tickers: dict | None = None) -> list[dict]:

@@ -38,6 +38,7 @@ import pandas as pd
 
 from pipeline import logs, paths
 from pipeline.esef_dims import own_statements
+from pipeline.safe_write import write_csv
 
 MANIFEST = paths.ESEF_MANIFEST
 UNIVERSE = paths.UNIVERSE
@@ -95,7 +96,7 @@ def main() -> int:
     shifts = pd.read_csv(SHIFTS, dtype=str).set_index("fxo_id").shift_years.astype(int).to_dict() if SHIFTS.exists() else {}
     parent_only = set(pd.read_csv(PARENT_ONLY, dtype=str).fxo_id) if PARENT_ONLY.exists() else set()
     m["facts_shift_years"] = 0
-    changed = 0
+    before = m[["period_end", "annual_check"]].copy()
     for i, r in m[m.status == "ok"].iterrows():
         f = own_statements(pd.read_parquet(r.file, columns=["concept", "period_type", "start", "end", "dimensions"]), r.lei)
         meta = date.fromisoformat(r.period_end_meta)
@@ -109,9 +110,6 @@ def main() -> int:
             end = end.replace(year=end.year + k)
             log.info("%-10s %s: facts dated %d year(s) early (reference/esef_date_shifts.csv) -> %s", r.yf_ticker, r.fxo_id, k, end)
         m.at[i, "facts_shift_years"] = k
-        if str(end) != r.period_end or annual != r.annual_check:
-            changed += 1
-            log.info("%-10s %s -> period %s, %s (was %s)", r.yf_ticker, r.period_end_meta, end, annual, r.annual_check)
         m.at[i, "period_end"] = str(end)
         m.at[i, "annual_check"] = annual
     m["duplicate_of_later"] = False
@@ -119,7 +117,15 @@ def main() -> int:
     dup = ok.duplicated(["lei", "period_end"], keep="last")
     m.loc[ok.index[dup], "duplicate_of_later"] = True
     m.loc[ok.index[dup], "annual_check"] = "duplicate"
-    m.to_csv(MANIFEST, index=False)
+    # counted after the duplicates are marked: a duplicate is first re-checked as annual, and
+    # counting before this step reported every duplicate as changed on every run
+    now = m[["period_end", "annual_check"]].fillna("").astype(str)
+    moved = m[(now != before.fillna("").astype(str)).any(axis=1)]
+    for r in moved.itertuples():
+        log.info("%-10s %s -> period %s, %s (was %s, %s)", r.yf_ticker, r.period_end_meta, r.period_end, r.annual_check,
+                 before.period_end[r.Index], before.annual_check[r.Index])
+    changed = len(moved)
+    write_csv(m, MANIFEST, index=False)
     log.info("done: %d reports changed; now %s", changed, m.annual_check.value_counts().to_dict())
     return 0
 

@@ -234,11 +234,18 @@ def plan(companies: pd.DataFrame, ids: pd.DataFrame, financials: pd.DataFrame | 
         return {"full": True, "reason": "no stored fingerprints"}
     if RULES_STORE.read_text().strip() != rules_fingerprint():
         return {"full": True, "reason": "the shared rules changed (build code, metric map, definitions or sector table)"}
+    changed, removed = changed_inputs(companies, ids, financials)
+    return {"full": False, "changed": changed, "removed": removed}
+
+
+def changed_inputs(companies: pd.DataFrame, ids: pd.DataFrame, financials: pd.DataFrame) -> tuple[set, set]:
+    """Companies whose inputs changed since their stored fingerprint, or that are new; and the
+    ones that left the universe. Needs a stored fingerprint file."""
     old = pd.read_csv(STORE, dtype=str).set_index("company_id").fingerprint
     now = fingerprints(companies, ids, financials).set_index("company_id").fingerprint
     changed = {c for c, f in now.items() if old.get(c) != f}
     removed = set(old.index) - set(now.index)
-    return {"full": False, "changed": changed, "removed": removed}
+    return changed, removed
 
 
 def save(companies: pd.DataFrame, ids: pd.DataFrame, financials: pd.DataFrame, only: set | None = None,

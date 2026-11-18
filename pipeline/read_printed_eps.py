@@ -31,6 +31,7 @@ import pandas as pd
 
 from pipeline import logs, paths
 from pipeline.http import get_json, make_session
+from pipeline.safe_write import write_csv
 
 ISSUES = paths.FINANCIALS_ISSUES
 FINANCIALS = paths.FINANCIALS
@@ -137,7 +138,7 @@ def main() -> int:
         log.info("%d/%d %s: %d EPS facts", n, len(todo), fid, len(got))
         if n % 10 == 0 or n == len(todo):
             done = pd.concat([done, pd.DataFrame(rows, columns=COLS)], ignore_index=True)
-            done.to_csv(OUT, index=False)
+            write_csv(done, OUT, index=False)
             rows = []
     return 0
 

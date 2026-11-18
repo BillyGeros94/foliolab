@@ -184,3 +184,18 @@ def test_sec_company_checks():
     assert {"restated", "assets_ne_liabilities_and_equity", "missing_years"} <= checks
     old = good.assign(filed=d("2024-01-01"))
     assert "stopped_filing" in {i["check"] for i in check_sec_company("X", old, today="2026-11-15")}
+
+
+def test_raw_source_checks_report_without_failing_in_the_update(tmp_path, monkeypatch):
+    # first live update (2026-11-18): checks.py exits 1 whenever any source error exists (always ~4,700),
+    # which stopped the update; inside the update it reports
+    from pipeline import checks
+    err = [{"source": "esef", "check": "download_failed", "severity": "error", "company": "X", "detail": "x"}]
+    for f in ("run_esef", "run_sec", "run_prices", "run_fx"):
+        monkeypatch.setattr(checks, f, (lambda e: (lambda: e))(err if f == "run_esef" else []))
+    monkeypatch.setattr(checks, "OUT", tmp_path / "issues.csv")
+    monkeypatch.setattr(checks.logs, "setup", lambda: None)
+    assert checks.main([]) == 1                      # on its own: strict, as before
+    assert checks.main(["--report"]) == 0            # in the update
+    from pipeline import update
+    assert ["pipeline.checks", "--report"] in update.FETCH_STEPS
