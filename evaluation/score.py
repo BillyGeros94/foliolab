@@ -16,7 +16,9 @@ Run from the repo root:  python -m evaluation.score [--agent stub|templates]
 """
 
 import argparse
+import json
 import sys
+import time
 from pathlib import Path
 
 import duckdb
@@ -24,6 +26,7 @@ import duckdb
 from evaluation.questions import QUESTIONS
 
 SERVING = Path("data/serving.duckdb")
+RUNS = Path("data/checks/eval_runs")          # private: every run of the real agent
 TOLERANCE = 0.02
 from agent.catalog import TEMPLATES as _CATALOG  # noqa: E402
 
@@ -126,21 +129,54 @@ def failures(results: list[dict]) -> str:
                      f"numbers {r['answer_ok']}" for r in bad)
 
 
+def groq_agent(con: duckdb.DuckDBPyConnection, log: list):
+    """The real agent (step 6): router and templates; the writer off (the numbers are scored, not the prose)."""
+    from agent.agent import Agent
+    from agent.llm import Groq
+    ag = Agent(con, Groq(max_wait=120), write=False)     # an evaluation waits out a minute's reset; the app does not
+
+    def agent(question: str, history: list[str]) -> dict:
+        r = ag.ask(question, history)
+        log.append({"question": question, "kind": r.kind, "template": r.template, "params": r.params, "route": r.route,
+                    "text": r.text, "calls": r.calls, "tokens": r.tokens, "seconds": round(r.seconds, 2)})
+        return {"kind": r.kind, "template": r.template, "params": r.params, "rows": r.rows}
+    return agent, ag
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Score an agent on the evaluation set")
-    ap.add_argument("--agent", default="stub", choices=["stub", "templates"], help="which agent")
+    ap.add_argument("--agent", default="stub", choices=["stub", "templates", "groq"], help="which agent")
+    ap.add_argument("--only", nargs="*", help="question IDs to run (default: all)")
     args = ap.parse_args(argv)
-    if args.agent == "templates":
+    questions = [q for q in QUESTIONS if not args.only or q["id"] in args.only]
+    log: list = []
+    if args.agent in ("templates", "groq"):
         from agent.data import connect
         con = connect(SERVING)
-        agent = template_oracle(con)
+        if args.agent == "templates":
+            agent = template_oracle(con)
+        else:
+            agent, ag = groq_agent(con, log)
     else:
         con = duckdb.connect(str(SERVING), read_only=True)
         agent = stub_agent
-    results = score(agent, con)
+    t0 = time.time()
+    results = score(agent, con, questions)
     print(report(results))
     if failures(results):
         print("not right:\n" + failures(results))
+    if args.agent == "groq":
+        u = ag.llm.usage
+        print(f"\nmodel calls {u.calls}, tokens {u.prompt_tokens} in + {u.completion_tokens} out "
+              f"({(u.prompt_tokens + u.completion_tokens) / max(1, len(questions)):.0f} a question), "
+              f"waited for the rate limit {u.waited:.0f}s, total {time.time() - t0:.0f}s")
+        out = RUNS / time.strftime("%Y-%m-%d_%H%M%S.json")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        by_q = {q["question"]: q["id"] for q in QUESTIONS}
+        for e in log:
+            e["id"] = by_q.get(e["question"])
+        out.write_text(json.dumps({"results": results, "log": log}, indent=1, default=str), encoding="utf-8")
+        print(f"run saved: {out}")
     return 0
 
 

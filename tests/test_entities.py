@@ -23,6 +23,8 @@ ALIASES = [
     ("CIK:4", "FactSet", "name"),
     ("CIK:5", "JPMorgan Chase", "name"), ("CIK:5", "JP Morgan", "reviewed"),
     ("LEI:HC", "High Co. SA", "name"), ("LEI:OR", "Orange S.A.", "name"),
+    ("LEI:TC", "Toyota Caetano Portugal, S.A.", "name"), ("LEI:BC", "Better Collective A/S", "name"),
+    ("LEI:IW", "Italian Wine Brands S.p.A.", "name"),
 ]
 
 
@@ -122,3 +124,11 @@ def test_everyday_words_are_companies_only_with_a_capital(r):
     assert ids(r, "Is Apple's 2024 net margin high for a US technology company?") == ["CIK:1"]   # not High Co
     assert ids(r, "Orange revenue 2024") == ["LEI:OR"]
     assert ids(r, "an orange juice maker") == []
+
+
+def test_one_word_start_of_a_name_is_never_accepted_silently(r):
+    x = r.resolve("revenue of Toyota")                       # only Toyota Caetano Portugal starts so
+    assert x.companies == [] and [c for c, _ in x.ambiguous[0]["candidates"]] == ["LEI:TC"]
+    assert ids(r, "Is Nvidia's ROE better than its peers?") == []     # "better" is a word, not Better Collective
+    x = r.resolve("which italian companies do you cover")
+    assert x.companies == [] and x.ambiguous == [] and x.countries == ["IT"]

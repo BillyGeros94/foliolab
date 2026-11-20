@@ -5,7 +5,8 @@ Companies, by every alias in the serving database (names, legal names, Yahoo's n
 and former names), compared after removing accents, punctuation and legal forms ("L'Oreal S.A." -> "l oreal",
 also written "loreal"):
   1. exact:   the words of the question equal an alias ("Inditex", "Loreal", "JP Morgan", "H&M")
-  2. prefix:  the first words of a name ("Alpha" -> Alpha Bank, Alpha Real Estate Services, ...)
+  2. prefix:  the first words of a name ("Alpha" -> Alpha Bank, Alpha Real Estate Services, ...); one word only when
+              capitalised and never accepted silently ("Toyota" -> "Do you mean Toyota Caetano Portugal?")
   3. typo:    a letter or two off ("Novo Nordsk", "Nvidea"), word by word: the same number of words, each typo'd word
               at least 4 letters with its first letter right (1 edit up to 8 letters, 2 up to 14, 3 beyond), common
               words exact - so "Electronics" never becomes "TT Electronics" and "earn next" never "Euronext"
@@ -235,9 +236,13 @@ class Resolver:
                 kind, ids = self.match(" ".join(span_words))
                 if not ids:
                     continue
+                one_word_prefix = kind == "prefix" and size == 1
+                if one_word_prefix and (span_words[0] in PLACE_WORDS or not re.search(
+                        rf"(?<![A-Za-z]){span_words[0][0].upper()}{re.escape(span_words[0][1:])}", question)):
+                    continue                              # "better", "italian": words, not the start of a name
                 for j in range(i, i + size):
                     used[j] = True
-                if len(ids) == 1:
+                if len(ids) == 1 and not one_word_prefix:
                     cid = next(iter(ids))
                     found.append((i, cid))
                     r.how.setdefault(cid, kind)

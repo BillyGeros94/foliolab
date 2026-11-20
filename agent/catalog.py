@@ -34,16 +34,20 @@ GROUP = {"country": ("country", False), "region": ("region", False), "sector": (
 TEMPLATES = {
     "company_snapshot": {
         "companies": (1, 1),
-        "answers": "All of one company's figures: one year, or a few years side by side (its statements).",
+        "answers": "ALL of one company's figures when no single metric is named: one year, or a few years side by "
+                   "side (its statements).",
         "use_when": ["Show me Nestle's figures", "How is Apple doing?", "Heineken N.V.'s figures for 2021-2024"],
-        "not_when": "one metric over time (metric_trend); against its peers (peer_benchmark)",
+        "not_when": "any question naming a metric such as revenue, net income, cash or assets (metric_trend); "
+                    "against its peers (peer_benchmark)",
         "params": {"company": ("company", True), "year": ("year", False), "from_year": ("year", False),
                    "to_year": ("year", False), "currency": ("currency", False)},
         "chart": "table"},
     "metric_trend": {
         "companies": (1, 1),
-        "answers": "One company, one reported metric, one or more years; optionally a ratio beside it.",
-        "use_when": ["Toyota revenue since 2020", "Apple's revenue in 2024", "Apple's revenue and net margin"],
+        "answers": "One company and one NAMED reported metric (revenue, net income, cash, assets, EPS...), one or more "
+                   "years, also a single figure; a metric AND a ratio together ('revenue and net margin') = the metric "
+                   "with overlay_ratio.",
+        "use_when": ["Apple's revenue in 2024", "Toyota revenue since 2020", "Apple's revenue and net margin"],
         "not_when": "several companies (compare_companies); a ratio alone (ratio_trend); its rank or peers "
                     "(peer_benchmark)",
         "params": {"company": ("company", True), "metric": ("metric", True), "from_year": ("year", False),
@@ -66,7 +70,8 @@ TEMPLATES = {
                      "largest European companies by market value", "highest dividend yields in Spain",
                      "what share of Greek bank deposits does each bank hold?"],
         "not_when": "named companies (compare_companies); several conditions (screen); growth (growth_compare); "
-                    "a group's total over time (group_trend)",
+                    "a group's total over time (group_trend); ranked by one measure but showing another, e.g. 'the "
+                    "equity ratio of the 5 largest banks by assets' (sql)",
         "params": {"metric": ("measure", True), "n": ("n", False), "order": ("order", False), "year": ("year", False),
                    **GROUP, "currency": ("currency", False), "show_share": ("bool", False)},
         "chart": "horizontal bars, ranked; one segmented bar for shares of a total (6 or fewer)"},
@@ -152,7 +157,8 @@ TEMPLATES = {
         "companies": (0, 0),
         "answers": "Which companies the data holds: a list for a group, or counts by country and sector, with the "
                    "years covered.",
-        "use_when": ["Which Greek companies do you have?", "How many banks are in the data?", "What do you cover?"],
+        "use_when": ["Which Greek companies do you have? (a list)", "How many banks are in the data?",
+                     "Which countries have the most banks? (by: country)", "What do you cover? (by: country)"],
         "not_when": "any figure (the other templates)",
         "params": {**GROUP, "by": ("by", False)},
         "chart": "bars of company counts (the list as a table)"},
@@ -319,6 +325,13 @@ def validate(template: str, params: dict, vals: Values) -> dict:
                 problems.append(f"{name}: needed")
             out[name] = None
             continue
+        if kind not in ("companies", "conditions"):
+            if isinstance(v, list) and len(v) == 1:
+                v = v[0]                              # ["Technology"] for one sector: the sector
+            if isinstance(v, (list, dict)):
+                problems.append(f"{name}: one value, not {v!r}")
+                out[name] = None
+                continue
         out[name] = _check(kind, v, vals, problems, name)
     for a, b in (("from_year", "to_year"), ("from_date", "to_date")):
         if out.get(a) is not None and out.get(b) is not None and out[a] > out[b]:
