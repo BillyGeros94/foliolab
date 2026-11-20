@@ -47,8 +47,8 @@ CSS = """
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
 :root { --bg: %(bg)s; --ink: %(ink)s; --ink2: %(ink2)s; --muted: %(muted)s; --line: %(line)s; --soft: %(soft)s;
   --mono: 'JetBrains Mono', ui-monospace, monospace; }
-.stApp, .stApp p, .stApp li, .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp textarea, .stApp button p
-  { font-family: 'Inter', system-ui, sans-serif; }
+.stApp, .stApp p, .stApp li, .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp textarea, .stApp button p,
+.hero, .hero .title, .brand, .note, .part { font-family: 'Inter', system-ui, sans-serif; }
 .block-container { max-width: 840px; padding-top: .6rem; padding-bottom: 2.5rem; }
 /* Streamlit's header is invisible but lies over the page: let clicks through, except on its own buttons */
 header[data-testid="stHeader"] { background: transparent; pointer-events: none; }
@@ -63,8 +63,13 @@ header[data-testid="stHeader"] button, header[data-testid="stHeader"] a { pointe
 .st-key-topbar { border-bottom: 1px solid var(--line); padding: .6rem 0; }
 .st-key-newchat button p { color: var(--bg) !important; }
 .st-key-totop { display: none; }
-[data-testid="stSidebar"] [data-testid="stExpander"] details { border: 0; }
-[data-testid="stSidebar"] [data-testid="stExpander"] p { font-size: .86rem; line-height: 1.55; color: var(--ink2); }
+.st-key-method button { border: 0 !important; background: transparent !important; min-height: 2.15rem; padding: 0 .4rem; }
+.st-key-method button p { font-size: .85rem; color: var(--muted); }
+.st-key-method button:hover p { color: var(--ink); }
+.st-key-method button [data-testid="stIconMaterial"] { display: none; }
+[data-testid="stPopoverBody"] { max-width: 440px; border: 1px solid var(--line); border-radius: 12px; }
+[data-testid="stPopoverBody"] p { font-size: .86rem; line-height: 1.55; color: var(--ink2);
+  font-family: 'Inter', system-ui, sans-serif; }
 .st-key-currency [data-baseweb="select"] > div { background: transparent; border: 1px solid var(--line);
   border-radius: 999px; min-height: 2.15rem; font-size: .85rem; }
 .st-key-newchat button { border-radius: 999px; min-height: 2.15rem; font-size: .85rem; }
@@ -129,6 +134,7 @@ header[data-testid="stHeader"] button, header[data-testid="stHeader"] a { pointe
   [class*="st-key-card_"] button strong { display: block; min-width: 0; }
   .st-key-topbar [data-testid="stHorizontalBlock"] { flex-wrap: nowrap; gap: .5rem; }
   .st-key-topbar [data-testid="stColumn"] { min-width: 0 !important; width: auto !important; flex: 0 0 5.6rem !important; }
+  .st-key-topbar [data-testid="stColumn"]:nth-child(2) { flex: 0 0 auto !important; }
   .st-key-topbar [data-testid="stColumn"]:first-child { flex: 1 1 auto !important; }
 }
 </style>
@@ -190,8 +196,11 @@ def typed(text: str):
 
 def top_bar():
     with st.container(key="topbar"):
-        left, mid, right = st.columns([5.6, 1.25, 1.35], vertical_alignment="center")
+        left, method, mid, right = st.columns([4.7, 0.9, 1.25, 1.35], vertical_alignment="center")
         left.markdown(f'<div class="brand">{MARK}<b>{BRAND}</b></div>', unsafe_allow_html=True)
+        with method.container(key="method"):
+            with st.popover("Method", width="stretch"):
+                methodology()
         mid.selectbox("Currency", CURRENCIES, key="currency", label_visibility="collapsed",
                       help="The currency answers are shown in; each figure is converted at the rate of its own period.")
         if right.button("New chat", key="newchat", type="primary", width="stretch"):
@@ -283,29 +292,26 @@ def show_answer(a, key: str, reply):
         st.markdown(f'<div class="note">{n}</div>', unsafe_allow_html=True)
 
 
-def sidebar():
+def methodology():
+    """Where the numbers come from: one click away from the top bar, on every screen."""
     c = coverage()
-    with st.sidebar:
-        st.markdown(f'<div class="brand">{MARK}<b>{BRAND}</b></div>', unsafe_allow_html=True)
-        st.caption(TAGLINE)
-        with st.expander("Methodology", expanded=True):
-            st.markdown(
-                f"**Data.** Annual reports filed with the SEC (US and foreign filers) and in the European ESEF format: "
-                f"{c['companies']:,} companies in {c['countries']} countries, latest filing {c['filed']:%d %b %Y}. "
-                "Share prices from Yahoo Finance.\n\n"
-                "**Numbers.** Every figure is the company's own reported figure; a language model only chooses how to "
-                "answer and writes the commentary, which may quote only numbers present in the data.\n\n"
-                "**Currencies.** ECB reference rates: income and cash flows at the fiscal-year average, balance sheets "
-                "at the year-end rate, prices at the day's rate. Reported values are always shown beside.\n\n"
-                "**Limits.** No forecasts, no investment advice; German, Swiss and Irish companies only where they file "
-                "with the SEC.")
+    st.markdown('<div class="mono" style="margin-bottom:.6rem">Method</div>', unsafe_allow_html=True)
+    st.markdown(
+        f"**Data.** Annual reports filed with the SEC (US and foreign filers) and in the European ESEF format: "
+        f"{c['companies']:,} companies in {c['countries']} countries, latest filing {c['filed']:%d %b %Y}. "
+        "Share prices from Yahoo Finance.\n\n"
+        "**Numbers.** Every figure is the company's own reported figure; a language model only chooses how to "
+        "answer and writes the commentary, which may quote only numbers present in the data.\n\n"
+        "**Currencies.** ECB reference rates: income and cash flows at the fiscal-year average, balance sheets "
+        "at the year-end rate, prices at the day's rate. Reported values are always shown beside.\n\n"
+        "**Limits.** No forecasts, no investment advice; German, Swiss and Irish companies only where they file "
+        "with the SEC.")
 
 
 def main():
     st.markdown(CSS % PALETTE[theme()], unsafe_allow_html=True)
     st.session_state.setdefault("messages", [])
     st.session_state.setdefault("asked", 0)
-    sidebar()
     top_bar()
     msgs = st.session_state.messages
     if not msgs:
