@@ -5,6 +5,7 @@ Design (the data-viz method): a fixed colour order, colour-blind safe for adjace
 company keeps its colour within a chart: colours follow the series, not the rank); thin bars with rounded
 ends; 2px lines; a legend for two or more series, none for one; a tooltip on every mark; recessive grid;
 one y-axis per panel - amounts and a ratio go in two panels sharing the years, never on two scales.
+Colour only where it tells series apart: one series is drawn in ink ("single"), several in the fixed order.
 """
 
 import math
@@ -13,10 +14,10 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 THEMES = {
-    "light": {"surface": "#fcfcfb", "ink": "#0b0b0b", "ink2": "#52514e", "muted": "#898781", "grid": "#e1e0d9",
+    "light": {"surface": "#fbfbfa", "ink": "#0b0b0b", "single": "#3a3a37", "ink2": "#52514e", "muted": "#898781", "grid": "#e1e0d9",
               "axis": "#c3c2b7",
               "series": ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]},
-    "dark": {"surface": "#1a1a19", "ink": "#f0efec", "ink2": "#c3c2b7", "muted": "#898781", "grid": "#2c2c2a",
+    "dark": {"surface": "#0d0d0d", "ink": "#f0efec", "single": "#d6d5cf", "ink2": "#c3c2b7", "muted": "#898781", "grid": "#2c2c2a",
              "axis": "#383835",
              "series": ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#0ca30c", "#9085e9", "#e66767"]},
 }
@@ -55,6 +56,8 @@ def _layout(fig: go.Figure, title: str, mode: str, legend: bool, height: int = 4
 
 def _colours(names: list[str], mode: str) -> dict:
     s = THEMES[mode]["series"]
+    if len(names) == 1:
+        return {names[0]: THEMES[mode]["single"]}          # one series: identity needs no colour
     if len(names) > MAX_SERIES:
         raise ValueError(f"{len(names)} series: at most {MAX_SERIES} per chart")
     return {n: s[i] for i, n in enumerate(names)}
@@ -103,7 +106,7 @@ def bars(items: list[tuple[str, float]], title: str, x_title: str, percent: bool
             idx = [i for i, c in enumerate(colour_by) if c == s]
             fig.add_trace(_bar([labels[i] for i in idx], [vals[i] for i in idx], cols[s], s, horizontal, fmt, suffix))
     else:
-        fig.add_trace(_bar(labels, vals, t["series"][0], "", horizontal, fmt, suffix))
+        fig.add_trace(_bar(labels, vals, t["single"], "", horizontal, fmt, suffix))
     height = max(200, 30 * len(items) + 110) if horizontal else 420
     _layout(fig, title, mode, legend=bool(colour_by) and len(set(colour_by)) > 1, height=height)
     if len(items) <= MAX_LABELLED:
@@ -152,13 +155,13 @@ def bars_and_line(x: list, bar_values: list, bar_name: str, line_values: list, l
     div, suffix = scale(bar_values)
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.62, 0.38], vertical_spacing=0.08)
     fig.add_trace(go.Bar(x=x, y=[None if v is None else v / div for v in bar_values], name=bar_name,
-                         marker={"color": t["series"][0], "line": {"width": 0}},
+                         marker={"color": t["single"], "line": {"width": 0}},
                          hovertemplate=f"<b>{bar_name}</b><br>%{{x}}: %{{y:,.2f}} {suffix}<extra></extra>"), row=1, col=1)
     fig.add_trace(go.Scatter(x=x, y=line_values, name=line_name, mode="lines+markers",
-                             line={"width": 2, "color": t["series"][1]},
-                             marker={"size": 8, "color": t["series"][1], "line": {"width": 2, "color": t["surface"]}},
+                             line={"width": 2, "color": t["ink"]},
+                             marker={"size": 8, "color": t["ink"], "line": {"width": 2, "color": t["surface"]}},
                              hovertemplate=f"<b>{line_name}</b><br>%{{x}}: %{{y:.1%}}<extra></extra>"), row=2, col=1)
-    _layout(fig, title, mode, legend=True, height=520)
+    _layout(fig, title, mode, legend=False, height=520)       # each panel's axis title names it
     fig.update_xaxes(type="category", showgrid=False)
     fig.update_yaxes(title_text=f"{bar_name} {suffix}".strip(), tickformat=",.1f", row=1, col=1)
     fig.update_yaxes(title_text=line_name, tickformat=".0%", row=2, col=1)
@@ -204,7 +207,7 @@ def strip(points: list[tuple[str, float]], highlight: str, median: float, title:
                              hovertemplate=f"<b>%{{text}}</b><br>%{{x:{fmt}}}{' ' + suffix if suffix else ''}<extra></extra>"))
     fig.add_trace(go.Scatter(x=[v / div for _, v in me], y=[0] * len(me), text=[n for n, _ in me], mode="markers+text",
                              name=highlight, textposition="top center", textfont={"color": t["ink"], "size": 13},
-                             marker={"size": 16, "color": t["series"][0], "line": {"width": 2, "color": t["surface"]}},
+                             marker={"size": 16, "color": t["ink"], "line": {"width": 2, "color": t["surface"]}},
                              hovertemplate=f"<b>%{{text}}</b><br>%{{x:{fmt}}}{' ' + suffix if suffix else ''}<extra></extra>"))
     fig.add_vline(x=median / div, line={"color": t["ink2"], "width": 1, "dash": "solid"}, annotation_text="peers' median",
                   annotation_position="top", annotation_font={"color": t["ink2"], "size": 12})
@@ -227,7 +230,7 @@ def scatter(points: list[tuple[str, float, float]], title: str, x_title: str, y_
     fx, fy = (".1%" if x_percent else ",.2f"), (".1%" if y_percent else ",.2f")
     fig = go.Figure(go.Scatter(
         x=[p[1] / xdiv for p in points], y=[p[2] / ydiv for p in points], text=[p[0] for p in points],
-        mode="markers", marker={"size": 9, "color": t["series"][0], "opacity": 0.85,
+        mode="markers", marker={"size": 9, "color": t["single"], "opacity": 0.8,
                                 "line": {"width": 2, "color": t["surface"]}},
         hovertemplate=f"<b>%{{text}}</b><br>{x_title}: %{{x:{fx}}}{' ' + xs_suffix if xs_suffix else ''}"
                       f"<br>{y_title}: %{{y:{fy}}}{' ' + ys_suffix if ys_suffix else ''}<extra></extra>"))

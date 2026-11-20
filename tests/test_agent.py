@@ -82,9 +82,9 @@ def test_sql_decline_and_no_data(con):
 
 def test_follow_up_keeps_the_previous_turn(con):
     llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2023, to_year=2023),
-                   route("metric_trend", company="A", metric="revenue", from_year=2022, to_year=2022)])
-    r = Agent(con, llm, write=False).ask("and in 2022?", ["Alpha revenue 2023"])
-    assert r.rows == [("2022", 240.0)]
+                   route("metric_trend", company="A", metric="net_income", from_year=2023, to_year=2023)])
+    r = Agent(con, llm, write=False).ask("and its net income?", ["Alpha revenue 2023"])
+    assert r.rows == [("2023", 32.0)]
     prev = json.loads(llm.sent[1][2])["previous_turn"]
     assert prev["template"] == "metric_trend" and prev["params"]["company"] == "A"
 
@@ -98,7 +98,7 @@ def test_writer_numbers_must_be_in_the_table(con):
     llm = FakeLLM([route("compare_companies", companies=["A", "B"], metric="revenue", from_year=2023, to_year=2023),
                    "Alpha's revenue was EUR 999.9 bn, far above Beta."])           # an invented number
     r = Agent(con, llm).ask("Alpha vs Beta revenue 2023")
-    assert r.text == r.answer.text                                               # the template's own sentence stands
+    assert r.text.startswith(r.answer.text) and "4.4 times" in r.text          # the plain answer and the observations
     assert numbers_ok("Revenue was EUR 320.0 in 2023.", ["EUR 320.0", "2023"])
     assert not numbers_ok("Revenue was EUR 321.0.", ["EUR 320.0"])
 
@@ -134,3 +134,193 @@ def test_any_shape_the_model_sends_is_handled(con):
     assert ag.ask("tech companies by revenue 2023").kind == "answer"          # a one-item list is the value
     r = ag.ask("tech and energy companies by revenue 2023")                     # two values: a retry, never a crash
     assert r.kind == "answer" and "one value" in llm.sent[2][2]
+
+
+ASK = {"action": "ask_back", "template": None, "params": {}, "ask": "Which years?", "decline_reason": None}
+
+
+def test_a_reply_to_a_question_back_completes_it_and_keeps_the_context(con):
+    llm = FakeLLM([route("compare_companies", companies=["A", "B"], metric="revenue", from_year=2023, to_year=2023),
+                   ASK,
+                   route("growth_compare", companies=["A", "B"], metric="revenue", from_year=2021, to_year=2023)])
+    ag = Agent(con, llm, write=False)
+    r1 = ag.follow("Alpha vs Beta revenue 2023")
+    r2 = ag.follow("Which grew revenue fastest: Alpha and Beta?", r1)
+    assert r2.kind == "ask_back"
+    r3 = ag.follow("2021-2023", r2)
+    sent = json.loads(llm.sent[2][2])
+    assert sent["question"] == "Which grew revenue fastest: Alpha and Beta? 2021-2023"      # joined, not alone
+    assert sent["previous_turn"]["template"] == "compare_companies"                          # the context kept
+    assert r3.kind == "answer" and llm.usage.calls == 3                                      # one call a message
+
+
+def test_choosing_a_name_puts_it_in_place_of_the_ambiguous_one(con):
+    con.execute("INSERT INTO aliases VALUES ('D', 'Betamax Holdings', 'name')")
+    llm = FakeLLM([route("metric_trend", company="B", metric="revenue", from_year=2023, to_year=2023)])
+    ag = Agent(con, llm, write=False)
+    r1 = ag.follow("Betamax Holdings revenue 2023")
+    assert r1.kind == "ask_back" and llm.usage.calls == 0
+    r2 = ag.follow("Beta", r1)
+    assert json.loads(llm.sent[0][2])["question"] == "Beta revenue 2023" and r2.rows == [("2023", 72.0)]
+    con.execute("DELETE FROM aliases WHERE company_id = 'D' AND alias = 'Betamax Holdings'")
+
+
+def test_a_conversation_is_never_replayed(con):
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2023, to_year=2023),
+                   route("metric_trend", company="A", metric="revenue", from_year=2022, to_year=2022),
+                   route("metric_trend", company="A", metric="revenue", from_year=2021, to_year=2021)])
+    ag = Agent(con, llm, write=False)
+    r = None
+    for q in ("Alpha revenue 2023", "and its net income?", "and the total assets?"):
+        r = ag.follow(q, r)
+    assert llm.usage.calls == 3 and r.rows == [("2021", 160.0)]          # USD 200 at 1.25 (scripted reply)
+
+
+def test_several_things_at_once_are_several_answers(con):
+    llm = FakeLLM([{"action": "template", "template": None, "ask": None, "decline_reason": None, "params": {},
+                    "plans": [{"template": "compare_companies", "params": {"companies": ["A", "B"], "metric": "revenue",
+                                                                          "from_year": 2023, "to_year": 2023}},
+                              {"template": "ratio_trend", "params": {"companies": ["A", "B"], "ratio": "net_margin",
+                                                                    "from_year": 2023, "to_year": 2023}}]}])
+    r = Agent(con, llm, write=False).follow("Alpha and Beta: revenue and net margin in 2023")
+    assert r.kind == "answer" and [a.template for a in r.answers] == ["compare_companies", "ratio_trend"]
+    assert llm.usage.calls == 1
+
+
+def test_a_new_question_about_a_group_does_not_inherit_the_previous_companies(con):
+    llm = FakeLLM([route("compare_companies", companies=["A", "B"], metric="revenue", from_year=2023, to_year=2023),
+                   route("ranking", metric="revenue", country="GR", year=2023)])
+    ag = Agent(con, llm, write=False)
+    r1 = ag.follow("Alpha vs Beta revenue 2023")
+    r2 = ag.follow("the largest companies in Greece by revenue", r1)
+    assert r2.kind == "answer" and r2.template == "ranking"
+    _, system, user = llm.sent[1]
+    assert "\n- ranking:" in system and json.loads(user)["companies"] == []          # a group: nothing carried
+
+
+def test_a_period_only_follow_up_needs_no_model_call(con):
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2023, to_year=2023)])
+    ag = Agent(con, llm, write=False)
+    r1 = ag.follow("Alpha revenue 2023")
+    r2 = ag.follow("2021-2022", r1)
+    assert r2.kind == "answer" and r2.rows == [("2021", 160.0), ("2022", 240.0)] and llm.usage.calls == 1
+    r3 = ag.follow("and in 2020?", r2)
+    assert r3.rows == [("2020", 80.0)] and llm.usage.calls == 1
+
+
+def test_after_a_period_follow_up_the_companies_carry_on(con):
+    llm = FakeLLM([route("compare_companies", companies=["A", "B"], metric="revenue", from_year=2023, to_year=2023),
+                   route("compare_companies", companies=["A", "B"], metric="net_income", from_year=2022, to_year=2023)])
+    ag = Agent(con, llm, write=False)
+    r1 = ag.follow("Alpha vs Beta revenue 2023")
+    r2 = ag.follow("2022-2023", r1)                                   # no model call
+    assert r2.companies == ["A", "B"] and llm.usage.calls == 1
+    r3 = ag.follow("and their net income?", r2)
+    assert r3.kind == "answer" and json.loads(llm.sent[1][2])["companies"] != []
+
+
+def test_the_analysts_interpretation_uses_only_checked_numbers(con):
+    from agent.insights import facts
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2020, to_year=2023),
+                   "Alpha's revenue rose to EUR 320.0 in 2023. It went up +300.0% in total since 2020, the "
+                   "strongest year being 2021 (+100.0%) and growth slowing every year since."])
+    r = Agent(con, llm).ask("Alpha revenue since 2020")
+    assert r.text.startswith("Alpha's revenue rose to EUR 320.0") and llm.usage.calls == 2   # the writer's text accepted
+    obs = facts(r.answer, Agent(con, FakeLLM([])).vals, {"A": "Alpha"}, con)
+    assert any("+300.0% in total" in o and "a year on average" in o for o in obs)
+    assert any("strongest year was 2021 (+100.0%)" in o for o in obs)
+
+
+def test_number_check_reads_typographic_dashes_but_keeps_the_sign():
+    assert numbers_ok("a dip in 2023 (\u20111.0 %) and a fall of \u201325.7 %", ["-1.0%", "-25.7%", "2023"])
+    assert not numbers_ok("a rise of 25.7 %", ["-25.7%"]) or numbers_ok("a rise of 25.7 %", ["25.7"])
+    assert not numbers_ok("all exceed EUR 250 bn", ["EUR 251.0 bn", "EUR 260.8 bn"])          # no rounding
+
+
+def test_a_fall_written_in_words_matches_its_negative_figure():
+    assert numbers_ok("TotalEnergies fell 25.7 % from 2022 to 2024", ["-25.7%", "2022", "2024"])
+    assert not numbers_ok("TotalEnergies rose 25.7 % from 2022 to 2024", ["-25.7%", "2022", "2024"])     # wrong direction
+
+
+def test_interpretation_on_request_needs_no_router_call(con):
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2020, to_year=2023),
+                   "Alpha's revenue grew every year, +300.0% in total, with the strongest year 2021 (+100.0%)."])
+    ag = Agent(con, llm, write=False)
+    r1 = ag.follow("Alpha revenue since 2020")
+    r2 = ag.follow("What does this mean?", r1)
+    assert r2.kind == "answer" and r2.route["action"] == "interpret" and r2.route["accepted"]
+    assert llm.sent[1][0].endswith("20b") and llm.usage.calls == 2                 # the writer only, no router call
+    assert r2.template == r1.template and r2.companies == r1.companies             # the conversation goes on from the answer
+
+
+def test_advice_in_an_interpretation_is_never_shown(con):
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2020, to_year=2023),
+                   "Alpha's revenue rose +300.0% in total, so investors should consider buying it."])
+    ag = Agent(con, llm, write=False)
+    r2 = ag.follow("Is that good?", ag.follow("Alpha revenue since 2020"))
+    assert not r2.route["accepted"] and "should" not in r2.text and "+300.0% in total" in r2.text   # the observations
+
+
+def test_which_messages_ask_for_an_interpretation():
+    from agent.agent import EXPLAIN
+    for q in ["What does this mean?", "interpret it", "Is that good?", "explain please", "why?", "Why did it fall?",
+              "your take?", "τι σημαίνει;", "Σχολίασε"]:
+        assert EXPLAIN.match(q), q
+    for q in ["Apple revenue 2024", "and in 2023?", "Top 5 banks", "show it in dollars"]:
+        assert not EXPLAIN.match(q), q
+
+
+def test_the_answer_comes_back_in_the_questions_language(con):
+    from agent.agent import _decline_text, language
+    assert language("Ποια ήταν τα έσοδα της Apple το 2024;") == "el" and language("Apple revenue 2024") == "en"
+    assert _decline_text("advice", "el").startswith("Παρουσιάζω")
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2023, to_year=2023),
+                   "Τα έσοδα της Alpha το 2023 ήταν EUR 320,0."])
+    r = Agent(con, llm).ask("Ποια ήταν τα έσοδα της Alpha το 2023;")
+    assert "Write your whole reply in Greek" in llm.sent[1][2] and llm.sent[1][0].endswith("120b")   # the larger model
+    assert r.text == "Τα έσοδα της Alpha το 2023 ήταν EUR 320,0."             # the decimal comma read as 320.0
+
+
+def test_claims_are_checked_and_greek_advice_is_caught():
+    from agent.agent import ADVICE, CLAIMS, WRITER_SYSTEM, EXPLAIN_SYSTEM
+    assert CLAIMS in WRITER_SYSTEM and CLAIMS in EXPLAIN_SYSTEM
+    assert ADVICE.search("Η μετοχή φαίνεται ελκυστική") and ADVICE.search("Θα πρέπει να αγοράσετε")
+    assert not ADVICE.search("Τα έσοδα ήταν ακριβώς EUR 320,0")                   # "exactly" is not "expensive"
+    assert numbers_ok("τα έσοδα μειώθηκαν 25,7 %", ["-25.7%"])                    # a fall in Greek words
+
+
+def test_greek_falls_back_to_the_smaller_writer_when_the_larger_is_out_of_quota(con):
+    from agent.llm import Busy
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2023, to_year=2023),
+                   Busy("tokens per day"), "Τα έσοδα της Alpha το 2023 ήταν EUR 320.0."])
+    r = Agent(con, llm).ask("Ποια ήταν τα έσοδα της Alpha το 2023;")
+    assert [m for m, _, _ in llm.sent][1:] == ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+    assert r.text == "Τα έσοδα της Alpha το 2023 ήταν EUR 320.0."
+
+
+def test_the_readers_display_currency_applies_unless_another_is_asked(con):
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2023, to_year=2023),
+                   route("metric_trend", company="A", metric="revenue", from_year=2023, to_year=2023, currency="GBP")])
+    ag = Agent(con, llm, write=False)
+    r = ag.follow("Alpha revenue 2023", currency="USD")
+    assert r.params["currency"] == "USD" and r.rows == [("2023", 400.0)]               # as reported in USD
+    r = ag.follow("Alpha revenue 2023 in pounds", currency="USD")
+    assert r.params["currency"] == "GBP"                                               # asked for: it wins
+
+
+def test_words_of_direction_must_match_the_observations():
+    from agent.agent import direction_ok
+    rose = ["Revenue rose in every year shown.", "The strongest year was 2022 (+24.7%), the weakest 2021 (+9.0%, still growth)."]
+    assert not direction_ok("Revenue grew, with a modest decline in 2021.", rose, "How did revenue change?")
+    assert direction_ok("Revenue grew in every year, fastest in 2022.", rose, "How did revenue change?")
+    assert direction_ok("No. In fact revenue did not fall; it rose 9.0%.", rose, "Revenue fell in 2021, right?")
+    margin = ["Net margin fell in 2023 and rose or held in the other years."]
+    assert not direction_ok("Net margin improved consistently.", margin, "How did net margin change?")
+    assert direction_ok("Net margin dipped in 2023, then recovered.", margin, "How did net margin change?")
+    assert not direction_ok("Τα έσοδα παρουσίασαν μείωση το 2021.", rose, "Πώς άλλαξαν τα έσοδα;")
+    both = ["Revenue rose in every year shown.", "Net margin fell in 2023 and rose or held in the other years."]
+    q = "How did revenue and net margin change?"
+    assert not direction_ok("Revenue grew each year, with a modest dip in 2023.", both, q)       # the margin fell, not revenue
+    assert direction_ok("Net margin improved overall, falling only in 2023.", both, q)
+    assert direction_ok("Revenue rose every year while net margin dipped in 2023.", both, q)
+    assert not direction_ok("Net margin dipped in 2022.", both, q)                                # wrong year

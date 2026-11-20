@@ -39,6 +39,9 @@ basic diluted weighted flow flows payout fast faster fastest slow slower slowest
 kroner krone krona kronor franc francs zloty yen won yuan forint leu lei
 january february march april may june july august september october november december
 delete drop update insert ignore forget explain describe calculate predict
+poia poies poio poioi poiou poion poias einai itan ta to tis tou ton tin ti o i oi kai me se sto sti stin stis stous
+gia apo pos posa poso posi pou esoda kerdi kerdos zimies megalyteres megalyteri megalyteroi megalytera megalyteros
+mikroteres kalyteres etaireies etaireion etaireia etos etous fetos persi dose deixe sygkrine metochi metoches timi
 show tell give list compare comparison versus vs v much many what which who how plot chart graph table please figure figures
 revenue revenues sales income net profit profits loss losses earnings eps assets asset liabilities liability equity cash debt
 capex dividend dividends margin margins growth grew rate ratio return roe price prices share shares stock stocks value values
@@ -59,7 +62,8 @@ DEMONYMS = {
     "CZ": ["czechia", "czech"], "DE": ["germany", "german"], "DK": ["denmark", "danish"], "EE": ["estonia", "estonian"],
     "ES": ["spain", "spanish"], "FI": ["finland", "finnish"], "FR": ["france", "french"],
     "GB": ["uk", "united kingdom", "britain", "great britain", "british", "england", "english"],
-    "GR": ["greece", "greek", "hellenic"], "HU": ["hungary", "hungarian"], "IE": ["ireland", "irish"],
+    "GR": ["greece", "greek", "hellenic", "ellada", "elladas", "ellados", "elliniki", "ellinikes", "ellinikon",
+           "ellinika", "ellinikis", "ellinikoi"], "HU": ["hungary", "hungarian"], "IE": ["ireland", "irish"],
     "IS": ["iceland", "icelandic"], "IT": ["italy", "italian"], "LT": ["lithuania", "lithuanian"],
     "LU": ["luxembourg"], "LV": ["latvia", "latvian"], "NL": ["netherlands", "dutch", "holland"],
     "NO": ["norway", "norwegian"], "PL": ["poland", "polish"], "PT": ["portugal", "portuguese"],
@@ -89,7 +93,7 @@ SECTORS = {
     "Consumer Cyclical": ["consumer discretionary", "retail", "retailers", "automotive", "cars", "luxury", "apparel"],
     "Financial Services": ["financial", "financials", "insurance", "insurers", "asset management"],
 }
-BANK_WORDS = ["bank", "banks", "banking", "lenders"]
+BANK_WORDS = ["bank", "banks", "banking", "lenders", "trapeza", "trapezes", "trapezon", "trapezas"]
 # one-word company names that are everyday English: a company only when written with a capital ("Orange's revenue"),
 # never in lower case ("a high margin", "the capital ratio", "a solar company")
 CAPITALISED_ONLY = set("""
@@ -102,11 +106,23 @@ PLACE_KEY = {w: (kind, key) for kind, d in (("country", DEMONYMS), ("region", RE
 PLACE_WORDS = set(PLACE_KEY)
 
 
+GREEK = str.maketrans({"α": "a", "β": "v", "γ": "g", "δ": "d", "ε": "e", "ζ": "z", "η": "i", "θ": "th", "ι": "i",
+                       "κ": "k", "λ": "l", "μ": "m", "ν": "n", "ξ": "x", "ο": "o", "π": "p", "ρ": "r", "σ": "s",
+                       "ς": "s", "τ": "t", "υ": "y", "φ": "f", "χ": "ch", "ψ": "ps", "ω": "o"})
+
+
+def latin(s: str) -> str:
+    """Greek written in Latin letters (ELOT-like, accents dropped): "Εθνική Τράπεζα" -> "ethniki trapeza", so Greek
+    questions and the Greek names companies file under are read like the rest."""
+    s = "".join(c for c in unicodedata.normalize("NFD", str(s).lower()) if not unicodedata.combining(c))
+    return s.replace("ου", "ou").translate(GREEK)
+
+
 def norm(s: str, legal: bool = True) -> str:
-    """Accents, punctuation and (legal=True) legal forms removed: "L'Oreal S.A." -> "l oreal", "H&M" -> "h m".
-    Names are indexed both ways and questions read with legal forms kept: "Heineken N.V." and "Heineken Holding
-    N.V." differ only in a legal form ("holding"), so only the full name tells them apart."""
-    s = unicodedata.normalize("NFKD", str(s)).encode("ascii", "ignore").decode().lower()
+    """Accents, punctuation and (legal=True) legal forms removed: "L'Oreal S.A." -> "l oreal", "H&M" -> "h m"; Greek
+    in Latin letters. Names are indexed both ways and questions read with legal forms kept: "Heineken N.V." and
+    "Heineken Holding N.V." differ only in a legal form ("holding"), so only the full name tells them apart."""
+    s = unicodedata.normalize("NFKD", latin(s)).encode("ascii", "ignore").decode().lower()
     s = re.sub(r"[^a-z0-9 ]+", " ", s)
     if legal:
         s = re.sub(LEGAL_FORMS, " ", s)
@@ -114,7 +130,7 @@ def norm(s: str, legal: bool = True) -> str:
 
 
 def max_edits(n: int) -> int:
-    return 1 if n <= 8 else 2 if n <= 14 else 3
+    return 1 if n <= 10 else 2 if n <= 14 else 3          # "petrelaia" is not "petrolia": two slips in 9 letters
 
 
 def typo_ok(asked: list[str], name: list[str]) -> bool:
@@ -171,8 +187,8 @@ class Resolver:
                 if len(base) >= 2:
                     self.tickers.setdefault(base, set()).add(cid)
                 continue
-            if re.search(r"[\u0370-\u03ff\u1f00-\u1fff\u0400-\u04ff]", alias):
-                continue                                  # Greek or Cyrillic letters vanish in norm(): "ALPHA ΥΠΗΡΕΣΙΩΝ ..." would be "alpha"
+            if re.search(r"[\u0400-\u04ff]", alias):
+                continue                                  # Cyrillic letters vanish in norm() (Greek is transliterated)
             n = norm(alias)
             if not n:
                 continue                                  # a name in Greek letters only: nothing to compare
@@ -183,6 +199,7 @@ class Resolver:
             for k in range(1, len(words)):
                 self.first.setdefault(" ".join(words[:k]), set()).add(cid)
         self.choices = list(self.exact)
+        self.firsts = [k for k in self.first if " " in k]
 
     def match(self, span: str) -> tuple[str, set]:
         """('exact' | 'typo' | 'prefix' | '', company IDs) for one span of the question (already normalised)."""
@@ -193,12 +210,19 @@ class Resolver:
         if len(compact) >= 3 and span in self.first:
             return "prefix", self.first[span]
         if len(compact) >= 5:
-            found = process.extract(compact, self.choices, scorer=OSA.distance, score_cutoff=max_edits(len(compact)),
+            found = process.extract(span, self.choices, scorer=OSA.distance, score_cutoff=max_edits(len(compact)),
                                     limit=50)
             found = [(c, d) for c, d, _ in found if typo_ok(span.split(), c.split())]
             if found:
                 best = min(d for _, d in found)
                 return "typo", set().union(*(self.exact[c] for c, d in found if d == best))
+        words = span.split()
+        if len(words) >= 2 and len(compact) >= 8:      # the first words of a name with a slip each: Greek case
+            found = process.extract(span, self.firsts, scorer=OSA.distance, score_cutoff=max_edits(len(compact)), limit=50)
+            found = [(c, d) for c, d, _ in found if typo_ok(words, c.split())]     # endings ("Εθνικής Τράπεζας")
+            if found:
+                best = min(d for _, d in found)
+                return "prefix", set().union(*(self.first[c] for c, d in found if d == best))
         return "", set()
 
     def resolve(self, question: str) -> Resolution:

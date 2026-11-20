@@ -30,8 +30,11 @@ KINDS = {   # parameter kind -> the short form shown to the model
 RULES = """You route questions about listed companies' financial data. Our code runs the chosen template and gives the
 numbers: never answer from memory, never compute. Reply with one JSON object:
 {"action": "template"|"sql"|"ask_back"|"decline", "template": name or null, "params": {only the parameters used},
- "ask": question or null, "decline_reason": "advice"|"forecast"|"not_in_data"|"off_topic"|"unsafe" or null}
+ "plans": null or [up to 3 {"template": name, "params": {...}}], "ask": question or null,
+ "decline_reason": "advice"|"forecast"|"not_in_data"|"off_topic"|"unsafe" or null}
 - template: a candidate template that fits exactly. Use only company IDs from "companies"; never invent one.
+  A question asking for several things at once ("revenue, market value and profit of Apple and Microsoft") =
+  action "template" with "plans": one plan per thing, up to 3 (template and params as above).
 - sql: the data can answer but no candidate fits: two steps (one measure of the top N by ANOTHER measure, e.g.
   "the equity ratio of the 5 largest banks by assets"), a count of things, an unusual combination. A template that
   fits exactly always comes first; sql is for what no template covers, not for a template that only almost fits.
@@ -45,6 +48,12 @@ numbers: never answer from memory, never compute. Reply with one JSON object:
   latest year, today's market value, EUR, monthly prices, the top 10).
 - One year named ("in 2024", "the year ending January 2025" = 2025) = from_year and to_year both that year;
   "since 2020" = from_year 2020 and no to_year. A follow-up that names no year keeps the previous turn's years.
+- A short message that only changes or narrows something ("only technology companies", "and in Europe?", "by net
+  income instead", "show their share") is a follow-up: keep "previous_turn"'s template and its other parameters.
+- Questions may come in any language (Greek too): read them as they are; set countries, sectors and banks from the
+  question yourself when the message lists none; write "ask" in the question's language.
+- A question that states a claim ("Apple's revenue fell in 2024, right?", "Shell is bigger than BP?") = the template
+  that fetches the figures to check it (for a change over a year, include the year before); never decline it.
 - Growth with no metric named ("grew faster") = revenue. "Most valuable", "biggest by market cap" = market_value,
   for any group, the world included (our data are listed companies in Europe and North America).
 - Today is {today}. Fiscal years are named by the calendar year they end in; "last year" = {last_year}.
@@ -109,6 +118,11 @@ def parse_reply(text: str) -> dict:
     params = d.get("params") or {}
     if not isinstance(params, dict):
         raise ValueError("params is not an object")
-    return {"action": d["action"], "template": d.get("template"),
+    plans = d.get("plans") if isinstance(d.get("plans"), list) else None
+    plans = [{"template": x.get("template"), "params": {k: v for k, v in (x.get("params") or {}).items() if v is not None}}
+             for x in plans if isinstance(x, dict) and x.get("template")] if plans else None
+    if d["action"] == "template" and plans and not d.get("template"):
+        d = {**d, "template": plans[0]["template"]}
+    return {"action": d["action"], "template": d.get("template"), "plans": plans,
             "params": {k: v for k, v in params.items() if v is not None},
             "ask": d.get("ask"), "decline_reason": d.get("decline_reason") if d.get("decline_reason") in DECLINE else None}

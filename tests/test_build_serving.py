@@ -330,3 +330,17 @@ def test_shares_from_net_income_and_eps_when_not_reported():
     e = con.execute("SELECT shares, shares_source, market_value, pe FROM company_years WHERE company_id = 'E'").fetchone()
     assert e == (100.0, "net income / EPS", 3000.0, 15.0)            # 200 / 2.0 = 100 shares; P/E = 30 / 2.0
     assert con.execute("SELECT shares FROM company_years WHERE company_id = 'L'").fetchone() == (None,)   # signs disagree
+
+
+def test_a_locked_database_leaves_no_temporary_file(serving, tmp_path, monkeypatch):
+    from pathlib import Path as P
+    db, _ = serving
+    src = tmp_path / "full.duckdb"
+    out = tmp_path / "locked.duckdb"
+
+    def locked(self, target):
+        raise PermissionError("in use")
+    monkeypatch.setattr(P, "replace", locked)
+    with pytest.raises(PermissionError):
+        bs.build(src, out, tmp_path / "metrics.csv", **_no_reference(tmp_path))
+    assert not out.with_suffix(".building.duckdb").exists() and not (tmp_path / "locked.building.duckdb").exists()

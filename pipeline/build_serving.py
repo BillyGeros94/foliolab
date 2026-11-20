@@ -495,7 +495,11 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
         con.close()
         tmp.unlink(missing_ok=True)
         raise
-    tmp.replace(out)                         # only a complete build replaces the serving database
+    try:
+        tmp.replace(out)                     # only a complete build replaces the serving database
+    except OSError:                          # the database is open elsewhere (a running app on Windows): no leftovers
+        tmp.unlink(missing_ok=True)
+        raise
     return counts
 
 

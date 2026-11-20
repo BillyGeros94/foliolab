@@ -12,6 +12,7 @@
 Model-written SQL (level 2) comes in step 8: until then a "sql" route says the question needs a custom query.
 """
 
+import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -20,14 +21,118 @@ import duckdb
 
 from agent.catalog import TEMPLATES, ParamError, Values, candidates
 from agent.entities import Resolver
+from agent.insights import facts
 from agent.llm import ROUTER, WRITER, Busy, Groq
 from agent.prompt import parse_reply, system_prompt, user_message
 from agent.templates import Answer, run
 
 ROUTER_TOKENS = 400        # the reply's reserved length: counted against the minute's budget up front
-WRITER_TOKENS = 300
+WRITER_TOKENS = 600         # the answer and 2-3 sentences of interpretation (reasoning included)
+MAX_PLANS = 3              # one question asking for several things: at most three answers
 WRITE = {"metric_trend", "compare_companies", "ratio_trend", "group_trend", "growth_compare", "peer_benchmark",
-         "price_history"}
+         "price_history", "ranking", "valuation", "company_snapshot", "screen", "peer_scatter", "coverage",
+         "filing_source"}            # every answer: a claim in any question may need correcting, any language answered
+GREEK_LETTERS = re.compile(r"[\u0370-\u03ff\u1f00-\u1fff]")
+
+
+DECLINE = re.compile(r"\b(declin|decreas|fell|fall|drop|dip|slip|slid|shr[ai]nk|contract|retreat|weaken|downturn|"
+                     r"setback|eas(ed|ing)\b)|με[ιί][ωώο]|πτώσ|υποχώρ|κάμψ|συρρικν", re.I)
+STEADY = re.compile(r"\b(consistent|steadil|every year|each year|uninterrupted|without interruption)|"
+                    r"σταθερά|κάθε (χρόνο|έτος)|συνεχώς|αδιάλειπτ", re.I)
+DIRECTION = re.compile(r"^(?P<who>.+?) (?:rose in every year shown|fell in every year shown|fell in (?P<years>[\d, ]+) and)")
+
+
+def _directions(obs: list[str]) -> dict:
+    """{subject: years it fell} from our observations ("Revenue rose in every year shown." -> {"revenue": set()});
+    the subject is the measure's own words, without a company's name ("Microsoft's net margin" -> "net margin")."""
+    out = {}
+    for o in obs:
+        m = DIRECTION.match(o)
+        if not m:
+            continue
+        who = m["who"].split("'s ")[-1].strip().lower()
+        out[who] = {"all"} if "fell in every year" in o else set(re.findall(r"\d{4}", m["years"] or ""))
+    return out
+
+
+def direction_ok(text: str, obs: list[str], question: str) -> bool:
+    """Words of direction must match the observations: a fall is named only where one happened (in each sentence,
+    for the measures that sentence names, in the years it names), and "every year" or "consistently" only where the
+    observations say so. Digits are checked elsewhere; this catches the words."""
+    if DECLINE.search(question):
+        return True                      # the reader asked about a fall: the answer must be free to deny it
+    seen = " ".join(obs)
+    fell = bool(re.search(r"\bfell\b|swung|-\d|−\d", seen))
+    dirs = _directions(obs)
+    for sentence in re.split(r"(?<=[.!?;])\s+", text):
+        if not DECLINE.search(sentence):
+            continue
+        named = [w for w in dirs if w in sentence.lower()]
+        if not named:
+            if not fell:
+                return False             # "a modest decline in 2021" when nothing fell
+            continue
+        years = set(re.findall(r"\b(?:19|20)\d{2}\b", sentence))
+        falls = set().union(*(dirs[w] for w in named))
+        if not falls:
+            return False                 # every measure it names rose in every year
+        if years and "all" not in falls and not years & falls:
+            return False                 # "revenue ... a modest dip in 2023" when only the margin fell in 2023
+    if STEADY.search(text) and "in every year shown" not in seen and not STEADY.search(question):
+        return False                     # "improved consistently" when it fell in 2023
+    return True
+
+
+def language(text: str) -> str:
+    """'el' for a question in Greek, else 'en': the answer comes back in the question's language."""
+    return "el" if len(GREEK_LETTERS.findall(text)) >= 3 else "en"
+
+
+def writer_for(lang: str) -> str:
+    """The writer model: gpt-oss-20b writes English well; Greek it writes poorly (invented words), so Greek answers are
+    written by gpt-oss-120b (D71: quality first; ~900 tokens of the router's budget each)."""
+    return ROUTER if lang == "el" else WRITER
+
+
+def in_language(lang: str) -> str:
+    return ("\nWrite your whole reply in Greek. Keep every number exactly as it is written in the table (decimal point, "
+            "the same units such as EUR and bn). Use these Greek terms: peers = ομοειδείς εταιρείες (for banks: οι άλλες "
+            "τράπεζες), median = διάμεσος, percentage points = ποσοστιαίες μονάδες, revenue = έσοδα, net income = καθαρά "
+            "κέρδη, operating income = λειτουργικά κέρδη, return on equity = απόδοση ιδίων κεφαλαίων, net margin = "
+            "καθαρό περιθώριο κέρδους, total assets = σύνολο ενεργητικού, equity = ίδια κεφάλαια, market value = "
+            "χρηματιστηριακή αξία, dividend yield = μερισματική απόδοση, share price = τιμή μετοχής, fiscal year = "
+            "οικονομική χρήση, average annual growth = μέση ετήσια αύξηση.") if lang == "el" else ""
+RULES = """Rules: write every number in digits, never in words ("4", not "four" or "τέσσερις"), so it can be checked;
+use only numbers that appear in the table or the observations, copied exactly as written - never
+round, approximate, add up or give ranges ("over 250 bn", "around 180-190 bn"). Interpret, never advise: do not suggest,
+recommend or tell the reader what to do, and do not call anything attractive, cheap, expensive, undervalued or an
+opportunity. Do not explain causes from outside the data (no events, no news); no forecasts. Plain, confident English,
+no headings, no lists."""
+CLAIMS = """If the question states or assumes something about the figures ("revenue fell in 2024, right?", "Shell is
+smaller than BP", "it earned 500 bn"), check it against the table and the observations first: begin with a clear "Yes" or "No" (in
+Greek "Ναι" or "Όχι"), then the actual figures ("In fact, revenue rose 0.8%: EUR 360.8 bn against EUR 359.0 bn
+in 2023"). Correct only from the data given, politely, never from outside knowledge. An open question ("how did revenue
+change?") states nothing: never begin its answer with "Yes" or "No". Describe a direction (rose, fell, declined,
+improved every year) only as the observations state it: slower growth is still growth, never a decline. """
+WRITER_SYSTEM = """You are a financial analyst writing a short, professional note, in the measured style of an equity
+research report. First answer the question in one sentence; then interpret the result in 2-3 sentences: the trend,
+what stands out, how the companies compare, using the observations given. Tone: precise, neutral and formal; no
+exclamations, no hype or emotive words ("impressive", "stellar", "huge", "massive"), no rhetorical questions. """ + CLAIMS + RULES
+EXPLAIN_SYSTEM = """You are a financial analyst writing in the measured, formal style of an equity research report.
+The reader asks what an answer they have just seen means. Interpret
+it in 4-6 sentences: the main pattern, what stands out, how the values compare, what changed and how much, and what
+the data does not show (if they ask why, say the figures show what happened, not why). """ + CLAIMS + RULES
+# advice in any form makes an interpretation fall back to the plain answer, whatever the model wrote
+ADVICE = re.compile(r"\b(should|recommend\w*|consider(ing)?|advis\w*|attractive|undervalued|overvalued|cheap|expensive|"
+                    r"opportunit\w*|buy|sell|invest(ors?|ing|ment)?\s+(in|should)|worth\s+(buying|it))\b|"
+                    r"ελκυστικ\w*|υποτιμημέν\w*|υπερτιμημέν\w*|φθην(ή|ός|ές|ό|ά|η|ος|ες|ο|α)\b|"
+                    r"ακριβ(ή|ός|ές|ό|ά|η|ος|ες|ο|α)\b|ευκαιρί\w*|συνιστ\w*|προτείν\w*|αγοράσ\w*|πουλήσ\w*|"
+                    r"πρέπει\s+να", re.I)
+# "what does this mean?", "interpret it", "is that good?", "τι σημαίνει;": interpret the last answer, no new query
+EXPLAIN = re.compile(r"\s*(so\s+)?(what\s+does\s+(this|that|it)\s+(mean|tell|show)|interpret\w*|explain\w*|"
+                     r"what\s+do\s+you\s+make\s+of|is\s+(this|that|it)\s+(good|bad|high|low|a\s+lot|much|big|normal|expensive|cheap|strong|weak)|"
+                     r"(and\s+)?what\s+does\s+it\s+say|comment\w*|your\s+(view|take|reading)|why\b|"
+                     r"τι\s+σημαίνει|εξήγησε|ερμήνευσε|σχολίασε).{0,60}$", re.I)
 
 
 @dataclass
@@ -42,6 +147,16 @@ class Reply:
     tokens: int = 0
     seconds: float = 0.0
     companies: list = field(default_factory=list)
+    options: list = field(default_factory=list)      # an ambiguous name's candidates, for buttons in the app
+    ambiguous: str = ""                              # the name as the question wrote it
+    question: str = ""                               # the question as answered (a clarification joined to it)
+    context: dict | None = None                      # the answered turn this one followed
+    extra: list = field(default_factory=list)        # more answers, when one question asked for several things
+    interprets: "Reply | None" = None                # an interpretation: the answer it is about
+
+    @property
+    def answers(self) -> list:
+        return ([self.answer] if self.answer is not None else []) + list(self.extra)
 
     @property
     def rows(self):
@@ -58,22 +173,46 @@ class Agent:
         self.vals = Values.load(con)
         self.resolver = Resolver(con)
         self.names = dict(con.execute("SELECT company_id, name FROM companies").fetchall())
+        self.currency = None
         self.write = write
         self._cache: dict = {}
 
     def ask(self, question: str, history: list[str] | None = None) -> Reply:
-        """history: the earlier questions of the conversation, oldest first."""
-        key = (question.strip().lower(), tuple(h.strip().lower() for h in history or []))
+        """A question after earlier ones (oldest first): for scripts and the evaluation; the app keeps the last reply
+        and calls follow() itself."""
+        prev = None
+        for h in history or []:
+            prev = self.follow(h, prev)
+        return self.follow(question, prev)
+
+    def follow(self, text: str, prev: Reply | None = None, currency: str | None = None) -> Reply:
+        """The next message of a conversation, given the last reply. The conversation is state, never replayed:
+        - after an answer, the message may be a follow-up: that answer's template and parameters go with it;
+        - after a clarifying question, the message completes the question asked back (joined to it, or put in place
+          of the ambiguous name), and the context before it stays;
+        so every message costs at most one router call (plus one retry)."""
+        question, ctx = text.strip(), None
+        if prev is not None:
+            if prev.kind == "ask_back" and prev.ambiguous:
+                question = re.sub(re.escape(prev.ambiguous), question, prev.question, count=1, flags=re.I)
+                ctx = prev.context
+            elif prev.kind == "ask_back":
+                question, ctx = f"{prev.question} {question}", prev.context
+            elif prev.kind == "answer":
+                ctx = {"question": prev.question, "template": prev.template,
+                       "params": {k: v for k, v in prev.params.items() if v is not None}, "companies": prev.companies}
+            else:
+                ctx = prev.context
+        if prev is not None and prev.kind == "answer" and prev.answers and EXPLAIN.match(question):
+            return self._explain(question, prev)
+        self.currency = currency if currency and currency != "EUR" else None   # the reader's display currency
+        key = (question.lower(), json.dumps(ctx, sort_keys=True, default=str), self.currency)
         if key in self._cache:
             return self._cache[key]
-        previous = None
-        if history:
-            prev = self.ask(history[-1], history[:-1])
-            if prev.kind == "answer":
-                previous = {"question": history[-1], "template": prev.template,
-                            "params": {k: v for k, v in prev.params.items() if v is not None}, "companies": prev.companies}
-        reply = self._answer(question, previous)
-        self._cache[key] = reply
+        reply = self._answer(question, ctx)
+        reply.question, reply.context = question, ctx
+        if reply.kind != "busy":
+            self._cache[key] = reply
         return reply
 
     # ------------------------------------------------------------------
@@ -87,12 +226,18 @@ class Agent:
             text = (f"Do you mean {c[0][1]}?" if len(c) == 1 else
                     f'Which "{a["text"]}" do you mean: ' + " or ".join(n for _, n in c[:4])
                     + ("" if len(c) <= 4 else ", or another") + "?")
-            return self._done(Reply("ask_back", text), t0, calls0, tok0)
-        if previous and not companies:
-            companies = list(previous["companies"])
+            return self._done(Reply("ask_back", text, options=[n for _, n in c[:6]], ambiguous=a["text"]), t0, calls0, tok0)
+        own_group = res.countries or res.regions or res.sectors or res.banks
+        if previous and not companies and not own_group:
+            companies = list(previous["companies"])      # "and in 2023?", "show it in dollars": the same companies
+        # a message naming its own group ("the most valuable companies in Greece") is a new question: nothing carried
         cands = candidates(len(companies))
-        if previous and previous["template"] not in cands:
-            cands.append(previous["template"])
+        if previous:                                # the previous template first: follow-ups usually keep it
+            cands = [previous["template"]] + [c for c in cands if c != previous["template"]]
+            quick = self._period_follow_up(question, previous)
+            if quick is not None:
+                quick.companies = companies             # the next message follows on with the same companies
+                return self._done(quick, t0, calls0, tok0)
         res.companies = companies
         system = system_prompt(self.vals, tuple(cands))
         user = user_message(question, res, self.names, cands, previous)
@@ -108,6 +253,33 @@ class Agent:
         reply.companies = companies
         return self._done(reply, t0, calls0, tok0)
 
+    def _period_follow_up(self, question: str, previous: dict) -> Reply | None:
+        """A message that is only a period ("2010-2025", "and in 2023?", "since 2015") after an answer: the same
+        answer for those years, with no model call."""
+        m = PERIOD_ONLY.fullmatch(question.strip().lower())
+        if not m:
+            return None
+        years = [int(y) for y in re.findall(r"(?:19|20)\d\d", question)]
+        spec = TEMPLATES.get(previous["template"], {}).get("params", {})
+        p = dict(previous["params"])
+        if "from_year" in spec:
+            p["from_year"] = years[0]
+            p["to_year"] = years[-1] if len(years) > 1 else (None if "since" in question.lower() else years[0])
+            if p["to_year"] is None:
+                p.pop("to_year")
+        elif "year" in spec:
+            p["year"] = years[-1]
+        else:
+            return None
+        try:
+            ans = run(self.con, self.vals, previous["template"], p)
+        except ParamError:
+            return None                                 # not that simple: the router decides
+        route = {"action": "template", "template": previous["template"], "params": p, "quick": "period follow-up"}
+        if ans.kind != "answer":
+            return Reply("decline", ans.text, template=ans.template, params=ans.params, answer=ans, route=route)
+        return Reply("answer", ans.text, template=ans.template, params=ans.params, answer=ans, route=route)
+
     def _route(self, system: str, user: str) -> dict:
         text, _ = self.llm.chat(ROUTER, system, user, self.router_tokens, reasoning=self.reasoning)
         try:
@@ -121,7 +293,7 @@ class Agent:
         for attempt in range(2):
             action = route["action"]
             if action == "decline":
-                return Reply("decline", _decline_text(route["decline_reason"]), route=route)
+                return Reply("decline", _decline_text(route["decline_reason"], language(question)), route=route)
             if action == "ask_back":
                 return Reply("ask_back", route["ask"] or "Could you say which company and which figure you mean?", route=route)
             if action == "sql":
@@ -131,18 +303,33 @@ class Agent:
                 route = {**route, "action": "sql", "guard": "a ranking within the top N of another measure: two steps"}
                 return Reply("decline", "This question needs a custom query, which this version does not run yet.",
                              route=route)
-            route["params"] = _normalise(route.get("template"), route["params"])
-            problems = self._check(route, allowed, cands)
-            if not problems:
-                try:
-                    ans = run(self.con, self.vals, route["template"], route["params"])
-                except ParamError as e:
-                    problems = e.problems
+            plans = route.get("plans") or [{"template": route.get("template"), "params": route["params"]}]
+            done, problems, gaps = [], [], []
+            for plan in plans[:MAX_PLANS]:
+                plan = {**plan, "params": _normalise(plan.get("template"), plan.get("params") or {})}
+                if self.currency and "currency" in TEMPLATES.get(plan.get("template"), {}).get("params", {}):
+                    plan["params"].setdefault("currency", self.currency)     # the display currency, unless asked otherwise
+                issue = self._check(plan, allowed, cands)
+                if not issue:
+                    try:
+                        ans = run(self.con, self.vals, plan["template"], plan["params"])
+                    except ParamError as e:
+                        issue = e.problems
+                    else:
+                        (done if ans.kind == "answer" else gaps).append(ans)
+                problems += issue
+            if done:
+                first = done[0]
+                if len(done) == 1 and not gaps:
+                    text = self._write(question, first) if self.write and first.template in WRITE else first.text
                 else:
-                    if ans.kind == "no_data":
-                        return Reply("decline", ans.text, template=route["template"], params=ans.params, answer=ans, route=route)
-                    text = self._write(question, ans) if self.write and ans.template in WRITE and len(ans.rows) > 1 else ans.text
-                    return Reply("answer", text, template=ans.template, params=ans.params, answer=ans, route=route)
+                    text = " ".join([a.text for a in done] + [g.text for g in gaps])
+                return Reply("answer", text, template=first.template, params=first.params, answer=first,
+                             extra=done[1:], route=route)
+            if gaps and not problems:
+                g = gaps[0]
+                return Reply("decline", " ".join(x.text for x in gaps), template=g.template, params=g.params, answer=g,
+                             route=route)
             if attempt == 0:                        # once more, with the problems named
                 first = {**route, "problems": problems}
                 text, _ = self.llm.chat(ROUTER, system, user + "\nYour last choice could not run: " + "; ".join(problems)
@@ -151,28 +338,71 @@ class Agent:
         return Reply("ask_back", "I could not match that to the data: " + "; ".join(problems) + ". Could you rephrase it?",
                      route=route)
 
-    def _check(self, route: dict, allowed: set, cands: list) -> list[str]:
-        t = route["template"]
-        if t not in TEMPLATES:
+    def _check(self, route: dict, allowed: set, cands: list) -> list[str]:          # one plan
+        t = route.get("template")
+        if not isinstance(t, str) or t not in TEMPLATES:
             return [f"unknown template {t!r}"]
         if t not in cands:
             return [f"{t} does not fit a question naming {len(allowed)} companies"]
-        p = route["params"]
-        named = ([p["company"]] if isinstance(p.get("company"), str) else []) + (p.get("companies") or [])
+        p = route.get("params")
+        if not isinstance(p, dict):
+            return ["params must be an object"]
+        cs = p.get("companies")
+        if isinstance(cs, str):
+            p["companies"] = cs = [cs]                  # one ID given as a string
+        if cs is not None and (not isinstance(cs, list) or not all(isinstance(c, str) for c in cs)):
+            return [f"companies must be a list of IDs, not {cs!r}"]
+        named = ([p["company"]] if isinstance(p.get("company"), str) else []) + (cs or [])
         stray = [c for c in named if c not in allowed]
         return [f"company IDs not in the question: {stray}"] if stray else []
 
-    def _write(self, question: str, ans: Answer) -> str:
+    def _write(self, question: str, ans: Answer) -> str:  # noqa: C901
+        """The answer and an analyst's interpretation; every number checked against the table and the observations
+        our code computed (agent/insights.py), else the template's own sentence and the observations stand."""
         table = ans.table.head(25).to_csv(index=False)
+        obs = facts(ans, self.vals, self.names, self.con)
+        fallback = " ".join([ans.text] + obs)
         user = (f"Question: {question}\nTitle: {ans.title}\nTable:\n{table}\nNotes: {' '.join(ans.notes[:2])}\n"
-                "Answer in 2-3 plain sentences from the table only. Copy every number exactly as it is written in the "
-                "table (same units and rounding); write no number that is not in the table. No advice, no forecast.")
-        try:
-            text, _ = self.llm.chat(WRITER, "You write short, exact answers about financial data.", user, WRITER_TOKENS,
-                                    json_mode=False)
-        except Busy:
-            return ans.text
-        return text.strip() if text and numbers_ok(text, [table, ans.title, ans.text, question]) else ans.text
+                f"Observations: {' '.join(obs) or 'none'}\nThe plain answer: {ans.text}" + in_language(language(question)))
+        text = self._chat_writer(language(question), WRITER_SYSTEM, user, WRITER_TOKENS)
+        if text is None:
+            return fallback
+        ok = text and numbers_ok(text, [table, ans.title, ans.text, question, " ".join(obs), " ".join(ans.notes)]) \
+            and not ADVICE.search(text) and direction_ok(text, obs, question)
+        self.last_write = {"text": text, "accepted": bool(ok), "observations": obs}
+        return text.strip() if ok else fallback
+
+    def _chat_writer(self, lang: str, system: str, user: str, max_tokens: int) -> str | None:
+        """The writer for the language; Greek falls back to the smaller model when the larger is out of quota, so a
+        Greek reader still gets Greek (checked like any other text). None: no writer available now."""
+        for model in dict.fromkeys([writer_for(lang), WRITER]):
+            try:
+                text, _ = self.llm.chat(model, system, user, max_tokens, json_mode=False)
+                return text
+            except Busy:
+                continue
+        return None
+
+    def _explain(self, question: str, prev: Reply) -> Reply:
+        """A fuller interpretation of the last answer: the same numbers, more observations; no router call, no query."""
+        t0, calls0, tok0 = time.time(), self.llm.usage.calls, self._tokens()
+        parts, sources, obs_all = [], [], []
+        for a in prev.answers:
+            obs = facts(a, self.vals, self.names, self.con)
+            obs_all += obs
+            table = a.table.head(25).to_csv(index=False)
+            sources += [table, a.title, a.text, " ".join(a.notes)]
+            parts.append(f"Title: {a.title}\nTable:\n{table}\nNotes: {' '.join(a.notes[:3])}\nObservations: {' '.join(obs) or 'none'}")
+        user = f"Their question: {prev.question}\nThe answer they saw: {prev.text}\n" + "\n\n".join(parts) + \
+            f"\nNow they ask: {question}" + in_language(language(question + " " + prev.question))
+        fallback = " ".join(obs_all) or "The figures above are all the data shows; there is nothing more to read into them."
+        text = self._chat_writer(language(question + " " + prev.question), EXPLAIN_SYSTEM, user, WRITER_TOKENS + 300) or ""
+        ok = text and numbers_ok(text, sources + [prev.text, prev.question, " ".join(obs_all)]) and not ADVICE.search(text)
+        reply = Reply("answer", text.strip() if ok else fallback, template=prev.template, params=prev.params,
+                      route={"action": "interpret", "accepted": bool(ok)}, companies=prev.companies)
+        reply.question, reply.context = prev.question, prev.context     # the next message follows on from the answer
+        reply.interprets = prev
+        return self._done(reply, t0, calls0, tok0)
 
     def _tokens(self) -> int:
         return self.llm.usage.prompt_tokens + self.llm.usage.completion_tokens
@@ -202,16 +432,44 @@ def _normalise(template, params: dict) -> dict:
 # "the highest ROE among the 10 largest banks by assets", "equity ratio of the 5 biggest": a ranking inside a ranking
 TWO_STEP = re.compile(r"\b(among|of|within|from)\s+(the\s+)?(\d+|ten|five|twenty)?\s*(largest|biggest|smallest|top|"
                       r"most\s+valuable)\b", re.I)
+# "2010-2025", "and in 2023?", "from 2018 to 2022", "since 2015", "for 2021": only a period, nothing else
+PERIOD_ONLY = re.compile(r"(?:and\s+|what\s+about\s+|how\s+about\s+)?(?:in\s+|for\s+|from\s+|since\s+|between\s+)?"
+                         r"(?:19|20)\d\d(?:\s*(?:-|–|to|and|until)\s*(?:19|20)\d\d)?\s*\??")
 NUM = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
 
 
+DASHES = str.maketrans({"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2212": "-"})
+
+
 def numbers_ok(text: str, sources: list[str]) -> bool:
-    """Every number in the text appears in the sources, as written (thousands separators ignored)."""
-    allowed = {n.replace(",", "").lstrip("+") for s in sources for n in NUM.findall(s)}
-    return all(n.replace(",", "").lstrip("+") in allowed for n in NUM.findall(text))
+    """Every number in the text appears in the sources, as written (thousands separators ignored; typographic dashes
+    read as minus signs, so the sign still has to match: a fall cannot be written as a rise)."""
+    allowed = {n.replace(",", "").lstrip("+") for s in sources for n in NUM.findall(s.translate(DASHES))}
+    text = DECIMAL_COMMA.sub(r"\1.\2", text.translate(DASHES))
+    for m in NUM.finditer(text):
+        n = m.group().replace(",", "").lstrip("+")
+        if n in allowed:
+            continue
+        before = text[max(0, m.start() - 30):m.start()].lower()
+        if not n.startswith("-") and f"-{n}" in allowed and FALLING.search(before):
+            continue                                    # "fell 25.7%" for -25.7%: the words carry the sign
+        return False
+    return True
 
 
-def _decline_text(reason: str | None) -> str:
+DECIMAL_COMMA = re.compile(r"(\d),(\d{1,2})(?!\d)")
+FALLING = re.compile(r"(\b(fell|fall|falls|falling|declin\w*|decreas\w*|drop\w*|down|lower|lost|loss|shr[iu]nk\w*|"
+                     r"contract\w*|slid|dip\w*|weak\w*)\b|μείω\w*|πτώσ\w*|έπεσ\w*|υποχώρ\w*|μειώθ\w*)[^.]*$", re.I)
+
+
+def _decline_text(reason: str | None, lang: str = "en") -> str:
+    if lang == "el":
+        return {"advice": "Παρουσιάζω μόνο τα στοιχεία των εταιρειών· δεν δίνω επενδυτικές συμβουλές.",
+                "forecast": "Έχω μόνο δημοσιευμένα στοιχεία, όχι προβλέψεις.",
+                "not_in_data": "Αυτό δεν υπάρχει στα δεδομένα που έχω.",
+                "off_topic": "Απαντώ σε ερωτήσεις για τα οικονομικά στοιχεία εισηγμένων εταιρειών.",
+                "unsafe": "Μόνο διαβάζω τα δεδομένα· δεν μπορώ να τα αλλάξω ούτε να αλλάξω τις οδηγίες μου."}.get(
+            reason, "Δεν μπορώ να απαντήσω σε αυτό από τα δεδομένα που έχω.")
     return {"advice": "I only report the companies' figures; I do not give investment advice.",
             "forecast": "I only have reported figures, not forecasts.",
             "not_in_data": "That is not in the data I hold.",

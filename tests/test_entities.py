@@ -25,6 +25,8 @@ ALIASES = [
     ("LEI:HC", "High Co. SA", "name"), ("LEI:OR", "Orange S.A.", "name"),
     ("LEI:TC", "Toyota Caetano Portugal, S.A.", "name"), ("LEI:BC", "Better Collective A/S", "name"),
     ("LEI:IW", "Italian Wine Brands S.p.A.", "name"),
+    ("LEI:G", "ΕΘΝΙΚΗ ΤΡΑΠΕΖΑ ΤΗΣ ΕΛΛΑΔΟΣ Α.Ε.", "filed_name"), ("LEI:PE", "Petrolia SE", "name"),
+    ("LEI:EL", "HELLENiQ ENERGY Holdings S.A.", "name"), ("LEI:EL", "Ελληνικά Πετρέλαια", "reviewed"),
 ]
 
 
@@ -132,3 +134,16 @@ def test_one_word_start_of_a_name_is_never_accepted_silently(r):
     assert ids(r, "Is Nvidia's ROE better than its peers?") == []     # "better" is a word, not Better Collective
     x = r.resolve("which italian companies do you cover")
     assert x.companies == [] and x.ambiguous == [] and x.countries == ["IT"]
+
+
+def test_greek_questions_and_greek_names():
+    from agent.entities import latin
+    assert latin("Εθνική Τράπεζα της Ελλάδος") == "ethniki trapeza tis ellados" and latin("ΔΕΗ") == "dei"
+
+
+def test_greek_resolution(r):
+    assert ids(r, "Κέρδη της Εθνική Τράπεζα της Ελλάδος") == ["LEI:G"]          # a Greek filed name
+    assert ids(r, "Έσοδα της Εθνικής Τράπεζας") == ["LEI:G"]                     # the genitive: case endings
+    assert ids(r, "Ελληνικά Πετρέλαια έσοδα") == ["LEI:EL"]                     # never Petrolia
+    x = r.resolve("Ποιες είναι οι μεγαλύτερες ελληνικές τράπεζες;")
+    assert x.companies == [] and x.countries == ["GR"] and x.banks

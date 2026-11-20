@@ -1,0 +1,73 @@
+"""The Streamlit app (agent step 7), headless, with a scripted model on the small serving database."""
+from pathlib import Path
+
+import pytest
+from streamlit.testing.v1 import AppTest
+
+from agent.agent import Agent
+from tests.test_agent import FakeLLM, route
+from tests.test_templates import db  # the small serving database, as a fixture
+
+__all__ = ["db"]
+APP = Path(__file__).resolve().parents[1] / "app.py"
+
+
+@pytest.fixture
+def make(db):
+    con, _ = db
+    con.execute("CREATE OR REPLACE TABLE aliases AS SELECT company_id, name AS alias, 'name' AS kind FROM companies "
+                "WHERE company_id = canonical_id")
+
+    def _make(replies):
+        at = AppTest.from_file(str(APP), default_timeout=60)
+        at.session_state["_agent"] = Agent(con, FakeLLM(replies), write=False)
+        at.session_state["_no_typing"] = True
+        return at.run()
+    return _make, con
+
+
+def test_an_answer_with_chart_table_and_how(make):
+    _make, _ = make
+    at = _make([route("compare_companies", companies=["A", "B"], metric="revenue", from_year=2023, to_year=2023)])
+    at.chat_input[0].set_value("Alpha vs Beta revenue 2023").run()
+    assert not at.exception
+    assert any("Revenue in fiscal 2023" in m.value for m in at.markdown)
+    assert len(at.get("plotly_chart")) == 1 and len(at.dataframe) >= 1
+    assert [t.label for t in at.tabs] == ["Chart", "Table", "Sources"]
+
+
+def test_an_ambiguous_name_offers_buttons_that_ask_again(make):
+    _make, con = make
+    con.execute("INSERT INTO aliases VALUES ('D', 'Betamax Holdings', 'name'), ('B', 'Betamax Holdings', 'name')")
+    at = _make([route("metric_trend", company="B", metric="revenue", from_year=2023, to_year=2023)])
+    at.chat_input[0].set_value("Betamax Holdings revenue 2023").run()
+    chip = at.button_group[-1]                                           # the choices, as chips
+    assert set(chip.options) >= {"Beta", "Delta"}
+    chip.set_value("Beta").run()
+    assert not at.exception
+    assert any(m.value.startswith("Beta's revenue in fiscal 2023") for m in at.markdown)   # asked again for Beta
+    con.execute("DELETE FROM aliases WHERE alias = 'Betamax Holdings'")
+
+
+def test_the_session_question_limit(make, monkeypatch):
+    _make, _ = make
+    at = _make([])
+    at.session_state["asked"] = 40
+    at.chat_input[0].set_value("anything").run()
+    assert any("question limit" in w.value for w in at.warning)
+
+
+
+def test_examples_and_follow_ups_as_chips(make):
+    _make, _ = make
+    at = _make([route("metric_trend", company="A", metric="revenue", from_year=2022, to_year=2023)])
+    assert any("Apple's revenue and net margin since 2020" in b.label for b in at.button)                  # the landing cards
+    at.chat_input[0].set_value("Alpha revenue 2022-2023").run()
+    assert not at.exception
+    nxt = at.button_group[-1].options
+    assert nxt[0] == "What does this mean?" and "Alpha's net margin over time" in nxt and len(nxt) <= 4   # no model call
+
+
+def test_places_read_back_as_names():
+    from agent.suggest import _place
+    assert _place("GR") == "Greece" and _place("US") == "the United States" and _place("NL") == "the Netherlands"

@@ -433,7 +433,7 @@ def ranking(con, vals, p, mode):
     table = pd.DataFrame({"Rank": range(1, len(df) + 1), "Company": df.name, lab: [measure_text(v, vals, m) for v in df.v]})
     chart = charts.bars(list(zip(df.name, df.v)), title, lab, percent=vals.unit(m) == "percent", mode=mode)
     text = (f"The {word} {lab.lower()} among {group} in fiscal {year}: "
-            + ", ".join(f"{r.name} ({measure_text(r.v, vals, m)})" for r in df.head(3).itertuples()) + (", ..." if len(df) > 3 else "") + ".")
+            + ", ".join(f"{r.name} ({measure_text(r.v, vals, m)})" for r in df.head(3).itertuples()) + (" and others" if len(df) > 3 else "") + ".")
     return Answer("ranking", p | {"n": n, "order": order, "year": year}, title, table=table,
                   rows=list(zip(df.company_id, df.v)), chart=chart, sources=year_sources(con, df.company_id, [year]),
                   notes=notes, sql=[sql], text=text)
@@ -457,7 +457,7 @@ def _ranking_today(con, vals, p, n, order, where, group, word, mode):
         _add_share(con, df, table, where, notes, "market_value", today=True)
     chart = _share_chart(df, p, title, mode) or charts.bars(list(zip(df.name, df.v)), title, "Market value (EUR)", mode=mode)
     text = (f"The {word} {group} by market value on {when:%d %b %Y}: "
-            + ", ".join(f"{r.name} ({money(r.v, 'EUR')})" for r in df.head(3).itertuples()) + (", ..." if len(df) > 3 else "") + ".")
+            + ", ".join(f"{r.name} ({money(r.v, 'EUR')})" for r in df.head(3).itertuples()) + (" and others" if len(df) > 3 else "") + ".")
     return Answer("ranking", p | {"n": n, "order": order}, title, table=table, rows=list(zip(df.company_id, df.v)),
                   chart=chart, notes=notes, sql=[sql], text=text)
 
@@ -490,7 +490,7 @@ def _ranking_metric(con, vals, p, n, order, where, group, word, mode):
     chart = _share_chart(df, p, title, mode) or charts.bars(list(zip(df.name, df.amount)), title, f"{lab}{shown_cur}", mode=mode)
     text = (f"The {word} {group} by {lab.lower()} in fiscal {year}: "
             + ", ".join(f"{r.name} ({money(r.amount, cur, unit)})" for r in df.head(3).itertuples())
-            + (", ..." if len(df) > 3 else "") + ".")
+            + (" and others" if len(df) > 3 else "") + ".")
     if p["show_share"]:
         text += f" Together {df.share.sum():.0%} of the group's total."
     return Answer("ranking", p | {"n": n, "order": order, "year": year, "currency": cur}, title, table=table,
@@ -567,7 +567,7 @@ def screen(con, vals, p, mode):
         chart = charts.bars(list(zip(shown.name, shown[sort])), title, label(vals, sort),
                             percent=vals.unit(sort) == "percent", mode=mode)
     text = (f"{len(df)} {group} meet {rule} in fiscal {year}: "
-            + ", ".join(shown.name.head(5)) + (", ..." if len(df) > 5 else "") + ".")
+            + ", ".join(shown.name.head(5)) + (" and others" if len(df) > 5 else "") + ".")
     return Answer("screen", p | {"year": year, "sort_by": sort, "order": order, "n": n}, title, table=table,
                   rows=list(zip(shown.company_id, shown[sort])), chart=chart,
                   sources=year_sources(con, shown.company_id, [year]), notes=notes, sql=[sql], text=text)
@@ -745,12 +745,13 @@ def _missing_parts(con, vals, cids, nm, num, den, lab, frm=None, to=None) -> str
 # ---------------------------------------------------------------- 9. growth_compare
 
 def growth_compare(con, vals, p, mode):
-    metric, frm = p["metric"], p["from_year"]
+    metric = p["metric"]
     lab = label(vals, metric)
     named = bool(p["companies"])
     where = f"c.company_id IN ({ids(p['companies'])})" if named else peer_where(p)
     to = p["to_year"] or con.execute(f"""SELECT max(f.fiscal_year) FROM figures f {GROUP_JOIN}
                                          WHERE f.metric = {q(metric)} AND {where}""").fetchone()[0]
+    frm = p["from_year"] or (to - 5 if to else None)       # no period named: the last five years
     if to is None or to <= frm:
         return no_data("growth_compare", p, lab, f"No later year than {frm} to measure growth to.")
     yrs = to - frm
@@ -790,7 +791,7 @@ def growth_compare(con, vals, p, mode):
     if named and len(df) > 1:
         text = "Average annual growth" if yrs > 1 else "Growth"
         text += f" of {lab.lower()}, {frm}-{to}: " + ", ".join(f"{r.name} {r.growth:+.1%}" for r in df.itertuples()) + "."
-    return Answer("growth_compare", p | {"to_year": to, "n": n}, title, table=table, rows=list(zip(df.company_id, df.growth)),
+    return Answer("growth_compare", p | {"from_year": frm, "to_year": to, "n": n}, title, table=table, rows=list(zip(df.company_id, df.growth)),
                   chart=chart, sources=sources(con, list(zip(df.company_id, df.filing_id)) + list(zip(df.company_id, df.filing_id_b))),
                   notes=notes, sql=[sql], text=text)
 
@@ -827,7 +828,7 @@ def peer_scatter(con, vals, p, mode):
     if len(out):
         notes.append("Beyond the chart's range (in the table): " + ", ".join(
             f"{r.name} ({measure_text(r.y, vals, y)})" for r in out.sort_values("y").head(8).itertuples())
-            + (", ..." if len(out) > 8 else "") + ".")
+            + (" and others" if len(out) > 8 else "") + ".")
     if len(df) == MAX_POINTS:
         notes.append(f"Shown: the first {MAX_POINTS}; narrow the group for all.")
     corr = df.x.rank().corr(df.y.rank())             # Spearman's rank correlation, without scipy
@@ -1032,7 +1033,7 @@ def coverage(con, vals, p, mode):
         notes = [f"The first {MAX_LIST} of {total} shown."] if total > MAX_LIST else []
         counts = df.sector.fillna("No sector").value_counts()
         chart = charts.bars(list(counts.items()), f"{group[0].upper() + group[1:]} by sector", "Companies", mode=mode) if len(df) > 8 else None
-        text = f"{total} {group} in the data: " + ", ".join(df.name.head(8)) + (", ..." if total > 8 else "") + "."
+        text = f"{total} {group} in the data: " + ", ".join(df.name.head(8)) + (" and others" if total > 8 else "") + "."
         return Answer("coverage", p | {"by": by}, title, table=table, rows=[("count", total)],
                       chart=chart, notes=notes, sql=[sql], text=text)
     key = "k.name" if by == "country" else "coalesce(c.sector, 'No sector')"

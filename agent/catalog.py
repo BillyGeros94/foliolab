@@ -116,11 +116,11 @@ TEMPLATES = {
     "growth_compare": {
         "companies": (0, MAX_COMPANIES),
         "answers": "Growth of a reported metric between two years (average annual growth over several years), for "
-                   "named companies or the top N of a group. In the reported currency.",
+                   "named companies or the top N of a group. In the reported currency. No period named: the last 5 years.",
         "use_when": ["Which grew revenue fastest: ASML, SAP or Nokia?", "Which Greek company grew net income most?",
                      "Microsoft's average annual revenue growth since 2019"],
         "not_when": "the levels themselves (compare_companies, ranking); a group's total (group_trend)",
-        "params": {"companies": ("companies", False), "metric": ("metric", True), "from_year": ("year", True),
+        "params": {"companies": ("companies", False), "metric": ("metric", True), "from_year": ("year", False),
                    "to_year": ("year", False), **{k: v for k, v in GROUP.items() if k != "banks"}, "n": ("n", False)},
         "chart": "horizontal bars, ranked"},
     "peer_scatter": {
@@ -332,7 +332,11 @@ def validate(template: str, params: dict, vals: Values) -> dict:
                 problems.append(f"{name}: one value, not {v!r}")
                 out[name] = None
                 continue
-        out[name] = _check(kind, v, vals, problems, name)
+        try:
+            out[name] = _check(kind, v, vals, problems, name)
+        except (TypeError, ValueError, AttributeError):      # a value of the wrong shape: refused, never a crash
+            problems.append(f"{name}: not a valid value ({v!r})"[:200])
+            out[name] = None
     for a, b in (("from_year", "to_year"), ("from_date", "to_date")):
         if out.get(a) is not None and out.get(b) is not None and out[a] > out[b]:
             problems.append(f"{a} is after {b}")
