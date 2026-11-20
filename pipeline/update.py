@@ -10,7 +10,8 @@
               figures are kept for review in data/checks/update_held_figures.parquet and the
               findings in data/checks/update_held.csv. The checks then run again and must be
               clean (0 errors, 0 open warnings); otherwise the update stops.
-  4. db       build_db: the database is replaced only when it is built in full.
+  4. db       build_db: the database is replaced only when it is built in full; then build_serving
+              (the agent's database, D66) - a failure there is reported, the app keeps the previous one.
   5. summary  printed and written to data/checks/update_summary.txt.
 
 Any failure stops the update before build_db: the database in use stays as it was.
@@ -89,6 +90,7 @@ UNIVERSE_STEPS: list[list[str]] = [    # --universe (D35, D55), before the downl
 ]
 SECOND_PASS = ["pipeline.fetch_esef_universe", "--second-pass"]    # --universe: new companies, every month
 VERIFY = ["pipeline.verify_files"]                                   # damaged files (a crash): before and after downloads
+SERVING = ["pipeline.build_serving"]                                 # after publishing: the agent's database (D66)
 EXTREMES = ["pipeline.extremes"]                                     # after publishing: the edges, where errors show
 EXTREMES_FILE = Path("data/checks/update_extremes.txt")
 UNIVERSE_FILES = [paths.UNIVERSE, paths.UNIVERSE_CANDIDATES, paths.SEC_UNIVERSE]
@@ -392,6 +394,12 @@ def main(argv: list[str] | None = None) -> int:
         e, o = open_counts()
         lines.append(f"database: {len(fin):,} figures, {fin.company_id.nunique():,} companies; errors {e}, open warnings {o}")
         status = 0
+        try:                                   # the agent's database (D66), from the one just published
+            run(*SERVING)
+            lines.append("serving database: rebuilt")
+        except UpdateStopped as x:
+            lines.append(f"SERVING DATABASE NOT REBUILT: {x}; the app keeps the previous one")
+            status = 1
         try:                                   # a two-minute read; the database is already published, so never a stop
             run(*EXTREMES)
             extremes_ok = True

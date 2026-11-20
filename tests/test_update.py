@@ -285,7 +285,7 @@ def _clean_run(sandbox):
 def test_extremes_come_last_and_never_fail_a_published_update(sandbox):
     _clean_run(sandbox)
     assert update.main(["--no-fetch"]) == 0
-    assert sandbox.calls[-2:] == [["pipeline.build_db"], update.EXTREMES]
+    assert sandbox.calls[-3:] == [["pipeline.build_db"], update.SERVING, update.EXTREMES]
     assert "extremes to read" in sandbox.summary()
     sandbox.calls.clear()
     sandbox.actions["pipeline.extremes"] = stop("pipeline.extremes failed (exit code 1)")
@@ -304,3 +304,14 @@ def test_each_update_keeps_its_folder(sandbox):
     assert {"summary.txt", "changes.txt"} <= {p.name for p in d.iterdir()}
     assert f"report folder: {d}" in (d / "summary.txt").read_text(encoding="utf-8")
     assert "figures: 1 -> 1" in (d / "changes.txt").read_text(encoding="utf-8")
+
+
+def test_a_failed_serving_build_is_reported_and_undoes_nothing(sandbox):
+    _clean_run(sandbox)
+    fin_before = sandbox.files["FIN"].read_bytes()
+    sandbox.actions["pipeline.build_serving"] = stop("pipeline.build_serving failed (exit code 1)")
+    assert update.main(["--no-fetch"]) == 1                       # reported as a failure
+    s = sandbox.summary()
+    assert "SERVING DATABASE NOT REBUILT" in s and "STOPPED" not in s
+    assert sandbox.files["FIN"].read_bytes() == fin_before         # the published figures stay
+    assert sandbox.calls[-1] == update.EXTREMES                    # the extremes list still runs
