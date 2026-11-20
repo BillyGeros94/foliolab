@@ -119,3 +119,31 @@ def test_a_failed_build_keeps_the_previous_database(tmp_path):
     with pytest.raises(Exception):
         bs.build(tmp_path / "missing.duckdb", out, tmp_path / "missing.csv")
     assert out.read_bytes() == b"previous" and not out.with_suffix(".building.duckdb").exists()
+
+
+def test_one_sector_scheme_for_all_companies(tmp_path):
+    src = tmp_path / "full.duckdb"
+    con = duckdb.connect(str(src))
+    con.execute("CREATE TABLE fx_rates (date DATE, currency VARCHAR, per_eur DOUBLE)")
+    con.execute("""CREATE TABLE financials (company_id VARCHAR, source VARCHAR, is_bank BOOLEAN, fiscal_year_end DATE,
+                   fiscal_year INTEGER, metric VARCHAR, value DOUBLE, restated BOOLEAN, derived BOOLEAN, filing_id VARCHAR,
+                   filed DATE, unit VARCHAR)""")
+    con.execute("""CREATE TABLE companies (company_id VARCHAR, name VARCHAR, country VARCHAR, sector VARCHAR, industry VARCHAR,
+                   yf_ticker VARCHAR, financials_source VARCHAR, trading_currency VARCHAR, link_basis VARCHAR)""")
+    con.executemany("INSERT INTO companies VALUES (?,?,?,?,?,?,?,?,?)",
+                    [("A", "Apple", "US", "Information Technology", "x", "AAPL", "sec", "USD", "figures"),
+                     ("S", "SAP", "DE", "Technology", "x", "SAP", "sec", "EUR", "figures"),
+                     ("J", "JPM", "US", "Financials", "x", "JPM", "sec", "USD", "figures"),
+                     ("N", "Nameless", "GB", "", "x", "N.L", "esef", "GBP", "figures")])
+    con.execute("CREATE TABLE prices_daily (company_id VARCHAR, yf_ticker VARCHAR, date DATE, close DOUBLE, currency VARCHAR, quality_flag VARCHAR)")
+    con.execute("CREATE TABLE filings (company_id VARCHAR, source VARCHAR, filing_id VARCHAR, form VARCHAR, period_end DATE, filed DATE, url VARCHAR)")
+    con.close()
+    metrics = tmp_path / "m.csv"
+    metrics.write_text("metric,label,kind,unit_kind,applies_to,definition\nrevenue,Revenue,flow,currency,all,x\n")
+    out = tmp_path / "s.duckdb"
+    bs.build(src, out, metrics)
+    db = duckdb.connect(str(out), read_only=True)
+    got = dict(db.execute("SELECT company_id, sector FROM companies").fetchall())
+    assert got == {"A": "Technology", "S": "Technology", "J": "Financial Services", "N": None}
+    assert db.execute("SELECT sector_as_classified FROM companies WHERE company_id = 'A'").fetchone() == ("Information Technology",)
+    db.close()

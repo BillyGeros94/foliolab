@@ -62,7 +62,11 @@ DOCS = {
         "company_id": "The company's ID: 'LEI:<LEI>' (European filings) or 'CIK:<CIK>' (SEC filings).",
         "name": "Company name in English.",
         "country": "Two-letter country code (see countries).",
-        "sector": "Sector (GICS for S&P 500 companies, else Yahoo's sector).",
+        "sector": "Sector, one scheme for all companies (Yahoo's names; GICS names of S&P 500 companies mapped to "
+                  "them: Information Technology -> Technology, Financials -> Financial Services, Health Care -> "
+                  "Healthcare, Consumer Discretionary -> Consumer Cyclical, Consumer Staples -> Consumer Defensive, "
+                  "Materials -> Basic Materials); empty when unknown.",
+        "sector_as_classified": "The sector as its source names it (GICS for S&P 500 companies, else Yahoo).",
         "industry": "Industry (Yahoo).",
         "ticker": "Yahoo Finance ticker of the company's main listing.",
         "source": "Where the figures come from: 'sec' (SEC filings) or 'esef' (European ESEF reports).",
@@ -184,7 +188,12 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS) -> di
                                 bool_or(is_bank) AS is_bank FROM src.financials GROUP BY 1),
                  cur AS (SELECT company_id, arg_max(split_part(unit, '/', 1), fiscal_year_end) AS reporting_currency
                          FROM src.financials WHERE metric = 'total_assets' GROUP BY 1)
-            SELECT c.company_id, c.name, c.country, c.sector, c.industry, c.yf_ticker AS ticker,
+            SELECT c.company_id, c.name, c.country,
+                   CASE c.sector WHEN 'Information Technology' THEN 'Technology' WHEN 'Financials' THEN 'Financial Services'
+                        WHEN 'Health Care' THEN 'Healthcare' WHEN 'Consumer Discretionary' THEN 'Consumer Cyclical'
+                        WHEN 'Consumer Staples' THEN 'Consumer Defensive' WHEN 'Materials' THEN 'Basic Materials'
+                        WHEN '' THEN NULL ELSE c.sector END AS sector,
+                   nullif(c.sector, '') AS sector_as_classified, c.industry, c.yf_ticker AS ticker,
                    c.financials_source AS source, coalesce(cov.is_bank, false) AS is_bank,
                    cur.reporting_currency, c.trading_currency, cov.first_year, cov.last_year
             FROM src.companies c LEFT JOIN cov USING (company_id) LEFT JOIN cur USING (company_id)""")
