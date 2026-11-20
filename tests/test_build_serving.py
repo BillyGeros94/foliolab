@@ -33,31 +33,48 @@ def serving(tmp_path):
     con.executemany("INSERT INTO fx_rates VALUES (?, ?, ?)", rates)
 
     def fig(cid, end, metric, value, unit):
-        return (cid, "sec", False, end, int(end[:4]), metric, value, False, False, "F1", "2025-02-01", unit)
+        return (cid, "sec", False, end, int(end[:4]), metric, value, False, False, "F1", "2025-02-01", unit,
+                f"us-gaap:{metric}", "eps_in_pence_div100" if metric == "eps_basic" else "", value, value, "F1")
     fin = [fig("A", "2024-12-31", "revenue", 110.0, "USD"), fig("A", "2024-12-31", "total_assets", 120.0, "USD"),
            fig("A", "2024-12-31", "eps_basic", 2.2, "USD/shares"), fig("A", "2024-12-31", "shares_weighted_basic", 10.0, "shares"),
            fig("B", "2024-12-31", "revenue", 50.0, "EUR"),
            fig("C", "2022-12-31", "revenue", 900.0, "RUB"),
-           fig("D", "2024-12-31", "total_assets", 7.0, "GEL")]
+           fig("D", "2024-12-31", "total_assets", 7.0, "GEL"),
+           # a 52/53-week year ending on 1 January is the year before; a year-end move keeps one period a year
+           fig("M", "2010-01-01", "revenue", 1.0, "USD"), fig("M", "2010-12-31", "revenue", 2.0, "USD"),
+           fig("T", "2018-09-30", "revenue", 3.0, "USD"), fig("T", "2018-09-30", "total_assets", 4.0, "USD"),
+           fig("T", "2018-12-31", "total_assets", 5.0, "USD"),       # a 3-month transition period: balance sheet only
+           # filed before both splits (4:1 on 15 Aug 2024, 2:1 on 2 Sep 2024): EPS on the old basis
+           ("A", "sec", False, "2023-12-31", 2023, "eps_basic", 8.0, False, False, "F0", "2024-02-01", "USD/shares",
+            "us-gaap:EarningsPerShareBasic", "", 8.0, 8.0, "F0"),
+           # restated by the later report F1 (filed after the splits): the later report's figure and basis
+           ("A", "sec", False, "2023-12-31", 2023, "shares_weighted_basic", 80.0, True, False, "F0", "2024-02-01", "shares",
+            "us-gaap:WeightedAverageNumberOfSharesOutstandingBasic", "", 10.0, 80.0, "F1")]
     con.execute("""CREATE TABLE financials (company_id VARCHAR, source VARCHAR, is_bank BOOLEAN, fiscal_year_end DATE,
                    fiscal_year INTEGER, metric VARCHAR, value DOUBLE, restated BOOLEAN, derived BOOLEAN, filing_id VARCHAR,
-                   filed DATE, unit VARCHAR)""")
-    con.executemany("INSERT INTO financials VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", fin)
+                   filed DATE, unit VARCHAR, concept VARCHAR, correction VARCHAR, value_reported DOUBLE, value_latest DOUBLE,
+                   filing_id_latest VARCHAR)""")
+    con.executemany("INSERT INTO financials VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", fin)
     con.execute("""CREATE TABLE companies (company_id VARCHAR, name VARCHAR, country VARCHAR, sector VARCHAR, industry VARCHAR,
                    yf_ticker VARCHAR, financials_source VARCHAR, trading_currency VARCHAR, link_basis VARCHAR)""")
     con.executemany("INSERT INTO companies VALUES (?,?,?,?,?,?,?,?,?)",
                     [("A", "Alpha", "US", "Tech", "Software", "ALP", "sec", "USD", "figures"),
                      ("E", "Echo", "US", "Tech", "Software", "ECH", "sec", "USD", "unconfirmed")])
     con.execute("""CREATE TABLE prices_daily (company_id VARCHAR, yf_ticker VARCHAR, date DATE, close DOUBLE,
-                   currency VARCHAR, quality_flag VARCHAR)""")
-    con.executemany("INSERT INTO prices_daily VALUES (?,?,?,?,?,?)",
-                    [("A", "ALP", date(2024, 7, 30), 120.0, "USD", ""), ("A", "ALP", date(2024, 7, 31), 132.0, "USD", ""),
-                     ("A", "ALP", date(2024, 8, 30), 999.0, "USD", "glitch"),          # flagged: never used
-                     ("A", "ALP", date(2024, 8, 29), 144.0, "USD", ""),
-                     ("E", "ECH", date(2024, 7, 31), 50.0, "USD", "")])                 # unconfirmed link: never used
+                   currency VARCHAR, quality_flag VARCHAR, split_ratio DOUBLE)""")
+    con.executemany("INSERT INTO prices_daily VALUES (?,?,?,?,?,?,?)",
+                    [("A", "ALP", date(2024, 7, 30), 120.0, "USD", "", 0.0), ("A", "ALP", date(2024, 7, 31), 132.0, "USD", "", 0.0),
+                     ("A", "ALP", date(2024, 8, 30), 999.0, "USD", "glitch", 0.0),     # flagged: never used
+                     ("A", "ALP", date(2024, 8, 29), 144.0, "USD", "", 0.0),
+                     ("A", "ALP", date(2024, 8, 15), 150.0, "USD", "", 4.0),            # a 4:1 split in August
+                     ("A", "ALP", date(2024, 9, 2), 140.0, "USD", "glitch", 2.0),      # a later 2:1 split (a flagged price still records it)
+                     ("E", "ECH", date(2024, 7, 31), 50.0, "USD", "", 0.0)])            # unconfirmed link: never used
     con.execute("""CREATE TABLE filings (company_id VARCHAR, source VARCHAR, filing_id VARCHAR, form VARCHAR,
                    period_end DATE, filed DATE, url VARCHAR)""")
     con.execute("INSERT INTO filings VALUES ('A', 'sec', 'F1', '10-K', '2024-12-31', '2025-02-01', 'https://x')")
+    con.execute("INSERT INTO filings VALUES ('A', 'sec', 'F0', '10-K', '2023-12-31', '2024-02-01', NULL)")
+    con.execute("INSERT INTO filings VALUES ('CIK:0000320193', 'sec', '0000320193-24-000123', '10-K', '2024-09-28', '2024-11-01', NULL)")
+    con.execute("INSERT INTO filings VALUES ('LEI:X', 'esef', 'X-1', 'annual report (ESEF)', '2024-12-31', '2025-03-01', '/X/2024-12-31/ESEF/NL/0/x.json')")
     con.execute("CREATE TABLE company_identifiers (company_id VARCHAR, name_as_filed VARCHAR)")
     con.execute("INSERT INTO company_identifiers VALUES ('A', 'ALPHA CORP')")
     con.close()
@@ -99,22 +116,24 @@ def test_shares_eur_and_missing_rates(serving):
 
 def test_every_figure_kept_with_its_reported_value(serving):
     db, counts = serving
-    assert counts["figures"] == 7
+    assert counts["figures"] == 13
     assert db.execute("SELECT value, currency FROM figures WHERE company_id = 'A' AND metric = 'eps_basic'").fetchone() == (2.2, "USD")
     assert db.execute("SELECT currency FROM figures WHERE metric = 'shares_weighted_basic'").fetchone() == (None,)
+    assert db.execute("SELECT concept, correction FROM figures WHERE company_id = 'A' AND metric = 'eps_basic'").fetchone() \
+        == ("us-gaap:eps_basic", "eps_in_pence_div100")
 
 
 def test_monthly_prices_last_usable_day_only(serving):
     db, _ = serving
-    rows = db.execute("SELECT company_id, month, price_date, close, close_eur FROM prices_monthly ORDER BY month").fetchall()
-    assert rows == [("A", date(2024, 7, 1), date(2024, 7, 31), 132.0, 110.0),     # 132 USD at 1.2
-                    ("A", date(2024, 8, 1), date(2024, 8, 29), 144.0, 120.0)]     # the flagged 30 Aug is skipped
+    rows = db.execute("SELECT company_id, month, price_date, close, close_eur, split_factor FROM prices_monthly ORDER BY month").fetchall()
+    assert rows == [("A", date(2024, 7, 1), date(2024, 7, 31), 132.0, 110.0, 8.0),  # 132 USD at 1.2; both splits came later
+                    ("A", date(2024, 8, 1), date(2024, 8, 29), 144.0, 120.0, 2.0)]  # the flagged 30 Aug is skipped; one split later
 
 
 def test_companies_and_descriptions(serving):
     db, _ = serving
     a = db.execute("SELECT name, reporting_currency, first_year, last_year, is_bank FROM companies WHERE company_id = 'A'").fetchone()
-    assert a == ("Alpha", "USD", 2024, 2024, False)
+    assert a == ("Alpha", "USD", 2023, 2024, False)
     assert db.execute("SELECT iso3, region FROM countries WHERE country = 'JP'").fetchone() == ("JPN", "Asia")
     comment = db.execute("SELECT comment FROM duckdb_columns() WHERE table_name = 'figures' AND column_name = 'value_eur'").fetchone()[0]
     assert comment.startswith("The figure in EUR")
@@ -135,7 +154,8 @@ def test_one_sector_scheme_for_all_companies(tmp_path):
     con.execute("CREATE TABLE fx_rates (date DATE, currency VARCHAR, per_eur DOUBLE)")
     con.execute("""CREATE TABLE financials (company_id VARCHAR, source VARCHAR, is_bank BOOLEAN, fiscal_year_end DATE,
                    fiscal_year INTEGER, metric VARCHAR, value DOUBLE, restated BOOLEAN, derived BOOLEAN, filing_id VARCHAR,
-                   filed DATE, unit VARCHAR)""")
+                   filed DATE, unit VARCHAR, concept VARCHAR, correction VARCHAR, value_reported DOUBLE, value_latest DOUBLE,
+                   filing_id_latest VARCHAR)""")
     con.execute("""CREATE TABLE companies (company_id VARCHAR, name VARCHAR, country VARCHAR, sector VARCHAR, industry VARCHAR,
                    yf_ticker VARCHAR, financials_source VARCHAR, trading_currency VARCHAR, link_basis VARCHAR)""")
     con.executemany("INSERT INTO companies VALUES (?,?,?,?,?,?,?,?,?)",
@@ -143,7 +163,7 @@ def test_one_sector_scheme_for_all_companies(tmp_path):
                      ("S", "SAP", "DE", "Technology", "x", "SAP", "sec", "EUR", "figures"),
                      ("J", "JPM", "US", "Financials", "x", "JPM", "sec", "USD", "figures"),
                      ("N", "Nameless", "GB", "", "x", "N.L", "esef", "GBP", "figures")])
-    con.execute("CREATE TABLE prices_daily (company_id VARCHAR, yf_ticker VARCHAR, date DATE, close DOUBLE, currency VARCHAR, quality_flag VARCHAR)")
+    con.execute("CREATE TABLE prices_daily (company_id VARCHAR, yf_ticker VARCHAR, date DATE, close DOUBLE, currency VARCHAR, quality_flag VARCHAR, split_ratio DOUBLE)")
     con.execute("CREATE TABLE filings (company_id VARCHAR, source VARCHAR, filing_id VARCHAR, form VARCHAR, period_end DATE, filed DATE, url VARCHAR)")
     con.execute("CREATE TABLE company_identifiers (company_id VARCHAR, name_as_filed VARCHAR)")
     con.close()
@@ -184,3 +204,129 @@ def test_aliases_from_names_tickers_yahoo_filed_and_reviewed(tmp_path):
     assert ("INDUSTRIA DE DISE...O TEXTIL S.", "yahoo_name") in got and ("INDUSTRIA DE DISENO TEXTIL, S.A.", "filed_name") in got
     assert set(a.company_id) == {"LEI:I"}                      # the duplicate's name points to the canonical ID
     assert "Ghost" not in set(a.alias)                         # a reviewed alias for a ticker not in the data is dropped
+
+
+def test_listed_shares_implied_then_outstanding(tmp_path):
+    import json
+    (tmp_path / "A.json").write_text(json.dumps({"info": {"impliedSharesOutstanding": 4.4e9, "sharesOutstanding": 3.3e9}}))
+    (tmp_path / "B.json").write_text(json.dumps({"info": {"sharesOutstanding": 5e8}}))
+    (tmp_path / "C.json").write_text(json.dumps({"info": {}}))
+    comp = pd.DataFrame({"company_id": ["a", "b", "c", "d"], "yf_ticker": ["A", "B", "C", None]})
+    got = bs.listed_shares(comp, tmp_path)
+    assert list(zip(got.company_id, got.listed_shares)) == [("a", 4.4e9), ("b", 5e8)]
+
+
+def test_report_basis_and_split_factor(serving):
+    db, _ = serving
+    eps = db.execute("""SELECT value, filing_id, filed, split_factor FROM figures WHERE company_id = 'A'
+                        AND metric = 'eps_basic' AND fiscal_year = 2023""").fetchone()
+    assert eps == (8.0, "F0", date(2024, 2, 1), 8.0)          # both splits came after: 1.0 on today's basis
+    sh = db.execute("""SELECT value, filing_id, filed, split_factor FROM figures WHERE company_id = 'A'
+                       AND metric = 'shares_weighted_basic' AND fiscal_year = 2023""").fetchone()
+    assert sh == (80.0, "F1", date(2025, 2, 1), 1.0)          # the restated figure is the later report's, after the splits
+    assert db.execute("SELECT DISTINCT split_factor FROM figures WHERE metric IN ('revenue', 'total_assets')").fetchall() == [(1.0,)]
+    assert db.execute("SELECT count(*), sum(ratio) FROM splits").fetchone() == (2, 6.0)
+
+
+def test_filing_links(serving):
+    db, _ = serving
+    links = dict(db.execute("SELECT filing_id, url FROM filings").fetchall())
+    assert links["0000320193-24-000123"] == ("https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/"
+                                             "0000320193-24-000123-index.htm")
+    assert links["X-1"] == "https://filings.xbrl.org/X/2024-12-31/ESEF/NL/0/x.json"
+    assert links["F1"] == "https://x"                         # not a CIK: kept as it was
+
+
+def test_fiscal_year_names_and_one_period_a_year(serving):
+    db, _ = serving
+    assert db.execute("SELECT fiscal_year, fiscal_year_end, value FROM figures WHERE company_id = 'M' ORDER BY 1").fetchall() \
+        == [(2009, date(2010, 1, 1), 1.0), (2010, date(2010, 12, 31), 2.0)]
+    assert db.execute("SELECT DISTINCT fiscal_year_end FROM figures WHERE company_id = 'T'").fetchall() == [(date(2018, 9, 30),)]
+    assert db.execute("SELECT count(*) FROM (SELECT company_id, fiscal_year, metric FROM figures GROUP BY ALL HAVING count(*) > 1)").fetchone() == (0,)
+
+
+def test_company_years_ratios_and_market_measures():
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE metrics AS SELECT * FROM (VALUES ('revenue', 'Revenue', 'flow', 'currency'),
+        ('net_income', 'Net income', 'flow', 'currency'), ('total_equity', 'Total equity', 'stock', 'currency'),
+        ('dividends_paid', 'Dividends paid', 'flow', 'currency'),
+        ('shares_weighted_basic', 'Shares', 'flow', 'shares')) t(metric, label, kind, unit_kind)""")
+    con.execute("""CREATE TABLE figures (company_id VARCHAR, fiscal_year INT, fiscal_year_end DATE, metric VARCHAR,
+                   value DOUBLE, currency VARCHAR, value_eur DOUBLE, split_factor DOUBLE)""")
+    rows = []
+    for cid, shares in (("A", 100.0), ("ADR", 400.0), ("X", 100.0)):
+        rows += [(cid, 2024, date(2024, 12, 31), "revenue", 1000.0, "USD", 800.0, 1.0),
+                 (cid, 2024, date(2024, 12, 31), "net_income", -50.0 if cid == "X" else 100.0, "USD", 80.0, 1.0),
+                 (cid, 2024, date(2024, 12, 31), "total_equity", 0.01 if cid == "X" else 500.0, "USD", 400.0, 1.0),
+                 (cid, 2024, date(2024, 12, 31), "dividends_paid", 40.0, "USD", 32.0, 1.0),
+                 (cid, 2024, date(2024, 12, 31), "shares_weighted_basic", shares / 4, None, None, 4.0)]   # a 4:1 split since
+    con.executemany("INSERT INTO figures VALUES (?,?,?,?,?,?,?,?)", rows)
+    con.execute("CREATE TABLE companies (company_id VARCHAR, listed_shares DOUBLE)")
+    con.executemany("INSERT INTO companies VALUES (?, ?)", [("A", 100.0), ("ADR", 100.0), ("X", 100.0)])  # ADR: 4 per listed
+    con.execute("""CREATE TABLE prices_monthly (company_id VARCHAR, month DATE, price_date DATE, close_eur DOUBLE)""")
+    con.executemany("INSERT INTO prices_monthly VALUES (?,?,?,?)",
+                    [(c, date(2024, 12, 1), date(2024, 12, 30), 16.0) for c in ("A", "ADR", "X")])
+    con.execute("CREATE TABLE fx_rates (date DATE, currency VARCHAR, per_eur DOUBLE)")
+    con.execute("INSERT INTO fx_rates VALUES ('2024-12-30', 'USD', 1.25)")
+    bs.build_company_years(con)
+    a = con.execute("""SELECT revenue_eur, net_margin, roe, payout_ratio, shares, market_value, pe, pb, ps, dividend_yield
+                       FROM company_years WHERE company_id = 'A'""").fetchone()
+    # market value 16 EUR x 100 shares = 1600 EUR = 2000 USD at the price day's rate
+    assert a == pytest.approx((800.0, 0.1, 0.2, 0.4, 100.0, 1600.0, 20.0, 4.0, 2.0, 0.02))
+    adr = con.execute("SELECT net_margin, market_value, pe FROM company_years WHERE company_id = 'ADR'").fetchone()
+    assert adr == (0.1, None, None)                       # 400 reported shares vs 100 listed: no market measures
+    x = con.execute("SELECT payout_ratio, market_value, pe, pb FROM company_years WHERE company_id = 'X'").fetchone()
+    assert x == (None, None, None, None)                  # a loss: no payout; P/B 200,000x: market measures dropped
+    assert con.execute("SELECT market_value FROM companies WHERE company_id = 'A'").fetchone() == (1600.0,)
+    assert con.execute("SELECT shares_source FROM company_years WHERE company_id = 'A'").fetchone() == ("reported",)
+    # today's value: price x the listing's own count - so the ADR has one (16 x 100 listed units)
+    assert con.execute("SELECT market_value FROM companies WHERE company_id = 'ADR'").fetchone() == (1600.0,)
+
+
+def test_market_measures_need_a_stable_share_count():
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE metrics AS SELECT * FROM (VALUES ('net_income', 'Net income', 'flow', 'currency'),
+        ('total_equity', 'Total equity', 'stock', 'currency'), ('revenue', 'Revenue', 'flow', 'currency'),
+        ('dividends_paid', 'Dividends paid', 'flow', 'currency'), ('shares_weighted_basic', 'Shares', 'flow', 'shares'))
+        t(metric, label, kind, unit_kind)""")
+    con.execute("""CREATE TABLE figures (company_id VARCHAR, fiscal_year INT, fiscal_year_end DATE, metric VARCHAR,
+                   value DOUBLE, currency VARCHAR, value_eur DOUBLE, split_factor DOUBLE)""")
+    rows = []
+    for y, sh in ((2023, 100.0), (2024, 110.0), (2025, 1000.0)):        # a bulk issue during 2025's count change
+        end = date(y, 12, 31)
+        rows += [("D", y, end, "net_income", 10.0, "EUR", 10.0, 1.0), ("D", y, end, "total_equity", 100.0, "EUR", 100.0, 1.0),
+                 ("D", y, end, "dividends_paid", 1.0, "EUR", 1.0, 1.0), ("D", y, end, "shares_weighted_basic", sh, None, None, 1.0)]
+    con.executemany("INSERT INTO figures VALUES (?,?,?,?,?,?,?,?)", rows)
+    con.execute("CREATE TABLE companies AS SELECT 'D' AS company_id, 1000.0 AS listed_shares")
+    con.execute("CREATE TABLE prices_monthly (company_id VARCHAR, month DATE, price_date DATE, close_eur DOUBLE)")
+    con.executemany("INSERT INTO prices_monthly VALUES ('D', ?, ?, 1.0)",
+                    [(date(y, 12, 1), date(y, 12, 31)) for y in (2023, 2024, 2025)])
+    con.execute("CREATE TABLE fx_rates (date DATE, currency VARCHAR, per_eur DOUBLE)")
+    bs.build_company_years(con)
+    got = dict(con.execute("SELECT fiscal_year, market_value FROM company_years ORDER BY 1").fetchall())
+    # 2023: stable (100 -> 110), and 100 shares were the count then: kept. 2024 and 2025 border a 9x issue: the
+    # weighted average cannot say where in the year it happened, so neither is a market value
+    assert got == {2023: 100.0, 2024: None, 2025: None}
+
+
+def test_shares_from_net_income_and_eps_when_not_reported():
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE metrics AS SELECT * FROM (VALUES ('net_income', 'Net income', 'flow', 'currency'),
+        ('eps_basic', 'Basic EPS', 'flow', 'currency_per_share'), ('total_equity', 'Total equity', 'stock', 'currency'),
+        ('revenue', 'Revenue', 'flow', 'currency'), ('dividends_paid', 'Dividends paid', 'flow', 'currency'))
+        t(metric, label, kind, unit_kind)""")
+    con.execute("""CREATE TABLE figures (company_id VARCHAR, fiscal_year INT, fiscal_year_end DATE, metric VARCHAR,
+                   value DOUBLE, currency VARCHAR, value_eur DOUBLE, split_factor DOUBLE)""")
+    end = date(2024, 12, 31)
+    con.executemany("INSERT INTO figures VALUES (?,?,?,?,?,?,?,?)", [
+        ("E", 2024, end, "net_income", 200.0, "EUR", 200.0, 1.0), ("E", 2024, end, "total_equity", 1000.0, "EUR", 1000.0, 1.0),
+        ("E", 2024, end, "eps_basic", 8.0, "EUR", 8.0, 4.0),          # 8.0 before a later 4:1 split = 2.0 today
+        ("L", 2024, end, "net_income", -50.0, "EUR", -50.0, 1.0), ("L", 2024, end, "eps_basic", 0.5, "EUR", 0.5, 1.0)])
+    con.execute("CREATE TABLE companies AS SELECT * FROM (VALUES ('E', 100.0), ('L', 100.0)) t(company_id, listed_shares)")
+    con.execute("CREATE TABLE prices_monthly (company_id VARCHAR, month DATE, price_date DATE, close_eur DOUBLE)")
+    con.execute("INSERT INTO prices_monthly VALUES ('E', '2024-12-01', '2024-12-31', 30.0)")
+    con.execute("CREATE TABLE fx_rates (date DATE, currency VARCHAR, per_eur DOUBLE)")
+    bs.build_company_years(con)
+    e = con.execute("SELECT shares, shares_source, market_value, pe FROM company_years WHERE company_id = 'E'").fetchone()
+    assert e == (100.0, "net income / EPS", 3000.0, 15.0)            # 200 / 2.0 = 100 shares; P/E = 30 / 2.0
+    assert con.execute("SELECT shares FROM company_years WHERE company_id = 'L'").fetchone() == (None,)   # signs disagree

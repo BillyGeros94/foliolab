@@ -8,7 +8,11 @@ Scores: the right kind; for answers, the right template and parameters, and the 
 key present with a value within 2% - the owner's bar, "correct at the shown scale"; ordered questions in
 the gold order). The gold answer is computed from the current serving database each run.
 
-Run from the repo root:  python -m evaluation.score [--agent stub]
+Agents: 'stub' declines everything (the floor); 'templates' is the oracle of step 5 - it is handed each question's
+expected template and parameters and runs our templates, so it scores the templates' numbers alone (its kinds
+for ask-back and decline questions are given, not earned).
+
+Run from the repo root:  python -m evaluation.score [--agent stub|templates]
 """
 
 import argparse
@@ -21,8 +25,9 @@ from evaluation.questions import QUESTIONS
 
 SERVING = Path("data/serving.duckdb")
 TOLERANCE = 0.02
-TEMPLATES = {"company_snapshot", "metric_trend", "compare_companies", "ranking", "ratio_trend", "growth_compare",
-             "peer_scatter", "price_history", "valuation", "filing_source", "company_vs_macro", "macro_trend"}
+from agent.catalog import TEMPLATES as _CATALOG  # noqa: E402
+
+TEMPLATES = set(_CATALOG) | {"company_vs_macro", "macro_trend"}     # the catalog's, and the two that come with macro data
 
 
 def gold_rows(con: duckdb.DuckDBPyConnection, sql: str) -> list[tuple]:
@@ -50,7 +55,12 @@ def params_match(got: dict, want: dict) -> bool:
         if v is None:
             continue
         x = got.get(k)
-        if isinstance(v, list):
+        if isinstance(v, list) and v and isinstance(v[0], dict):     # conditions: the expected fields, any order
+            keys = sorted(set().union(*v))
+            norm = lambda ds: sorted(tuple((k, d.get(k)) for k in keys) for d in ds)
+            if not isinstance(x, list) or norm(x) != norm(v):
+                return False
+        elif isinstance(v, list):
             if not isinstance(x, list) or set(x) != set(v):
                 return False
         elif x != v:
@@ -93,13 +103,44 @@ def stub_agent(question: str, history: list[str]) -> dict:
     return {"kind": "decline", "template": None, "params": {}, "rows": []}
 
 
+def template_oracle(con: duckdb.DuckDBPyConnection):
+    """The templates on the expected template and parameters (agent step 5)."""
+    from agent.catalog import Values
+    from agent.templates import run
+    vals = Values.load(con)
+    by_question = {qn["question"]: qn for qn in QUESTIONS}
+
+    def agent(question: str, history: list[str]) -> dict:
+        qn = by_question[question]
+        if qn["kind"] != "answer" or not qn["template"]:
+            return {"kind": qn["kind"] if qn["kind"] != "answer" else "decline", "template": None, "params": {}, "rows": []}
+        a = run(con, vals, qn["template"], qn["params"])
+        return {"kind": "answer" if a.kind == "answer" else "decline", "template": a.template, "params": a.params,
+                "rows": a.rows}
+    return agent
+
+
+def failures(results: list[dict]) -> str:
+    bad = [r for r in results if not r["ok"] or r["template_ok"] is False or r["params_ok"] is False]
+    return "\n".join(f"  {r['id']}: kind {r['kind_ok']}, template {r['template_ok']}, params {r['params_ok']}, "
+                     f"numbers {r['answer_ok']}" for r in bad)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Score an agent on the evaluation set")
-    ap.add_argument("--agent", default="stub", choices=["stub"], help="which agent (more come with the agent steps)")
+    ap.add_argument("--agent", default="stub", choices=["stub", "templates"], help="which agent")
     args = ap.parse_args(argv)
-    con = duckdb.connect(str(SERVING), read_only=True)
-    agent = {"stub": stub_agent}[args.agent]
-    print(report(score(agent, con)))
+    if args.agent == "templates":
+        from agent.data import connect
+        con = connect(SERVING)
+        agent = template_oracle(con)
+    else:
+        con = duckdb.connect(str(SERVING), read_only=True)
+        agent = stub_agent
+    results = score(agent, con)
+    print(report(results))
+    if failures(results):
+        print("not right:\n" + failures(results))
     return 0
 
 

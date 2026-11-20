@@ -1,0 +1,240 @@
+"""The chart builders (agent step 5, D64): one look across the app, shared by the templates and later by
+model-written SQL (level 2 uses the same builders through a checked spec, never model-written code).
+
+Design (the data-viz method): a fixed colour order, colour-blind safe for adjacent series, never cycled (a
+company keeps its colour within a chart: colours follow the series, not the rank); thin bars with rounded
+ends; 2px lines; a legend for two or more series, none for one; a tooltip on every mark; recessive grid;
+one y-axis per panel - amounts and a ratio go in two panels sharing the years, never on two scales.
+"""
+
+import math
+
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+THEMES = {
+    "light": {"surface": "#fcfcfb", "ink": "#0b0b0b", "ink2": "#52514e", "muted": "#898781", "grid": "#e1e0d9",
+              "axis": "#c3c2b7",
+              "series": ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]},
+    "dark": {"surface": "#1a1a19", "ink": "#f0efec", "ink2": "#c3c2b7", "muted": "#898781", "grid": "#2c2c2a",
+             "axis": "#383835",
+             "series": ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#0ca30c", "#9085e9", "#e66767"]},
+}
+FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif'
+MAX_SERIES = 8             # more series: the template splits or folds them; never a generated colour
+MAX_LABELLED = 20          # bars labelled with their value at the tip (a long ranking: the axis and tooltip carry it)
+
+
+def scale(values) -> tuple[float, str]:
+    """One divisor for a whole axis: bn, m, k or none, from the largest absolute value."""
+    big = max((abs(v) for v in values if v is not None and not (isinstance(v, float) and math.isnan(v))), default=0)
+    for div, suffix in ((1e12, "tn"), (1e9, "bn"), (1e6, "m"), (1e3, "k")):
+        if big >= div:
+            return div, suffix
+    return 1.0, ""
+
+
+def _layout(fig: go.Figure, title: str, mode: str, legend: bool, height: int = 420) -> go.Figure:
+    t = THEMES[mode]
+    fig.update_layout(
+        title={"text": title, "x": 0, "xref": "container", "xanchor": "left", "pad": {"l": 12},
+               "font": {"size": 16, "color": t["ink"]}},
+        font={"family": FONT, "color": t["ink2"], "size": 13},
+        paper_bgcolor=t["surface"], plot_bgcolor=t["surface"], height=height,
+        margin={"l": 12, "r": 24, "t": 72 if legend else 52, "b": 8},
+        showlegend=legend,
+        legend={"orientation": "h", "x": 0, "y": 1.0, "yanchor": "bottom", "font": {"color": t["ink2"]}, "title": None},
+        hoverlabel={"bgcolor": t["surface"], "bordercolor": t["axis"], "font": {"family": FONT, "color": t["ink"]}},
+        barcornerradius=4, bargap=0.4, bargroupgap=0.12)
+    axis = {"gridcolor": t["grid"], "gridwidth": 1, "linecolor": t["axis"], "zerolinecolor": t["axis"],
+            "tickfont": {"color": t["muted"]}, "title": {"font": {"color": t["ink2"]}}, "automargin": True}
+    fig.update_xaxes(**axis)
+    fig.update_yaxes(**axis)
+    return fig
+
+
+def _colours(names: list[str], mode: str) -> dict:
+    s = THEMES[mode]["series"]
+    if len(names) > MAX_SERIES:
+        raise ValueError(f"{len(names)} series: at most {MAX_SERIES} per chart")
+    return {n: s[i] for i, n in enumerate(names)}
+
+
+def _ticks(percent: bool, div: float):
+    return {"tickformat": ".0%"} if percent else ({"tickformat": ",.1f"} if div != 1 else {"tickformat": ",~g"})
+
+
+def line(series: dict, title: str, y_title: str, percent: bool = False, mode: str = "light",
+         x_title: str = "", dates: bool = False, index: bool = False) -> go.Figure:
+    """series: {name: [(x, y), ...]} in the order to colour them; index=True: values as they are (100 = start),
+    never scaled to k or m."""
+    vals = [y for pts in series.values() for _, y in pts]
+    div, suffix = (1.0, "") if percent or index else scale(vals)
+    colours = _colours(list(series), mode)
+    fig = go.Figure()
+    for name, pts in series.items():
+        xs = [x for x, _ in pts]
+        ys = [None if y is None else y / div for _, y in pts]
+        fig.add_trace(go.Scatter(
+            x=xs, y=ys, name=name, mode="lines+markers" if len(pts) <= 40 else "lines",
+            line={"width": 2, "color": colours[name], "shape": "linear"},
+            marker={"size": 8, "color": colours[name], "line": {"width": 2, "color": THEMES[mode]["surface"]}},
+            hovertemplate=f"<b>{name}</b><br>%{{x}}: %{{y:{'.1%' if percent else ',.2f'}}}{' ' + suffix if suffix else ''}<extra></extra>"))
+    _layout(fig, title, mode, legend=len(series) > 1)
+    fig.update_yaxes(title_text=f"{y_title} {suffix}".strip(), **_ticks(percent, div))
+    fig.update_xaxes(title_text=x_title, type="date" if dates else "category")
+    fig.update_layout(hovermode="x unified" if len(series) > 1 else "closest")
+    return fig
+
+
+def bars(items: list[tuple[str, float]], title: str, x_title: str, percent: bool = False, mode: str = "light",
+         horizontal: bool = True, colour_by: list[str] | None = None) -> go.Figure:
+    """items: [(label, value)] in display order (a ranking: first = top). One colour unless colour_by names
+    each bar's series (then a legend)."""
+    div, suffix = (1.0, "") if percent else scale([v for _, v in items])
+    labels = [k for k, _ in items]
+    vals = [None if v is None else v / div for _, v in items]
+    t = THEMES[mode]
+    fig = go.Figure()
+    fmt = ".1%" if percent else ",.2f"
+    if colour_by:
+        cols = _colours(list(dict.fromkeys(colour_by)), mode)
+        for s in cols:
+            idx = [i for i, c in enumerate(colour_by) if c == s]
+            fig.add_trace(_bar([labels[i] for i in idx], [vals[i] for i in idx], cols[s], s, horizontal, fmt, suffix))
+    else:
+        fig.add_trace(_bar(labels, vals, t["series"][0], "", horizontal, fmt, suffix))
+    height = max(200, 30 * len(items) + 110) if horizontal else 420
+    _layout(fig, title, mode, legend=bool(colour_by) and len(set(colour_by)) > 1, height=height)
+    if len(items) <= MAX_LABELLED:
+        fig.update_traces(texttemplate=f"%{{{'x' if horizontal else 'y'}:{'.1%' if percent else ',.1f'}}}",
+                          textposition="outside", textfont={"color": t["ink2"], "size": 12})
+        fig.update_layout(margin={"r": 64})
+    vax = {"title_text": f"{x_title} {suffix}".strip(), **_ticks(percent, div)}
+    if horizontal:
+        fig.update_xaxes(**vax)
+        fig.update_yaxes(autorange="reversed", type="category", showgrid=False)
+    else:
+        fig.update_yaxes(**vax)
+        fig.update_xaxes(type="category", showgrid=False)
+    return fig
+
+
+def _bar(labels, vals, colour, name, horizontal, fmt, suffix):
+    xy = {"y": labels, "x": vals, "orientation": "h"} if horizontal else {"x": labels, "y": vals}
+    axis = "x" if horizontal else "y"
+    return go.Bar(**xy, name=name, marker={"color": colour, "line": {"width": 0}}, cliponaxis=False,
+                  hovertemplate=f"<b>%{{{'y' if horizontal else 'x'}}}</b><br>%{{{axis}:{fmt}}}{' ' + suffix if suffix else ''}<extra></extra>")
+
+
+def grouped_bars(groups: list[str], series: dict, title: str, y_title: str, percent: bool = False,
+                 mode: str = "light") -> go.Figure:
+    """Columns per group (a year) and series (a company): series = {name: [value per group]}."""
+    div, suffix = (1.0, "") if percent else scale([v for vs in series.values() for v in vs])
+    cols = _colours(list(series), mode)
+    fmt = ".1%" if percent else ",.2f"
+    fig = go.Figure()
+    for name, vs in series.items():
+        fig.add_trace(go.Bar(x=groups, y=[None if v is None else v / div for v in vs], name=name,
+                             marker={"color": cols[name], "line": {"width": 0}},
+                             hovertemplate=f"<b>{name}</b><br>%{{x}}: %{{y:{fmt}}}{' ' + suffix if suffix else ''}<extra></extra>"))
+    _layout(fig, title, mode, legend=len(series) > 1)
+    fig.update_yaxes(title_text=f"{y_title} {suffix}".strip(), **_ticks(percent, div))
+    fig.update_xaxes(type="category", showgrid=False)
+    return fig
+
+
+def bars_and_line(x: list, bar_values: list, bar_name: str, line_values: list, line_name: str, title: str,
+                  mode: str = "light") -> go.Figure:
+    """Amounts as bars above, a ratio as a line below, sharing the years: both in one figure, each on its own
+    scale (never two y-axes on one plot)."""
+    t = THEMES[mode]
+    div, suffix = scale(bar_values)
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.62, 0.38], vertical_spacing=0.08)
+    fig.add_trace(go.Bar(x=x, y=[None if v is None else v / div for v in bar_values], name=bar_name,
+                         marker={"color": t["series"][0], "line": {"width": 0}},
+                         hovertemplate=f"<b>{bar_name}</b><br>%{{x}}: %{{y:,.2f}} {suffix}<extra></extra>"), row=1, col=1)
+    fig.add_trace(go.Scatter(x=x, y=line_values, name=line_name, mode="lines+markers",
+                             line={"width": 2, "color": t["series"][1]},
+                             marker={"size": 8, "color": t["series"][1], "line": {"width": 2, "color": t["surface"]}},
+                             hovertemplate=f"<b>{line_name}</b><br>%{{x}}: %{{y:.1%}}<extra></extra>"), row=2, col=1)
+    _layout(fig, title, mode, legend=True, height=520)
+    fig.update_xaxes(type="category", showgrid=False)
+    fig.update_yaxes(title_text=f"{bar_name} {suffix}".strip(), tickformat=",.1f", row=1, col=1)
+    fig.update_yaxes(title_text=line_name, tickformat=".0%", row=2, col=1)
+    return fig
+
+
+def segmented(parts: list[tuple[str, float]], title: str, mode: str = "light") -> go.Figure:
+    """One whole split into its parts (6 or fewer, in the given order, the rest folded into the last part): each
+    part's share printed inside it when it fits; the legend names them in order."""
+    if not 1 <= len(parts) <= 6:
+        raise ValueError("a segmented bar has 1-6 parts")
+    t = THEMES[mode]
+    total = sum(v for _, v in parts)
+    cols = _colours([n for n, _ in parts], mode)
+    fig = go.Figure()
+    for name, v in parts:
+        share = v / total if total else 0
+        fig.add_trace(go.Bar(
+            y=[""], x=[share], name=name, orientation="h", marker={"color": cols[name], "line": {"width": 2, "color": t["surface"]}},
+            text=[f"{share:.0%}" if share >= 0.06 else ""], textposition="inside", insidetextanchor="start",
+            textfont={"color": "#0b0b0b" if cols[name] in ("#eda100", "#c98500") else "#ffffff", "size": 13},
+            hovertemplate=f"<b>{name}</b><br>{share:.1%} of the total<extra></extra>"))
+    _layout(fig, title, mode, legend=True, height=190)
+    fig.update_layout(barmode="stack", bargap=0.1, barcornerradius=4, legend={"traceorder": "normal"})
+    fig.update_xaxes(tickformat=".0%", range=[0, 1], showgrid=False)
+    fig.update_yaxes(showticklabels=False, showgrid=False)
+    return fig
+
+
+def strip(points: list[tuple[str, float]], highlight: str, median: float, title: str, x_title: str,
+          percent: bool = False, mode: str = "light") -> go.Figure:
+    """Every peer as a dot on one axis, the company highlighted and named, the peers' median marked: where one
+    company stands in its group at a glance."""
+    t = THEMES[mode]
+    div, suffix = (1.0, "") if percent else scale([v for _, v in points])
+    fmt = ".1%" if percent else ",.2f"
+    others = [(n, v) for n, v in points if n != highlight]
+    me = [(n, v) for n, v in points if n == highlight]
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=[v / div for _, v in others], y=[0] * len(others), text=[n for n, _ in others],
+                             mode="markers", name="Peers",
+                             marker={"size": 10, "color": t["muted"], "opacity": 0.55, "line": {"width": 2, "color": t["surface"]}},
+                             hovertemplate=f"<b>%{{text}}</b><br>%{{x:{fmt}}}{' ' + suffix if suffix else ''}<extra></extra>"))
+    fig.add_trace(go.Scatter(x=[v / div for _, v in me], y=[0] * len(me), text=[n for n, _ in me], mode="markers+text",
+                             name=highlight, textposition="top center", textfont={"color": t["ink"], "size": 13},
+                             marker={"size": 16, "color": t["series"][0], "line": {"width": 2, "color": t["surface"]}},
+                             hovertemplate=f"<b>%{{text}}</b><br>%{{x:{fmt}}}{' ' + suffix if suffix else ''}<extra></extra>"))
+    fig.add_vline(x=median / div, line={"color": t["ink2"], "width": 1, "dash": "solid"}, annotation_text="peers' median",
+                  annotation_position="top", annotation_font={"color": t["ink2"], "size": 12})
+    _layout(fig, title, mode, legend=False, height=240)
+    fig.update_yaxes(visible=False, range=[-1, 1.2])
+    fig.update_xaxes(title_text=f"{x_title} {suffix}".strip(), **_ticks(percent, div))
+    return fig
+
+
+def scatter(points: list[tuple[str, float, float]], title: str, x_title: str, y_title: str, x_percent: bool,
+            y_percent: bool, mode: str = "light", y_range: tuple | None = None) -> go.Figure:
+    """points: [(name, x, y)]; one colour (many companies: identity comes from the tooltip); a log x-axis when
+    the values span more than three orders of magnitude (company sizes do)."""
+    t = THEMES[mode]
+    xs = [p[1] for p in points]
+    xdiv, xs_suffix = (1.0, "") if x_percent else scale(xs)
+    ydiv, ys_suffix = (1.0, "") if y_percent else scale([p[2] for p in points])
+    pos = [v for v in xs if v and v > 0]
+    log_x = not x_percent and len(pos) == len(xs) and pos and max(pos) / min(pos) > 1000
+    fx, fy = (".1%" if x_percent else ",.2f"), (".1%" if y_percent else ",.2f")
+    fig = go.Figure(go.Scatter(
+        x=[p[1] / xdiv for p in points], y=[p[2] / ydiv for p in points], text=[p[0] for p in points],
+        mode="markers", marker={"size": 9, "color": t["series"][0], "opacity": 0.85,
+                                "line": {"width": 2, "color": t["surface"]}},
+        hovertemplate=f"<b>%{{text}}</b><br>{x_title}: %{{x:{fx}}}{' ' + xs_suffix if xs_suffix else ''}"
+                      f"<br>{y_title}: %{{y:{fy}}}{' ' + ys_suffix if ys_suffix else ''}<extra></extra>"))
+    _layout(fig, title, mode, legend=False, height=480)
+    fig.update_xaxes(title_text=f"{x_title} {xs_suffix}".strip(), type="log" if log_x else "linear",
+                     **({"dtick": 1, "tickformat": ",~g"} if log_x else _ticks(x_percent, xdiv)))
+    fig.update_yaxes(title_text=f"{y_title} {ys_suffix}".strip(), **_ticks(y_percent, ydiv))
+    if y_range:
+        fig.update_yaxes(range=[y_range[0] / ydiv, y_range[1] / ydiv])
+    return fig

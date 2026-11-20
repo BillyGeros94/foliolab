@@ -12,6 +12,15 @@ from pipeline.financials.tags import (_choose, _part_as_printed, eps_unit_slips,
 from pipeline.financials.balance import assets_equal_to_equity, net_income_after_minorities, reconcile_balance
 
 
+EARLY_JANUARY = 7     # a 52/53-week year ending on 1-7 January is named after the year before (Marriott: fiscal 2009 ended 1 Jan 2010)
+
+
+def fiscal_year_of(end) -> int:
+    """The fiscal year's name: the calendar year it ends in, except a year ending in the first days of January
+    (52/53-week calendars), which companies name after the year before - else two years share one name."""
+    return end.year - 1 if end.month == 1 and end.day <= EARLY_JANUARY else end.year
+
+
 def company_metrics(facts: pd.DataFrame, fiscal_ends: list, mmap: pd.DataFrame, defs: pd.DataFrame, is_bank: bool) -> list[dict]:
     out = []
     needed = set(mmap.concept) | set(REVENUE_PARTS) | {"CurrentAssets", "NoncurrentAssets"} | RECONCILE_CONCEPTS | BALANCE | set(NCI_INCOME.concept)         | PART_SUM_CONCEPTS
@@ -110,7 +119,7 @@ def company_metrics(facts: pd.DataFrame, fiscal_ends: list, mmap: pd.DataFrame, 
                      end, metric, got[metric]["unit"], cur)
             del got[metric]
         for metric, r in got.items():
-            out.append({"fiscal_year_end": end, "fiscal_year": end.year, "metric": metric, **r})
+            out.append({"fiscal_year_end": end, "fiscal_year": fiscal_year_of(end), "metric": metric, **r})
     for r in out:
         r.setdefault("correction", "")
     return out

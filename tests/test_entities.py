@@ -22,6 +22,7 @@ ALIASES = [
     ("LEI:B", "Basic-Fit N.V.", "name"),
     ("CIK:4", "FactSet", "name"),
     ("CIK:5", "JPMorgan Chase", "name"), ("CIK:5", "JP Morgan", "reviewed"),
+    ("LEI:HC", "High Co. SA", "name"), ("LEI:OR", "Orange S.A.", "name"),
 ]
 
 
@@ -115,3 +116,9 @@ def test_typo_rules():
     assert not typo_ok(["earn", "next"], ["euronext"])
     assert not typo_ok(["bvidia"], ["nvidia"])                         # first letter wrong
     assert place_word("germnay") == "germany" and place_word("apple") == "apple"
+
+
+def test_everyday_words_are_companies_only_with_a_capital(r):
+    assert ids(r, "Is Apple's 2024 net margin high for a US technology company?") == ["CIK:1"]   # not High Co
+    assert ids(r, "Orange revenue 2024") == ["LEI:OR"]
+    assert ids(r, "an orange juice maker") == []

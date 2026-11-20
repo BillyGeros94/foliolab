@@ -30,6 +30,9 @@ import duckdb
 import pandas as pd
 
 from pipeline import logs, paths
+from pipeline.financials.metrics import EARLY_JANUARY
+from pipeline.measures import (MARKET, PB_RANGE, PE_MIN, PRICE_DAYS, RATIOS, SHARES_AGREE, SHARES_STABLE, YIELD_MAX,
+                               ratio_sql)
 from pipeline.yahoo_files import read_yahoo
 
 SOURCE = paths.DB
@@ -83,7 +86,13 @@ DOCS = {
         "reporting_currency": "Currency of the company's latest reported figures.",
         "trading_currency": "Currency of the share price.",
         "first_year": "First fiscal year with figures.",
-        "last_year": "Latest fiscal year with figures."}),
+        "last_year": "Latest fiscal year with figures.",
+        "market_value": "Latest market value in EUR: the latest month-end price x the listing's own share count "
+                        "(Yahoo, all classes, in the listing's units - right for ADRs and share classes too).",
+        "market_value_date": "The day of that price.",
+        "listed_shares": "Shares the main listing stands for, all share classes (Yahoo, latest). Against the reported "
+                         "share count it shows whether price x shares is a market value: an ADR can stand for "
+                         "several shares (Ryanair 2, Addex 120), so valuations are shown only where the two agree."}),
     "aliases": ("Every name a company can be asked by: English and legal names, Yahoo's names, tickers, reviewed "
                 "brand and former names (Inditex, Mytilineos); for matching a question to companies.", {
         "company_id": "The canonical company ID (see companies.canonical_id).",
@@ -99,7 +108,8 @@ DOCS = {
     "figures": ("Every reported figure: one company, one fiscal year, one metric.", {
         "company_id": "The company (see companies).",
         "source": "'sec' or 'esef'.",
-        "fiscal_year": "The calendar year in which the fiscal year ends.",
+        "fiscal_year": "The calendar year in which the fiscal year ends; a 52/53-week year ending on 1-7 January is "
+                       "named after the year before, as companies name it (one period per company and year).",
         "fiscal_year_start": "First day of the fiscal year (a year before the end plus a day).",
         "fiscal_year_end": "Last day of the fiscal year.",
         "metric": "Metric code (see metrics).",
@@ -108,10 +118,23 @@ DOCS = {
         "value_eur": "The figure in EUR; empty for share counts and where no ECB rate exists.",
         "eur_rate": "Units of the reported currency per EUR used for value_eur.",
         "eur_rate_basis": "'fy_average' (flows, EPS), 'year_end' (stocks), 'eur' (already EUR), 'not_converted' (shares), 'no_rate'.",
-        "restated": "True when a later report changed the figure; value is the latest report's figure.",
+        "restated": "True when a later report changed the figure (filing_id names the report value comes from).",
         "derived": "True when computed from other reported lines (e.g. liabilities = assets - equity).",
-        "filing_id": "The report the figure comes from (see filings).",
-        "filed": "Date the report was filed."}),
+        "filing_id": "The report the value comes from (see filings): a later report's when its restated figure is the "
+                     "one kept, else the company's own report for the year.",
+        "filed": "Date that report was filed: the share basis of EPS and share counts (see split_factor).",
+        "concept": "The line of the report the figure is (its XBRL concept, e.g. 'ifrs-full:Revenue'); "
+                   "'derived:...' when computed from other lines.",
+        "correction": "Empty when the figure is as reported; else what was corrected and why "
+                      "(e.g. 'eps_in_pence_div100 (vs Yahoo)').",
+        "split_factor": "Share splits since the report was filed, as one factor (1 for every metric but EPS and share "
+                        "counts): share counts x split_factor and EPS / split_factor are on today's share basis, "
+                        "comparable over years and with the split-adjusted prices (Nvidia's 2023 EPS 1.76 was reported "
+                        "before its 10:1 split of 2024: 0.176 on today's basis)."}),
+    "splits": ("Share splits and reverse splits (Yahoo), for putting share counts, EPS and prices on one basis.", {
+        "company_id": "The company (see companies).",
+        "date": "The day the split took effect.",
+        "ratio": "New shares per old share (4.0 = a 4-for-1 split; 0.1 = a 1-for-10 reverse split)."}),
     "prices_monthly": ("Month-end closing share price, from usable daily prices only (D43).", {
         "company_id": "The company (see companies).",
         "ticker": "Yahoo Finance ticker.",
@@ -119,7 +142,8 @@ DOCS = {
         "price_date": "The last trading day of the month with a usable price.",
         "close": "Closing price in the trading currency (major units, e.g. GBP not pence).",
         "currency": "Trading currency.",
-        "close_eur": "Closing price in EUR at that day's ECB rate (or the last one up to 10 days before)."}),
+        "close_eur": "Closing price in EUR at that day's ECB rate (or the last one up to 10 days before).",
+        "split_factor": "Splits since the date as one factor: close x split_factor is the price as quoted on the day (close is split-adjusted, comparable over time); for market values with the shares reported then."}),
     "fx_rates": ("The ECB's daily reference rates since 1999.", {
         "date": "Rate date (ECB working days).",
         "currency": "ISO currency code.",
@@ -131,10 +155,121 @@ DOCS = {
         "form": "Report type (10-K, 20-F, ESEF annual report...).",
         "period_end": "End of the period the report covers.",
         "filed": "Date filed.",
-        "url": "Link to the report."}),
+        "url": "Link to the report: the SEC filing index, or the report's data on filings.xbrl.org."}),
+    "company_years": ("One row per company and fiscal year: every currency metric in EUR (<metric>_eur), EPS and "
+                      "shares on today's share basis, every ratio (pipeline/measures.py) and the market measures; "
+                      "for rankings, screens, peer comparisons and group totals.", {
+        "company_id": "The company (see companies).",
+        "fiscal_year": "Fiscal year (see figures).",
+        "fiscal_year_end": "Last day of the fiscal year.",
+        "currency": "Reported currency of the year.",
+        "eps_basic": "Basic EPS in the reported currency, on today's share basis.",
+        "eps_diluted": "Diluted EPS in the reported currency, on today's share basis.",
+        "shares": "Weighted average shares (basic), on today's share basis: as reported, or net income / EPS where the "
+                  "report gives EPS only (most European reports).",
+        "shares_source": "'reported' or 'net income / EPS'.",
+        "price_date": "The day of the share price used for the market measures.",
+        "market_value": "Market value in EUR at the fiscal year end: the split-adjusted month-end price nearest the year "
+                        "end (within 10 days) x the year's shares on today's basis; only where the reported share count "
+                        "agrees with the listing's (0.8-1.25x), the share count was stable around the year (0.8-1.25x "
+                        "of the years before and after: no bulk issue or buyback) and price to book is within 0.02-200x.",
+        "pe": "Price to earnings: market value / net income, both in the reported currency (a profit only; below 1 "
+              "not shown).",
+        "pb": "Price to book: market value / shareholders' equity (else total equity), positive equity only.",
+        "ps": "Price to sales: market value / revenue.",
+        "dividend_yield": "Dividends paid in the year / market value at its end (above 30% not shown: a special "
+                          "payout or a wrong figure)."}),
 }
 
 log = logging.getLogger("build_serving")
+
+
+def build_company_years(con: duckdb.DuckDBPyConnection) -> None:
+    """company_years and companies.market_value from the tables already built (figures, prices, rates)."""
+    cur_metrics = [m for m, u in con.execute("SELECT metric, unit_kind FROM metrics ORDER BY rowid").fetchall()
+                   if u == "currency"]
+    need = sorted({x for r in RATIOS.values() for x in (r.num, r.den)} | {"equity_parent", "revenue", "net_income",
+                                                                         "total_equity", "dividends_paid"})
+    eur = ",\n".join(f"max(value_eur) FILTER (WHERE metric = '{m}') AS {m}_eur" for m in cur_metrics)
+    rep = ",\n".join(f"max(value) FILTER (WHERE metric = '{m}') AS r_{m}" for m in need)
+    lo, hi = SHARES_AGREE
+    con.execute(f"""CREATE TEMP TABLE w AS
+        SELECT company_id, fiscal_year, any_value(fiscal_year_end) AS fiscal_year_end,
+               any_value(currency) FILTER (WHERE currency IS NOT NULL) AS currency,
+               {eur},
+               max(value / split_factor) FILTER (WHERE metric = 'eps_basic') AS eps_basic,
+               max(value / split_factor) FILTER (WHERE metric = 'eps_diluted') AS eps_diluted,
+               max(value * split_factor) FILTER (WHERE metric = 'shares_weighted_basic') AS shares,
+               {rep}
+        FROM figures GROUP BY 1, 2""")
+    # most European reports give EPS but no share count: the average shares follow from net income / EPS (the EPS
+    # numerator), on today's basis as the EPS is; the same guards below then apply to them
+    con.execute("ALTER TABLE w ADD COLUMN shares_source VARCHAR")
+    con.execute("UPDATE w SET shares_source = 'reported' WHERE shares > 0")
+    con.execute("""UPDATE w SET shares = r_net_income / eps_basic, shares_source = 'net income / EPS'
+                   WHERE shares IS NULL AND eps_basic <> 0 AND r_net_income / eps_basic > 0""")
+    # whose share count is a market value's: the latest shares against the listing's
+    con.execute(f"""CREATE TEMP TABLE shares_ok AS
+        SELECT c.company_id FROM companies c
+        JOIN (SELECT company_id, arg_max(shares, fiscal_year) AS shares FROM w WHERE shares > 0 GROUP BY 1) s USING (company_id)
+        WHERE c.listed_shares > 0 AND s.shares / c.listed_shares BETWEEN {lo} AND {hi}""")
+    s_lo, s_hi = SHARES_STABLE
+    con.execute(f"""CREATE TEMP TABLE stable AS
+        WITH s AS (SELECT company_id, fiscal_year, shares,
+                          lag(shares) OVER (PARTITION BY company_id ORDER BY fiscal_year) AS prev,
+                          lead(shares) OVER (PARTITION BY company_id ORDER BY fiscal_year) AS next
+                   FROM w WHERE shares > 0)
+        SELECT company_id, fiscal_year FROM s
+        WHERE (prev IS NULL OR shares / prev BETWEEN {s_lo} AND {s_hi})
+          AND (next IS NULL OR next / shares BETWEEN {s_lo} AND {s_hi})""")
+    con.execute(f"""CREATE TEMP TABLE mv AS
+        WITH px AS (SELECT w.company_id, w.fiscal_year, w.currency, m.price_date, m.close_eur
+                    FROM w JOIN prices_monthly m ON m.company_id = w.company_id
+                         AND m.price_date BETWEEN w.fiscal_year_end - {PRICE_DAYS} AND w.fiscal_year_end + {PRICE_DAYS}
+                    QUALIFY row_number() OVER (PARTITION BY w.company_id, w.fiscal_year
+                                               ORDER BY abs(date_diff('day', m.price_date, w.fiscal_year_end)), m.price_date) = 1),
+             rated AS (SELECT px.*, CASE WHEN px.currency = 'EUR' THEN 1.0 ELSE r.per_eur END AS rate
+                       FROM px ASOF LEFT JOIN fx_rates r ON r.currency = px.currency AND r.date <= px.price_date)
+        SELECT w.company_id, w.fiscal_year, rated.price_date,
+               rated.close_eur * w.shares AS mv_eur, rated.close_eur * w.shares * rated.rate AS mv_rep,
+               w.r_net_income, coalesce(w.r_equity_parent, w.r_total_equity) AS r_equity, w.r_revenue, w.r_dividends_paid
+        FROM w JOIN rated USING (company_id, fiscal_year) JOIN shares_ok USING (company_id)
+        JOIN stable USING (company_id, fiscal_year)
+        WHERE w.shares > 0 AND rated.rate IS NOT NULL AND rated.close_eur > 0""")
+    con.execute(f"""CREATE TABLE company_years AS
+        WITH m AS (SELECT *, CASE WHEN r_equity > 0 THEN mv_rep / r_equity END AS pb_raw FROM mv)
+        SELECT w.company_id, w.fiscal_year, w.fiscal_year_end, w.currency,
+               {", ".join(f"w.{c}_eur" for c in cur_metrics)},
+               w.eps_basic, w.eps_diluted, w.shares, w.shares_source,
+               {", ".join(f"{ratio_sql(n, 'w.r_' + r.num, 'w.r_' + r.den)} AS {n}" for n, r in RATIOS.items())},
+               m.price_date,
+               CASE WHEN ok THEN m.mv_eur END AS market_value,
+               CASE WHEN ok AND m.r_net_income > 0 AND m.mv_rep / m.r_net_income >= {PE_MIN}
+                    THEN m.mv_rep / m.r_net_income END AS pe,
+               CASE WHEN ok THEN m.pb_raw END AS pb,
+               CASE WHEN ok AND m.r_revenue > 0 THEN m.mv_rep / m.r_revenue END AS ps,
+               CASE WHEN ok AND m.r_dividends_paid >= 0 AND m.r_dividends_paid / m.mv_rep <= {YIELD_MAX}
+                    THEN m.r_dividends_paid / m.mv_rep END AS dividend_yield
+        FROM w LEFT JOIN (SELECT *, (pb_raw IS NULL OR pb_raw BETWEEN {PB_RANGE[0]} AND {PB_RANGE[1]}) AS ok FROM m) m
+             USING (company_id, fiscal_year)
+        ORDER BY 1, 2""")
+    for c in cur_metrics:
+        label = con.execute(f"SELECT label FROM metrics WHERE metric = '{c}'").fetchone()[0]
+        con.execute(f"COMMENT ON COLUMN company_years.{c}_eur IS {_q(label + ' in EUR (see figures.value_eur).')}")
+    for n, r in RATIOS.items():
+        con.execute(f"COMMENT ON COLUMN company_years.{n} IS "
+                    f"{_q(f'{r.label}: {r.num} / {r.den}, the same year reported figures' + (' (positive denominator only)' if r.positive_den else ''))}")
+    # the latest market value: the latest month-end price x the listing's own share count (same units as the price)
+    con.execute("ALTER TABLE companies ADD COLUMN market_value DOUBLE")
+    con.execute("ALTER TABLE companies ADD COLUMN market_value_date DATE")
+    con.execute("""UPDATE companies SET market_value = x.mv, market_value_date = x.price_date FROM (
+        SELECT c.company_id, p.close_eur * c.listed_shares AS mv, p.price_date
+        FROM companies c
+        JOIN (SELECT company_id, arg_max(close_eur, price_date) AS close_eur, max(price_date) AS price_date
+              FROM prices_monthly WHERE close_eur > 0 GROUP BY 1) p USING (company_id)
+        WHERE c.listed_shares > 0) x
+        WHERE companies.company_id = x.company_id""")
+    assert set(MARKET) == {"market_value", "pe", "pb", "ps", "dividend_yield"}
 
 
 def _q(s: str) -> str:
@@ -163,6 +298,18 @@ def canonical_ids(companies: pd.DataFrame, years: pd.Series, pairs: list[tuple[s
         best = sorted(members, key=lambda c: (-int(years.get(c, 0)), src.get(c) != "esef", c))[0]
         out.update({c: best for c in members})
     return out
+
+
+def listed_shares(companies: pd.DataFrame, yahoo: Path) -> pd.DataFrame:
+    """Yahoo's share count of each company's main listing: implied (all classes) where given, else outstanding."""
+    rows = []
+    for c in companies.itertuples():
+        if isinstance(c.yf_ticker, str) and c.yf_ticker:
+            info = (read_yahoo(yahoo, c.yf_ticker) or {}).get("info") or {}
+            n = info.get("impliedSharesOutstanding") or info.get("sharesOutstanding")
+            if isinstance(n, (int, float)) and n > 0:
+                rows.append((c.company_id, float(n)))
+    return pd.DataFrame(rows, columns=["company_id", "listed_shares"])
 
 
 def alias_rows(companies: pd.DataFrame, filed: pd.DataFrame, canon: dict, reviewed: pd.DataFrame | None,
@@ -208,13 +355,33 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
         con.execute("""CREATE TEMP TABLE r AS
             SELECT date::DATE AS date, currency, per_eur FROM src.fx_rates
             UNION ALL SELECT DISTINCT date::DATE, 'EUR', 1.0 FROM src.fx_rates""")
-        con.execute("""CREATE TEMP TABLE f AS
-            SELECT x.company_id, x.source, x.fiscal_year, x.fiscal_year_end::DATE AS fy_end,
+        con.execute(f"""CREATE TEMP TABLE f AS
+            SELECT x.company_id, x.source,
+                   CASE WHEN month(x.fiscal_year_end::DATE) = 1 AND day(x.fiscal_year_end::DATE) <= {EARLY_JANUARY}
+                        THEN year(x.fiscal_year_end::DATE) - 1 ELSE year(x.fiscal_year_end::DATE) END AS fiscal_year,
+                   x.fiscal_year_end::DATE AS fy_end,
                    (x.fiscal_year_end::DATE - INTERVAL 1 YEAR + INTERVAL 1 DAY)::DATE AS fy_start,
-                   x.metric, x.value, x.restated, x.derived, x.filing_id, x.filed::DATE AS filed,
-                   m.kind, m.unit_kind,
+                   x.metric, x.value, x.restated, x.derived,
+                   CASE WHEN x.value = x.value_latest AND x.value IS DISTINCT FROM x.value_reported
+                        THEN x.filing_id_latest ELSE x.filing_id END AS filing_id,
+                   CASE WHEN x.value = x.value_latest AND x.value IS DISTINCT FROM x.value_reported
+                        THEN coalesce(l.filed, x.filed) ELSE x.filed END::DATE AS filed,
+                   x.concept, coalesce(x.correction, '') AS correction, m.kind, m.unit_kind,
                    CASE WHEN m.unit_kind = 'shares' THEN NULL ELSE split_part(x.unit, '/', 1) END AS currency
-            FROM src.financials x JOIN metrics m USING (metric)""")
+            FROM src.financials x JOIN metrics m USING (metric)
+            LEFT JOIN (SELECT filing_id, any_value(filed) AS filed FROM src.filings GROUP BY 1) l
+                   ON l.filing_id = x.filing_id_latest""")
+        # one period per company and fiscal year: a company that moved its year end has two periods in one year -
+        # keep the later if it reports income (a full year), else the earlier (the later is a short transition period)
+        con.execute("""CREATE TEMP TABLE drop_ends AS
+            WITH p AS (SELECT company_id, fiscal_year, fy_end,
+                              bool_or(metric IN ('revenue', 'net_income', 'net_interest_income')) AS has_income
+                       FROM f GROUP BY 1, 2, 3)
+            SELECT company_id, fy_end FROM p
+            QUALIFY row_number() OVER (PARTITION BY company_id, fiscal_year ORDER BY has_income DESC, fy_end DESC) > 1""")
+        con.execute("DELETE FROM f WHERE EXISTS (SELECT 1 FROM drop_ends d WHERE d.company_id = f.company_id AND d.fy_end = f.fy_end)")
+        con.execute("""CREATE TABLE splits AS SELECT DISTINCT company_id, date::DATE AS date, split_ratio AS ratio
+                       FROM src.prices_daily WHERE split_ratio > 0 AND split_ratio <> 1""")
         g = RATE_GAP_DAYS
         # flows and per-share figures: the average over the fiscal year, only when rates cover the whole year
         con.execute(f"""CREATE TEMP TABLE avg_rate AS
@@ -243,13 +410,19 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
                         WHEN a.per_eur IS NOT NULL THEN 'fy_average'
                         WHEN e.per_eur IS NOT NULL THEN 'year_end'
                         ELSE 'no_rate' END AS eur_rate_basis,
-                   f.restated, f.derived, f.filing_id, f.filed
+                   f.restated, f.derived, f.filing_id, f.filed, f.concept, f.correction,
+                   CASE WHEN f.unit_kind IN ('shares', 'currency_per_share')
+                        THEN coalesce((SELECT product(s.ratio) FROM splits s WHERE s.company_id = f.company_id
+                                       AND s.date > f.filed), 1.0)
+                        ELSE 1.0 END AS split_factor
             FROM f
             LEFT JOIN avg_rate a ON f.kind = 'flow' AND a.currency = f.currency AND a.fy_start = f.fy_start AND a.fy_end = f.fy_end
             LEFT JOIN end_rate e ON f.kind = 'stock' AND e.currency = f.currency AND e.fy_end = f.fy_end""")
         con.execute("""CREATE TABLE companies AS
-            WITH cov AS (SELECT company_id, min(fiscal_year) AS first_year, max(fiscal_year) AS last_year,
-                                bool_or(is_bank) AS is_bank FROM src.financials GROUP BY 1),
+            WITH cov AS (SELECT b.company_id, y.first_year, y.last_year, b.is_bank
+                         FROM (SELECT company_id, bool_or(is_bank) AS is_bank FROM src.financials GROUP BY 1) b
+                         LEFT JOIN (SELECT company_id, min(fiscal_year) AS first_year, max(fiscal_year) AS last_year
+                                    FROM figures GROUP BY 1) y USING (company_id)),
                  cur AS (SELECT company_id, arg_max(split_part(unit, '/', 1), fiscal_year_end) AS reporting_currency
                          FROM src.financials WHERE metric = 'total_assets' GROUP BY 1)
             SELECT c.company_id, c.name, c.country,
@@ -275,6 +448,11 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
         con.register("cmap", cmap)
         con.execute("ALTER TABLE companies ADD COLUMN canonical_id VARCHAR")
         con.execute("UPDATE companies SET canonical_id = cmap.canonical_id FROM cmap WHERE companies.company_id = cmap.company_id")
+        ls = listed_shares(comp, yahoo)
+        con.register("ls", ls)
+        con.execute("ALTER TABLE companies ADD COLUMN listed_shares DOUBLE")
+        con.execute("UPDATE companies SET listed_shares = ls.listed_shares FROM ls WHERE companies.company_id = ls.company_id")
+        con.unregister("ls")
         filed = con.execute("SELECT company_id, name_as_filed FROM src.company_identifiers").df()
         al = alias_rows(comp, filed, canon, pd.read_csv(aliases, dtype=str) if aliases.exists() else None, yahoo)
         con.register("al", al)
@@ -286,15 +464,26 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
                        FROM src.prices_daily p JOIN src.companies c USING (company_id)
                        WHERE p.quality_flag = '' AND c.link_basis <> 'unconfirmed' AND p.close IS NOT NULL),
                  last AS (SELECT * FROM u
-                          QUALIFY row_number() OVER (PARTITION BY company_id, date_trunc('month', date) ORDER BY date DESC) = 1)
+                          QUALIFY row_number() OVER (PARTITION BY company_id, date_trunc('month', date) ORDER BY date DESC) = 1),
+                 splits AS (SELECT company_id, date::DATE AS date, split_ratio FROM src.prices_daily
+                            WHERE split_ratio > 0 AND split_ratio <> 1)
             SELECT l.company_id, l.yf_ticker AS ticker, date_trunc('month', l.date)::DATE AS month, l.date AS price_date,
                    l.close, l.currency,
                    CASE WHEN l.currency = 'EUR' THEN l.close
-                        WHEN r.date >= l.date - 10 THEN l.close / r.per_eur END AS close_eur
+                        WHEN r.date >= l.date - 10 THEN l.close / r.per_eur END AS close_eur,
+                   coalesce((SELECT product(s.split_ratio) FROM splits s
+                             WHERE s.company_id = l.company_id AND s.date > l.date), 1.0) AS split_factor
             FROM last l ASOF LEFT JOIN r ON r.currency = l.currency AND r.date <= l.date""")
         con.execute("CREATE TABLE fx_rates AS SELECT date::DATE AS date, currency, per_eur FROM src.fx_rates")
         con.execute("""CREATE TABLE filings AS SELECT company_id, source, filing_id, form, period_end::DATE AS period_end,
-                       filed::DATE AS filed, url FROM src.filings""")
+                       filed::DATE AS filed,
+                       CASE WHEN source = 'sec' AND TRY_CAST(split_part(company_id, ':', 2) AS BIGINT) IS NOT NULL
+                            THEN 'https://www.sec.gov/Archives/edgar/data/'
+                                 || CAST(TRY_CAST(split_part(company_id, ':', 2) AS BIGINT) AS VARCHAR) || '/'
+                                 || replace(filing_id, '-', '') || '/' || filing_id || '-index.htm'
+                            WHEN url LIKE '/%' THEN 'https://filings.xbrl.org' || url ELSE url END AS url
+                       FROM src.filings""")
+        build_company_years(con)
         for table, (text, cols) in DOCS.items():
             con.execute(f"COMMENT ON TABLE {table} IS {_q(text)}")
             for col, c_text in cols.items():

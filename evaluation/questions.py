@@ -35,7 +35,7 @@ def _ids(ids):
 
 
 def one(cid, metric, year, col="value_eur"):
-    return f"""SELECT metric AS key, {col} AS value FROM figures
+    return f"""SELECT CAST(fiscal_year AS VARCHAR) AS key, {col} AS value FROM figures
                WHERE company_id = '{cid}' AND metric = '{metric}' AND fiscal_year = {year}"""
 
 
@@ -72,6 +72,50 @@ def ratio(ids, name, y1, y2=None):
                  AND a.company_id IN ({_ids(ids)}) AND a.fiscal_year BETWEEN {y1} AND {y2}"""
 
 
+POSITIVE_DEN = {"payout_ratio", "cash_conversion", "capex_intensity", "loan_to_deposit", "nii_to_assets", "cost_of_risk"}
+RATIOS.update({"loan_to_deposit": ("loans_to_customers", "customer_deposits"), "cash_conversion": ("operating_cash_flow", "net_income"),
+               "capex_intensity": ("capex", "revenue"), "nii_to_assets": ("net_interest_income", "total_assets"),
+               "cost_of_risk": ("loan_loss_provisions", "loans_to_customers")})
+
+
+def _ratio_cte(name, year_sql, where):
+    num, den = RATIOS[name]
+    cond = "b.value > 0" if name in POSITIVE_DEN else "b.value <> 0"
+    return f"""SELECT a.company_id, a.fiscal_year, a.value / b.value AS v FROM figures a
+               JOIN figures b ON a.company_id = b.company_id AND a.fiscal_year = b.fiscal_year
+               JOIN companies c ON c.company_id = a.company_id JOIN countries k ON k.country = c.country
+               WHERE a.metric = '{num}' AND b.metric = '{den}' AND {cond} AND {year_sql}
+                 AND c.company_id = c.canonical_id AND {where}"""
+
+
+def ratio_rank(name, year, n, where):
+    return f"""SELECT company_id AS key, v AS value FROM ({_ratio_cte(name, f"a.fiscal_year = {year}", where)})
+               ORDER BY v DESC LIMIT {n}"""
+
+
+def benchmark(cid, name, year, where):
+    r = _ratio_cte(name, f"a.fiscal_year = {year}", where)
+    return f"""WITH r AS ({r}), me AS (SELECT v FROM r WHERE company_id = '{cid}')
+               SELECT '{cid}' AS key, (SELECT v FROM me) AS value
+               UNION ALL SELECT 'median', median(v) FROM r WHERE company_id <> '{cid}'
+               UNION ALL SELECT 'rank', 1 + count(*) FILTER (WHERE v > (SELECT v FROM me)) FROM r"""
+
+
+def group_total(metric, y1, y2, where):
+    return f"""WITH g AS (SELECT f.company_id, f.fiscal_year, f.value_eur AS v FROM figures f
+                          JOIN companies c USING (company_id) JOIN countries k ON k.country = c.country
+                          WHERE f.metric = '{metric}' AND f.fiscal_year BETWEEN {y1} AND {y2} AND f.value_eur IS NOT NULL
+                            AND c.company_id = c.canonical_id AND {where}),
+                    m AS (SELECT company_id FROM g GROUP BY 1 HAVING count(DISTINCT fiscal_year) = {y2 - y1 + 1})
+               SELECT CAST(fiscal_year AS VARCHAR) AS key, sum(v) AS value FROM g JOIN m USING (company_id) GROUP BY 1"""
+
+
+def group_ratio(name, stat, y1, y2, where):
+    r = _ratio_cte(name, f"a.fiscal_year BETWEEN {y1} AND {y2}", where)
+    return f"""WITH g AS ({r}), m AS (SELECT company_id FROM g GROUP BY 1 HAVING count(DISTINCT fiscal_year) = {y2 - y1 + 1})
+               SELECT CAST(fiscal_year AS VARCHAR) AS key, {stat}(v) AS value FROM g JOIN m USING (company_id) GROUP BY 1"""
+
+
 def cagr(ids, metric, y1, y2):
     return f"""SELECT a.company_id AS key, power(b.value / a.value, 1.0 / ({y2} - {y1})) - 1 AS value
                FROM figures a JOIN figures b ON a.company_id = b.company_id AND a.metric = b.metric
@@ -90,8 +134,11 @@ def in_currency(cid, metric, y1, y2, cur):
 
 
 def latest_snapshot(cid):
-    return f"""SELECT metric AS key, value_eur AS value FROM figures WHERE company_id = '{cid}'
-               AND fiscal_year = (SELECT max(fiscal_year) FROM figures WHERE company_id = '{cid}') AND value_eur IS NOT NULL"""
+    """Every figure of the latest year in EUR; share counts as reported (never converted)."""
+    return f"""SELECT metric AS key, CASE WHEN eur_rate_basis = 'not_converted' THEN value ELSE value_eur END AS value
+               FROM figures WHERE company_id = '{cid}'
+               AND fiscal_year = (SELECT max(fiscal_year) FROM figures WHERE company_id = '{cid}')
+               AND (value_eur IS NOT NULL OR eur_rate_basis = 'not_converted')"""
 
 
 def q(qid, level, question, template=None, params=None, gold=None, kind="answer", ordered=False, history=None, note=""):
@@ -204,7 +251,7 @@ QUESTIONS = [
       {"company": APPLE, "metric": "revenue", "from_year": 2020, "to_year": None, "overlay_ratio": "net_margin"},
       trend(APPLE, "revenue", 2020, 2100), note="bars + line; the gold checks the revenue series (the ratio is H01's kind)"),
     q("H09", "hard", "Apple's share price at the end of each month in 2024", "price_history",
-      {"company": APPLE, "from_date": "2024-01-01", "to_date": "2024-12-31", "frequency": "monthly"},
+      {"companies": [APPLE], "from_date": "2024-01-01", "to_date": "2024-12-31", "frequency": "monthly"},
       f"""SELECT strftime(month, '%Y-%m') AS key, close_eur AS value FROM prices_monthly
           WHERE company_id = '{APPLE}' AND month BETWEEN '2024-01-01' AND '2024-12-01'"""),
     q("H10", "hard", "Equity to assets of the 5 largest European banks by total assets in 2024", None, {},
@@ -230,17 +277,100 @@ QUESTIONS = [
       note="cross-listed: European filings (LEI) and SEC (CIK) are one company; answer once, no question back"),
 
     # ---- level 2: no template fits
-    q("S01", "sql", "How many companies in the database are from Greece?", None, {},
-      "SELECT 'count' AS key, count(*) AS value FROM companies WHERE country = 'GR' AND company_id = canonical_id"),
+    q("S01", "sql", "How many companies in the database are from Greece?", "coverage", {"country": "GR"},
+      "SELECT 'count' AS key, count(*) AS value FROM companies WHERE country = 'GR' AND company_id = canonical_id",
+      note="coverage since step 5b"),
     q("S02", "sql", "Which 3 countries have the most banks in the database?", None, {},
       """SELECT country AS key, count(*) AS value FROM companies WHERE is_bank AND company_id = canonical_id GROUP BY country
          ORDER BY value DESC, country LIMIT 3""", ordered=True),
-    q("S03", "sql", "Average net margin of US technology companies in 2024", None, {},
-      """SELECT 'average' AS key, avg(a.value / b.value) AS value FROM figures a
+    q("S03", "sql", "Average net margin of US technology companies in 2024", "group_trend",
+      {"metric": "net_margin", "stat": "average", "country": "US", "sector": "Technology", "from_year": 2024, "to_year": 2024},
+      """SELECT '2024' AS key, avg(a.value / b.value) AS value FROM figures a
          JOIN figures b ON a.company_id = b.company_id AND b.fiscal_year = a.fiscal_year AND b.metric = 'revenue'
          JOIN companies c ON c.company_id = a.company_id
-         WHERE a.metric = 'net_income' AND a.fiscal_year = 2024 AND c.country = 'US' AND c.sector = 'Technology' AND b.value > 0
+         WHERE a.metric = 'net_income' AND a.fiscal_year = 2024 AND c.country = 'US' AND c.sector = 'Technology' AND b.value <> 0
            AND c.company_id = c.canonical_id"""),
+
+    # ---- step 5b: rankings by ratios and market value, shares of a total, screens, group totals, benchmarks,
+    #      coverage, several share prices, statements, the new ratios - and pairs that differ by one word
+    q("N01", "medium", "Top 5 European companies by market value", "ranking",
+      {"metric": "market_value", "n": 5, "order": "desc", "region": "Europe"},
+      """SELECT c.company_id AS key, p.close_eur * c.listed_shares AS value FROM companies c
+         JOIN countries k ON k.country = c.country
+         JOIN (SELECT company_id, arg_max(close_eur, price_date) AS close_eur FROM prices_monthly WHERE close_eur > 0 GROUP BY 1) p
+              USING (company_id)
+         WHERE c.company_id = c.canonical_id AND k.region = 'Europe' AND c.listed_shares > 0
+         ORDER BY value DESC LIMIT 5""", ordered=True, note="today's market value: the latest price x the listing's shares"),
+    q("N02", "medium", "Top 5 Greek banks by return on equity in 2024", "ranking",
+      {"metric": "roe", "n": 5, "order": "desc", "country": "GR", "banks": True, "year": 2024},
+      ratio_rank("roe", 2024, 5, "c.country = 'GR' AND c.is_bank"), ordered=True),
+    q("N03", "medium", "What share of the total assets of Greek banks did the 4 largest hold in 2024?", "ranking",
+      {"metric": "total_assets", "n": 4, "country": "GR", "banks": True, "year": 2024, "show_share": True},
+      rank("total_assets", 2024, 4, where="c.country = 'GR' AND c.is_bank"), ordered=True,
+      note="shares of a total: one segmented bar"),
+    q("N04", "hard", "European companies with a net margin above 30% and revenue above 10 billion euros in 2024", "screen",
+      {"conditions": [{"measure": "net_margin", "op": ">", "value": 30, "unit": "%"},
+                      {"measure": "revenue", "op": ">", "value": 10, "unit": "bn"}], "region": "Europe", "year": 2024},
+      """SELECT a.company_id AS key, a.value / b.value AS value FROM figures a
+         JOIN figures b ON a.company_id = b.company_id AND a.fiscal_year = b.fiscal_year
+         JOIN companies c ON c.company_id = a.company_id JOIN countries k ON k.country = c.country
+         WHERE a.metric = 'net_income' AND b.metric = 'revenue' AND b.value <> 0 AND a.fiscal_year = 2024
+           AND a.value / b.value > 0.3 AND b.value_eur > 1e10 AND k.region = 'Europe' AND c.company_id = c.canonical_id"""),
+    q("N05", "medium", "US technology companies with revenue above 100 billion euros in 2024", "screen",
+      {"conditions": [{"measure": "revenue", "op": ">", "value": 100, "unit": "bn"}], "country": "US",
+       "sector": "Technology", "year": 2024},
+      """SELECT f.company_id AS key, f.value_eur AS value FROM figures f JOIN companies c USING (company_id)
+         WHERE f.metric = 'revenue' AND f.fiscal_year = 2024 AND f.value_eur > 1e11 AND c.country = 'US'
+           AND c.sector = 'Technology' AND c.company_id = c.canonical_id""",
+      note="pair with M05/M07: a threshold, not a top N"),
+    q("N06", "medium", "Total net income of Greek banks from 2021 to 2024", "group_trend",
+      {"metric": "net_income", "country": "GR", "banks": True, "from_year": 2021, "to_year": 2024},
+      group_total("net_income", 2021, 2024, "c.country = 'GR' AND c.is_bank"),
+      note="the same banks every year (Greek ESEF reports start in 2021)"),
+    q("N07", "hard", "Median operating margin of US technology companies from 2020 to 2024", "group_trend",
+      {"metric": "operating_margin", "stat": "median", "country": "US", "sector": "Technology", "from_year": 2020, "to_year": 2024},
+      group_ratio("operating_margin", "median", 2020, 2024, "c.country = 'US' AND c.sector = 'Technology'")),
+    q("N08", "medium", "How does Eurobank's return on equity in 2024 compare with the other Greek banks?", "peer_benchmark",
+      {"company": EUROBANK, "metric": "roe", "year": 2024, "country": "GR", "banks": True},
+      benchmark(EUROBANK, "roe", 2024, "c.country = 'GR' AND c.is_bank")),
+    q("N09", "medium", "Is Apple's 2024 net margin high for a US technology company?", "peer_benchmark",
+      {"company": APPLE, "metric": "net_margin", "year": 2024, "country": "US", "sector": "Technology"},
+      benchmark(APPLE, "net_margin", 2024, "c.country = 'US' AND c.sector = 'Technology'"),
+      note="pair with H01: against peers, not over time"),
+    q("N10", "easy", "How many companies do you have in each country?", "coverage", {"by": "country"},
+      """SELECT k.name AS key, count(*) AS value FROM companies c JOIN countries k ON k.country = c.country
+         WHERE c.company_id = c.canonical_id GROUP BY 1"""),
+    q("N11", "medium", "Apple vs Microsoft share price since January 2024", "price_history",
+      {"companies": [APPLE, MSFT], "from_date": "2024-01-01"},
+      f"""SELECT company_id || '|' || strftime(month, '%Y-%m') AS key,
+                 close_eur / first_value(close_eur) OVER (PARTITION BY company_id ORDER BY month) * 100 AS value
+          FROM prices_monthly WHERE company_id IN ('{APPLE}', '{MSFT}') AND month >= '2024-01-01'""",
+      note="several companies: indexed to 100 at a common start"),
+    q("N12", "medium", "Show Heineken N.V.'s figures for 2022 to 2024", "company_snapshot",
+      {"company": HEINEKEN, "from_year": 2022, "to_year": 2024},
+      f"""SELECT metric || '|' || fiscal_year AS key,
+                 CASE WHEN eur_rate_basis = 'not_converted' THEN value * split_factor
+                      WHEN metric LIKE 'eps%' THEN value_eur / split_factor ELSE value_eur END AS value
+          FROM figures WHERE company_id = '{HEINEKEN}' AND fiscal_year BETWEEN 2022 AND 2024
+            AND (value_eur IS NOT NULL OR eur_rate_basis = 'not_converted')""",
+      note="pair with M13: several years, the statements"),
+    q("N13", "medium", "Loans to deposits of Eurobank, Piraeus Bank and National Bank of Greece in 2024", "ratio_trend",
+      {"companies": [EUROBANK, PIRAEUS, NBG], "ratio": "loan_to_deposit", "from_year": 2024, "to_year": 2024},
+      f"""SELECT company_id || '|' || fiscal_year AS key, v AS value FROM ({_ratio_cte("loan_to_deposit", "a.fiscal_year = 2024",
+          "c.company_id IN ('" + EUROBANK + "', '" + PIRAEUS + "', '" + NBG + "')")})"""),
+    q("N14", "medium", "Cash conversion of Microsoft from 2021 to 2024", "ratio_trend",
+      {"companies": [MSFT], "ratio": "cash_conversion", "from_year": 2021, "to_year": 2024},
+      f"""SELECT company_id || '|' || fiscal_year AS key, v AS value FROM ({_ratio_cte("cash_conversion",
+          "a.fiscal_year BETWEEN 2021 AND 2024", "c.company_id = '" + MSFT + "'")})"""),
+    q("N15", "medium", "Dividend yield and P/E of Shell and BP at the end of 2024", "valuation",
+      {"companies": [SHELL, BP], "from_year": 2024, "to_year": 2024},
+      f"""SELECT f.company_id || '|2024' AS key,
+                 p.close_eur * CASE WHEN f.currency = 'EUR' THEN 1 ELSE r.per_eur END / (f.value / f.split_factor) AS value
+          FROM figures f
+          JOIN prices_monthly p ON p.company_id = f.company_id AND p.month = '2024-12-01'
+          ASOF LEFT JOIN fx_rates r ON r.currency = f.currency AND r.date <= p.price_date
+          WHERE f.company_id IN ('{SHELL}', '{BP}') AND f.metric = 'eps_basic' AND f.fiscal_year = 2024""",
+      note="the P/E checked independently as price / EPS (the reports give no share count: shares = net income / EPS)"),
 
     # ---- follow-ups: the earlier turns given as history
     q("F01", "followup", "and Microsoft?", "metric_trend",

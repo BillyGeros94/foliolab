@@ -1116,3 +1116,11 @@ def test_value_fix_currency_refuses_a_bad_code(monkeypatch):
     rows = [{"fiscal_year_end": "2025-12-31", "metric": "total_assets", "value": 1.0, "unit": "FJD", "correction": None}]
     with pytest.raises(AssertionError, match="not a currency code"):
         bf.apply_value_fixes(rows, "LEI:M", pd.DataFrame())
+
+
+def test_fiscal_year_name_early_january_is_the_year_before():
+    from pipeline.financials.metrics import fiscal_year_of
+    assert fiscal_year_of(date(2010, 1, 1)) == 2009          # Marriott: fiscal 2009 ended on 1 January 2010
+    assert fiscal_year_of(date(2024, 1, 7)) == 2023
+    assert fiscal_year_of(date(2024, 1, 28)) == 2024         # Nvidia: fiscal 2024 ended on 28 January 2024
+    assert fiscal_year_of(date(2010, 12, 31)) == 2010

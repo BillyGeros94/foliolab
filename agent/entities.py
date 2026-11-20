@@ -89,6 +89,13 @@ SECTORS = {
     "Financial Services": ["financial", "financials", "insurance", "insurers", "asset management"],
 }
 BANK_WORDS = ["bank", "banks", "banking", "lenders"]
+# one-word company names that are everyday English: a company only when written with a capital ("Orange's revenue"),
+# never in lower case ("a high margin", "the capital ratio", "a solar company")
+CAPITALISED_ONLY = set("""
+action admiral appear ball capital compass conduit crescent delta everest flex fox future gym high humble hunter hunting
+ideal investor kid less man moment momentum news noble note option opus orange personal pierce prim princes profile
+quest rank reach record saga sage signify sol solar text triad unite vale wise zest mosaic booking amigo apetit
+""".split())
 PLACE_KEY = {w: (kind, key) for kind, d in (("country", DEMONYMS), ("region", REGIONS), ("sector", SECTORS))
              for key, names in d.items() for n in names for w in n.split() if w not in COMMON or len(n.split()) == 1}
 PLACE_WORDS = set(PLACE_KEY)
@@ -222,6 +229,9 @@ class Resolver:
                         continue                          # only a full name: "National Bank of Greece"
                 if size == 1 and len(span_words[0]) < 2 or not norm(" ".join(span_words)):
                     continue                              # a single letter, or only legal forms ("S.A.")
+                if size == 1 and span_words[0] in CAPITALISED_ONLY and not re.search(
+                        rf"(?<![A-Za-z]){span_words[0][0].upper()}{re.escape(span_words[0][1:])}(?![A-Za-z])", question):
+                    continue                              # "a high margin" is not High Co; "Orange" is Orange
                 kind, ids = self.match(" ".join(span_words))
                 if not ids:
                     continue
