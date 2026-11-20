@@ -8,6 +8,12 @@ import pytest
 from pipeline import build_serving as bs
 
 
+def _no_reference(tmp_path):
+    """Never the real reference files or Yahoo data in a test."""
+    return {"cross_listings": tmp_path / "none.csv", "aliases": tmp_path / "none.csv", "links": tmp_path / "none.csv",
+            "yahoo": tmp_path}
+
+
 def _days(start, end):
     d, out = start, []
     while d <= end:
@@ -52,6 +58,8 @@ def serving(tmp_path):
     con.execute("""CREATE TABLE filings (company_id VARCHAR, source VARCHAR, filing_id VARCHAR, form VARCHAR,
                    period_end DATE, filed DATE, url VARCHAR)""")
     con.execute("INSERT INTO filings VALUES ('A', 'sec', 'F1', '10-K', '2024-12-31', '2025-02-01', 'https://x')")
+    con.execute("CREATE TABLE company_identifiers (company_id VARCHAR, name_as_filed VARCHAR)")
+    con.execute("INSERT INTO company_identifiers VALUES ('A', 'ALPHA CORP')")
     con.close()
     metrics = tmp_path / "metrics.csv"
     pd.DataFrame([("revenue", "Revenue", "flow", "currency", "non-banks", "Top line"),
@@ -60,7 +68,7 @@ def serving(tmp_path):
                   ("shares_weighted_basic", "Shares", "flow", "shares", "all", "Shares")],
                  columns=["metric", "label", "kind", "unit_kind", "applies_to", "definition"]).to_csv(metrics, index=False)
     out = tmp_path / "serving.duckdb"
-    counts = bs.build(src, out, metrics)
+    counts = bs.build(src, out, metrics, **_no_reference(tmp_path))
     db = duckdb.connect(str(out), read_only=True)
     yield db, counts
     db.close()
@@ -137,13 +145,42 @@ def test_one_sector_scheme_for_all_companies(tmp_path):
                      ("N", "Nameless", "GB", "", "x", "N.L", "esef", "GBP", "figures")])
     con.execute("CREATE TABLE prices_daily (company_id VARCHAR, yf_ticker VARCHAR, date DATE, close DOUBLE, currency VARCHAR, quality_flag VARCHAR)")
     con.execute("CREATE TABLE filings (company_id VARCHAR, source VARCHAR, filing_id VARCHAR, form VARCHAR, period_end DATE, filed DATE, url VARCHAR)")
+    con.execute("CREATE TABLE company_identifiers (company_id VARCHAR, name_as_filed VARCHAR)")
     con.close()
     metrics = tmp_path / "m.csv"
     metrics.write_text("metric,label,kind,unit_kind,applies_to,definition\nrevenue,Revenue,flow,currency,all,x\n")
     out = tmp_path / "s.duckdb"
-    bs.build(src, out, metrics)
+    bs.build(src, out, metrics, **_no_reference(tmp_path))
     db = duckdb.connect(str(out), read_only=True)
     got = dict(db.execute("SELECT company_id, sector FROM companies").fetchall())
     assert got == {"A": "Technology", "S": "Technology", "J": "Financial Services", "N": None}
     assert db.execute("SELECT sector_as_classified FROM companies WHERE company_id = 'A'").fetchone() == ("Information Technology",)
     db.close()
+
+
+def test_canonical_id_longest_history_then_home_market():
+    comp = pd.DataFrame({"company_id": ["CIK:1", "LEI:A", "LEI:M1", "LEI:M2", "LEI:X"],
+                         "financials_source": ["sec", "esef", "esef", "esef", "esef"]})
+    years = pd.Series({"CIK:1": 9, "LEI:A": 5, "LEI:M1": 5, "LEI:M2": 1, "LEI:X": 3})
+    got = bs.canonical_ids(comp, years, [("CIK:1", "LEI:A"), ("LEI:M2", "LEI:M1")])
+    assert got == {"CIK:1": "CIK:1", "LEI:A": "CIK:1",          # Ericsson: the SEC ID has more years
+                   "LEI:M1": "LEI:M1", "LEI:M2": "LEI:M1",       # Metlen: the Athens ID has the history
+                   "LEI:X": "LEI:X"}
+    tie = bs.canonical_ids(comp.iloc[:2], pd.Series({"CIK:1": 5, "LEI:A": 5}), [("CIK:1", "LEI:A")])
+    assert tie["CIK:1"] == "LEI:A"                              # a tie: European filings, the home market
+
+
+def test_aliases_from_names_tickers_yahoo_filed_and_reviewed(tmp_path):
+    import json
+    (tmp_path / "ITX.MC.json").write_text(json.dumps({"info": {"shortName": "INDUSTRIA DE DISE...O TEXTIL S.",
+                                                               "longName": "Industria de Diseno Textil, S.A."}}))
+    comp = pd.DataFrame({"company_id": ["LEI:I", "LEI:D"], "name": ["Industria de Diseno Textil, S.A.", "Dup"],
+                         "yf_ticker": ["ITX.MC", None], "financials_source": ["esef", "esef"]})
+    filed = pd.DataFrame({"company_id": ["LEI:I", "LEI:D"], "name_as_filed": ["INDUSTRIA DE DISENO TEXTIL, S.A.", None]})
+    reviewed = pd.DataFrame({"alias": ["Inditex", "Ghost"], "yf_ticker": ["ITX.MC", "NOPE.XX"], "note": [None, None]})
+    a = bs.alias_rows(comp, filed, {"LEI:I": "LEI:I", "LEI:D": "LEI:I"}, reviewed, tmp_path)
+    got = set(zip(a.alias, a.kind))
+    assert ("Inditex", "reviewed") in got and ("ITX.MC", "ticker") in got
+    assert ("INDUSTRIA DE DISE...O TEXTIL S.", "yahoo_name") in got and ("INDUSTRIA DE DISENO TEXTIL, S.A.", "filed_name") in got
+    assert set(a.company_id) == {"LEI:I"}                      # the duplicate's name points to the canonical ID
+    assert "Ghost" not in set(a.alias)                         # a reviewed alias for a ticker not in the data is dropped

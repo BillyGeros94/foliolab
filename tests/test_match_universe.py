@@ -144,6 +144,10 @@ def test_only_ordinary_shares_are_listings():
                         "name": ["COVENTRY BUILDING SOCIETY 12 1/8% PIBS", "Hospitality Invest AS 25/29 FRN", "Multitude AG",
                                  "BNP Paribas Fortis SA/NV", "KBC Group NV", "3i Infrastructure plc"]})
     assert ordinary_shares_only(lst).symbol.tolist() == ["KBC.BR", "3IN.L"]
+    words = pd.DataFrame({"symbol": ["A.OL", "B.L", "C.L", "BON.PA", "NOTE.ST", "PREH.RO"],
+                          "name": ["Storebrand Bank ASA PERP FRN", "RCB BONDS PLC GREENSLEEVES STEP", "X plc Pref Shares",
+                                   "Bonduelle SCA", "NOTE AB (publ)", "Prefab S.A."]})
+    assert ordinary_shares_only(words).symbol.tolist() == ["BON.PA", "NOTE.ST", "PREH.RO"]   # whole words only
 
 
 def test_building_societies_have_no_shares():

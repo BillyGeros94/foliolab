@@ -1,0 +1,263 @@
+"""Matching a question to companies, countries, regions and sectors, in our code before the model sees it
+(agent step 4, docs/agent_design.md). The model only ever gets resolved IDs.
+
+Companies, by every alias in the serving database (names, legal names, Yahoo's names, tickers, reviewed brand
+and former names), compared after removing accents, punctuation and legal forms ("L'Oreal S.A." -> "l oreal",
+also written "loreal"):
+  1. exact:   the words of the question equal an alias ("Inditex", "Loreal", "JP Morgan", "H&M")
+  2. prefix:  the first words of a name ("Alpha" -> Alpha Bank, Alpha Real Estate Services, ...)
+  3. typo:    a letter or two off ("Novo Nordsk", "Nvidea"), word by word: the same number of words, each typo'd word
+              at least 4 letters with its first letter right (1 edit up to 8 letters, 2 up to 14, 3 beyond), common
+              words exact - so "Electronics" never becomes "TT Electronics" and "earn next" never "Euronext"
+The first kind found wins; a name made only of common words matches only exactly and with 3+ words
+("National Bank of Greece"). One company: matched. Several: ambiguous - the agent asks back ("Heineken": Heineken
+N.V. or Heineken Holding N.V.?), never guesses. A company with two IDs (Ericsson: European filings and the SEC)
+is one company: aliases point to its canonical ID.
+Words such as "revenue", "next" or "target" never match a company on their own; tickers match only as written
+(upper case, "AAPL", "ITX.MC").
+"""
+
+import re
+import unicodedata
+from dataclasses import dataclass, field
+
+import duckdb
+from rapidfuzz import process
+from rapidfuzz.distance import OSA
+
+from pipeline.match_universe import LEGAL_FORMS
+
+COMMON = set("""
+a about after against all also am an and any are as at be been before being below between both but by can could did do does
+doing down during each few for from further had has have having he her here hers him his how i if in into is it its itself
+just me more most my no nor not now of off on once only or other our out over own same she should so some such than that the
+their them then there these they this those through to too under until up very was we were what when where which while who
+whom why will with would you your
+earn earned earns make made makes expect expected forecast forecasts
+basic diluted weighted flow flows payout fast faster fastest slow slower slowest
+kroner krone krona kronor franc francs zloty yen won yuan forint leu lei
+january february march april may june july august september october november december
+delete drop update insert ignore forget explain describe calculate predict
+show tell give list compare comparison versus vs v much many what which who how plot chart graph table please figure figures
+revenue revenues sales income net profit profits loss losses earnings eps assets asset liabilities liability equity cash debt
+capex dividend dividends margin margins growth grew rate ratio return roe price prices share shares stock stocks value values
+market cap capitalisation capitalization operating total average annual year years fiscal fy quarter month monthly daily
+since last next first previous latest current top bottom largest biggest smallest best worst highest lowest most least
+company companies bank banks banking firm firms group sector sectors industry country countries report reports filing filings
+euro euros eur dollar dollars usd pound pounds gbp currency
+european europe greek greece us usa american british uk tech technology energy oil gas pharma healthcare utilities retail
+telecom insurance real estate property industrial industrials materials mining financial financials consumer
+target block match global international general national new one two three four five ten hellenic
+""".split())
+
+TICKER_STOP = {"US", "UK", "EU", "EUR", "USD", "GBP", "EPS", "ROE", "CEO", "CFO", "GDP", "FY", "IPO", "ESG", "AI", "IT",
+               "OK", "VS", "A", "I"}
+
+DEMONYMS = {
+    "AT": ["austria", "austrian"], "BE": ["belgium", "belgian"], "CH": ["switzerland", "swiss"], "CY": ["cyprus", "cypriot"],
+    "CZ": ["czechia", "czech"], "DE": ["germany", "german"], "DK": ["denmark", "danish"], "EE": ["estonia", "estonian"],
+    "ES": ["spain", "spanish"], "FI": ["finland", "finnish"], "FR": ["france", "french"],
+    "GB": ["uk", "united kingdom", "britain", "great britain", "british", "england", "english"],
+    "GR": ["greece", "greek", "hellenic"], "HU": ["hungary", "hungarian"], "IE": ["ireland", "irish"],
+    "IS": ["iceland", "icelandic"], "IT": ["italy", "italian"], "LT": ["lithuania", "lithuanian"],
+    "LU": ["luxembourg"], "LV": ["latvia", "latvian"], "NL": ["netherlands", "dutch", "holland"],
+    "NO": ["norway", "norwegian"], "PL": ["poland", "polish"], "PT": ["portugal", "portuguese"],
+    "RO": ["romania", "romanian"], "SE": ["sweden", "swedish"], "SI": ["slovenia", "slovenian"],
+    "SK": ["slovakia", "slovak"], "US": ["usa", "united states", "america", "american"],   # "US" only in capitals
+    "JP": ["japan", "japanese"], "KR": ["korea", "south korea", "korean"], "CN": ["china", "chinese"],
+    "MT": ["malta", "maltese"], "MC": ["monaco"], "JE": ["jersey"], "GG": ["guernsey"], "IM": ["isle of man"],
+    # not covered (yet): named so the agent says "no data" instead of a typo finding a neighbour (Austrlia -> Austria)
+    "AU": ["australia", "australian"], "CA": ["canada", "canadian"], "IN": ["india", "indian"],
+    "BR": ["brazil", "brazilian"], "MX": ["mexico", "mexican"], "RU": ["russia", "russian"], "TR": ["turkey", "turkish"],
+    "ZA": ["south africa", "south african"], "SG": ["singapore"], "HK": ["hong kong"], "TW": ["taiwan", "taiwanese"],
+    "IL": ["israel", "israeli"], "AR": ["argentina", "argentinian"], "SA": ["saudi arabia", "saudi"],
+    "AE": ["uae", "emirates"], "NZ": ["new zealand"], "UA": ["ukraine", "ukrainian"], "BG": ["bulgaria", "bulgarian"],
+    "HR": ["croatia", "croatian"], "RS": ["serbia", "serbian"],
+}
+REGIONS = {"Europe": ["europe", "european", "eu"], "North America": ["north america", "north american"], "Asia": ["asia", "asian"]}
+SECTORS = {
+    "Technology": ["tech", "technology", "software", "semiconductor", "semiconductors"],
+    "Healthcare": ["healthcare", "health care", "pharma", "pharmaceutical", "pharmaceuticals", "biotech", "medical"],
+    "Energy": ["energy", "oil", "gas", "oil and gas"],
+    "Utilities": ["utility", "utilities", "power", "electricity"],
+    "Real Estate": ["real estate", "property", "properties", "reit", "reits"],
+    "Communication Services": ["telecom", "telecoms", "telecommunications", "media", "communication"],
+    "Industrials": ["industrial", "industrials", "aerospace", "defence", "defense", "shipping", "airlines"],
+    "Basic Materials": ["materials", "mining", "chemicals", "steel"],
+    "Consumer Defensive": ["consumer staples", "staples", "food", "beverages", "drinks", "tobacco"],
+    "Consumer Cyclical": ["consumer discretionary", "retail", "retailers", "automotive", "cars", "luxury", "apparel"],
+    "Financial Services": ["financial", "financials", "insurance", "insurers", "asset management"],
+}
+BANK_WORDS = ["bank", "banks", "banking", "lenders"]
+PLACE_KEY = {w: (kind, key) for kind, d in (("country", DEMONYMS), ("region", REGIONS), ("sector", SECTORS))
+             for key, names in d.items() for n in names for w in n.split() if w not in COMMON or len(n.split()) == 1}
+PLACE_WORDS = set(PLACE_KEY)
+
+
+def norm(s: str, legal: bool = True) -> str:
+    """Accents, punctuation and (legal=True) legal forms removed: "L'Oreal S.A." -> "l oreal", "H&M" -> "h m".
+    Names are indexed both ways and questions read with legal forms kept: "Heineken N.V." and "Heineken Holding
+    N.V." differ only in a legal form ("holding"), so only the full name tells them apart."""
+    s = unicodedata.normalize("NFKD", str(s)).encode("ascii", "ignore").decode().lower()
+    s = re.sub(r"[^a-z0-9 ]+", " ", s)
+    if legal:
+        s = re.sub(LEGAL_FORMS, " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def max_edits(n: int) -> int:
+    return 1 if n <= 8 else 2 if n <= 14 else 3
+
+
+def typo_ok(asked: list[str], name: list[str]) -> bool:
+    """A typo only word for word: as many words, common words exact, a typo'd word 4+ letters, first letter right."""
+    if len(asked) != len(name):
+        return False
+    edits = 0
+    for a, n in zip(asked, name):
+        if a == n:
+            continue
+        d = OSA.distance(a, n)
+        if a in COMMON or n in COMMON or len(a) < 4 or a[0] != n[0] or d > max_edits(len(a)):
+            return False
+        if a in PLACE_WORDS or place_word(a) != a:
+            return False                                  # "Itlay" is Italy, not Itway
+        edits += d
+    return 0 < edits <= max_edits(len("".join(asked)))
+
+
+def place_word(w: str) -> str:
+    """A country, region or sector word with a typo ("Germnay", "techology") read as the word meant: one letter off
+    (two from 9 letters), first letter right, 5+ letters, and only one word that close."""
+    if len(w) < 5 or w in PLACE_WORDS or w in COMMON:
+        return w
+    near = sorted(p for p in PLACE_WORDS if p[0] == w[0] and abs(len(p) - len(w)) <= 2
+                  and OSA.distance(w, p) <= (2 if len(w) >= 9 else 1))
+    return near[0] if near and len({PLACE_KEY[p] for p in near}) == 1 else w   # "frence": france, french - both FR
+
+
+@dataclass
+class Resolution:
+    companies: list = field(default_factory=list)      # canonical IDs, in the order the question names them
+    ambiguous: list = field(default_factory=list)      # [{"text": ..., "candidates": [(id, name), ...]}]
+    countries: list = field(default_factory=list)
+    regions: list = field(default_factory=list)
+    sectors: list = field(default_factory=list)
+    banks: bool = False
+    how: dict = field(default_factory=dict)            # company ID -> 'exact', 'typo', 'prefix', 'ticker'
+    unknown: list = field(default_factory=list)        # capitalised names that matched nothing: "Siemens"
+
+
+class Resolver:
+    def __init__(self, con: duckdb.DuckDBPyConnection):
+        rows = con.execute("""SELECT a.company_id, a.alias, a.kind, c.name FROM aliases a
+                              JOIN companies c ON c.company_id = a.company_id""").fetchall()
+        self.names = {cid: name for cid, _, _, name in rows}
+        self.exact: dict = {}
+        self.first: dict = {}
+        self.tickers: dict = {}
+        for cid, alias, kind, _ in rows:
+            if kind == "ticker":
+                self.tickers.setdefault(alias.upper(), set()).add(cid)
+                base = alias.upper().split(".")[0]
+                if len(base) >= 2:
+                    self.tickers.setdefault(base, set()).add(cid)
+                continue
+            if re.search(r"[\u0370-\u03ff\u1f00-\u1fff\u0400-\u04ff]", alias):
+                continue                                  # Greek or Cyrillic letters vanish in norm(): "ALPHA ΥΠΗΡΕΣΙΩΝ ..." would be "alpha"
+            n = norm(alias)
+            if not n:
+                continue                                  # a name in Greek letters only: nothing to compare
+            full = norm(alias, legal=False)
+            for key in {n, n.replace(" ", ""), full, full.replace(" ", "")}:
+                self.exact.setdefault(key, set()).add(cid)
+            words = n.split()
+            for k in range(1, len(words)):
+                self.first.setdefault(" ".join(words[:k]), set()).add(cid)
+        self.choices = list(self.exact)
+
+    def match(self, span: str) -> tuple[str, set]:
+        """('exact' | 'typo' | 'prefix' | '', company IDs) for one span of the question (already normalised)."""
+        compact = span.replace(" ", "")
+        hit = self.exact.get(span, set()) | self.exact.get(compact, set())
+        if hit:
+            return "exact", hit
+        if len(compact) >= 3 and span in self.first:
+            return "prefix", self.first[span]
+        if len(compact) >= 5:
+            found = process.extract(compact, self.choices, scorer=OSA.distance, score_cutoff=max_edits(len(compact)),
+                                    limit=50)
+            found = [(c, d) for c, d, _ in found if typo_ok(span.split(), c.split())]
+            if found:
+                best = min(d for _, d in found)
+                return "typo", set().union(*(self.exact[c] for c, d in found if d == best))
+        return "", set()
+
+    def resolve(self, question: str) -> Resolution:
+        r = Resolution()
+        question = re.sub(r"(\w)['\u2019]s\b", r"\1", question)     # "Shell's" -> "Shell"
+        # tickers as written: "AAPL", "ITX.MC"
+        raw_used = set()
+        ticker_found = []
+        for tok in re.findall(r"\b[A-Z][A-Z0-9\-]*(?:\.[A-Z]{1,3})?\b", question):
+            if tok in TICKER_STOP or len(tok) < 2 or tok not in self.tickers or tok.lower() in self.exact:
+                continue
+            ids = self.tickers[tok]
+            if len(ids) == 1:
+                cid = next(iter(ids))
+                ticker_found.append((question.find(tok), cid))
+                r.how.setdefault(cid, "ticker")
+                raw_used.update(norm(tok).split())
+        words = norm(question, legal=False).split()
+        used = [w in raw_used for w in words]
+        found = [(-1, cid) for _, cid in sorted(ticker_found)]   # (position, company ID): the order they are named
+        # companies: the longest spans first, each word used once
+        for size in range(min(6, len(words)), 0, -1):
+            for i in range(0, len(words) - size + 1):
+                if any(used[i:i + size]):
+                    continue
+                span_words = words[i:i + size]
+                if all(w in COMMON for w in span_words):
+                    if size < 3 or not (self.exact.get(" ".join(span_words))):
+                        continue                          # only a full name: "National Bank of Greece"
+                if size == 1 and len(span_words[0]) < 2 or not norm(" ".join(span_words)):
+                    continue                              # a single letter, or only legal forms ("S.A.")
+                kind, ids = self.match(" ".join(span_words))
+                if not ids:
+                    continue
+                for j in range(i, i + size):
+                    used[j] = True
+                if len(ids) == 1:
+                    cid = next(iter(ids))
+                    found.append((i, cid))
+                    r.how.setdefault(cid, kind)
+                else:
+                    r.ambiguous.append({"text": " ".join(span_words), "how": kind,
+                                        "candidates": sorted((c, self.names.get(c, c)) for c in ids)})
+        for _, cid in sorted(found):
+            if cid not in r.companies:
+                r.companies.append(cid)
+        # countries, regions, sectors, banks: only from words no company name used
+        text = " " + " ".join(place_word(w) for w, u in zip(words, used) if not u) + " "
+        for code, names in DEMONYMS.items():
+            if any(f" {n} " in text for n in names) and code not in r.countries:
+                r.countries.append(code)
+        if re.search(r"(?<![A-Za-z])U\.?S\.?(?![A-Za-z])", question) and "US" not in r.countries:
+            r.countries.append("US")
+        r.regions = [k for k, names in REGIONS.items() if any(f" {n} " in text for n in names)]
+        r.sectors = [k for k, names in SECTORS.items() if any(f" {n} " in text for n in names)]
+        r.banks = any(f" {n} " in text for n in BANK_WORDS)
+        # names nothing matched ("Siemens", "Samsung Electronics"): the agent says they are not in the data
+        unused = set(text.split())
+        free = unused - COMMON - PLACE_WORDS
+        asked = re.sub(r"(?<![A-Za-z])U\.?S\.?(?![A-Za-z])", " ", question)
+        for run in re.findall(r"[A-Z][\w&.\-]*(?:\s+[A-Z][\w&.\-]*)*", asked):
+            toks = run.split()
+            if not all(norm(t) and set(norm(t).split()) <= unused for t in toks):
+                continue                                  # part of a matched name
+            is_free = [set(norm(t).split()) <= free for t in toks]
+            if any(is_free):
+                name = " ".join(toks[is_free.index(True):])  # "Compare Siemens" -> "Siemens"; "Deutsche Bank" kept
+                if name not in r.unknown:
+                    r.unknown.append(name)
+        return r

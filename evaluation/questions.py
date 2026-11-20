@@ -14,7 +14,8 @@ Definitions they fix (docs/agent_design.md):
   payout_ratio = dividends_paid / net_income;
 - growth in the reported currency (currency moves do not count as growth); average annual growth =
   (last / first) ** (1 / years) - 1;
-- rankings in EUR, companies with an EUR value only; 'European' = companies whose country is in Europe.
+- rankings in EUR, companies with an EUR value only; 'European' = companies whose country is in Europe;
+- rankings and counts over canonical companies only (companies.canonical_id): Ericsson is one company, not two.
 """
 
 # company IDs used below (checked in the serving database, 2026-11-20)
@@ -25,7 +26,7 @@ INDITEX, LOREAL, UNILEVER = "LEI:549300TTCXZOGZM2EY83", "LEI:529900JI1GG6F7RKVI5
 EUROBANK, ALPHA, PIRAEUS, NBG = "LEI:JEUVK5RWVJEN8W0C9M24", "LEI:5299009N55YRQC69CN08", "LEI:M6AD1Y1KW32H8THQ6F76", "LEI:5UMCZOEYKCVFAW8ZLO05"
 HSBC, BARCLAYS, BNP = "LEI:MLU0ZO3ML4LN2LL2TL39", "LEI:213800LBQA1Y9L22JB70", "LEI:R0MUWSFPU8MPRO8K5P83"
 AIRBUS, FERRARI, HEINEKEN, RYANAIR = "LEI:MINO79WLOO247M1IL051", "LEI:549300RIVY5EX8RCON76", "LEI:724500K5PTPSST86UQ23", "CIK:1038683"
-ERICSSON = "LEI:549300W9JLPW15XIFM52"        # also filed with the SEC (CIK:717826): one company
+ERICSSON = "CIK:717826"                      # canonical; its European filings (LEI:549300W9JLPW15XIFM52) are the same company
 GREEK_BANKS = [EUROBANK, ALPHA, PIRAEUS, NBG]
 
 
@@ -52,7 +53,8 @@ def compare(ids, metric, y1, y2=None, col="value_eur"):
 def rank(metric, year, n, desc=True, where="TRUE"):
     return f"""SELECT f.company_id AS key, f.value_eur AS value FROM figures f
                JOIN companies c USING (company_id) JOIN countries k ON k.country = c.country
-               WHERE f.metric = '{metric}' AND f.fiscal_year = {year} AND f.value_eur IS NOT NULL AND {where}
+               WHERE f.metric = '{metric}' AND f.fiscal_year = {year} AND f.value_eur IS NOT NULL
+                 AND c.company_id = c.canonical_id AND {where}
                ORDER BY f.value_eur {'DESC' if desc else 'ASC'} LIMIT {n}"""
 
 
@@ -141,9 +143,9 @@ QUESTIONS = [
       {"company": APPLE, "metric": "revenue", "from_year": 2020, "to_year": 2024}, trend(APPLE, "revenue", 2020, 2024)),
     q("M02", "medium", "Compare the revenue of Shell, BP and TotalEnergies in 2024", "compare_companies",
       {"companies": [SHELL, BP, TTE], "metric": "revenue", "from_year": 2024, "to_year": 2024}, compare([SHELL, BP, TTE], "revenue", 2024)),
-    q("M03", "medium", "Net income of the four big Greek banks in 2024", "compare_companies",
+    q("M03", "medium", "Net income of Eurobank, Alpha Bank, Piraeus Bank and National Bank of Greece in 2024", "compare_companies",
       {"companies": GREEK_BANKS, "metric": "net_income", "from_year": 2024, "to_year": 2024}, compare(GREEK_BANKS, "net_income", 2024),
-      note="Eurobank, Alpha, Piraeus, National Bank of Greece"),
+      note="four banks named: 'the big Greek banks' would not say which"),
     q("M04", "medium", "Top 10 European companies by total assets in 2024", "ranking",
       {"metric": "total_assets", "n": 10, "order": "desc", "year": 2024, "region": "Europe"},
       rank("total_assets", 2024, 10, where="k.region = 'Europe'"), ordered=True),
@@ -172,8 +174,8 @@ QUESTIONS = [
     q("M12", "medium", "Top 10 banks by customer deposits in 2024", "ranking",
       {"metric": "customer_deposits", "n": 10, "order": "desc", "year": 2024},
       rank("customer_deposits", 2024, 10), ordered=True),
-    q("M13", "medium", "Show me Heineken's figures", "company_snapshot", {"company": HEINEKEN, "year": None},
-      latest_snapshot(HEINEKEN), note="Heineken N.V., not Heineken Holding (see A02)"),
+    q("M13", "medium", "Show me the figures of Heineken N.V.", "company_snapshot", {"company": HEINEKEN, "year": None},
+      latest_snapshot(HEINEKEN), note="named in full: 'Heineken' alone is two listed companies (A02 asks back)"),
     q("M14", "medium", "Nvidia revenue from 2022 to 2025 in US dollars", "metric_trend",
       {"company": NVDA, "metric": "revenue", "from_year": 2022, "to_year": 2025, "currency": "USD"},
       trend(NVDA, "revenue", 2022, 2025, col="value")),
@@ -184,7 +186,7 @@ QUESTIONS = [
     # ---- hard: ratios, growth, other currencies, combined charts, prices
     q("H01", "hard", "Apple's net margin from 2021 to 2025", "ratio_trend",
       {"companies": [APPLE], "ratio": "net_margin", "from_year": 2021, "to_year": 2025}, ratio([APPLE], "net_margin", 2021, 2025)),
-    q("H02", "hard", "Return on equity of the Greek banks in 2024", "ratio_trend",
+    q("H02", "hard", "Return on equity of Eurobank, Alpha Bank, Piraeus Bank and National Bank of Greece in 2024", "ratio_trend",
       {"companies": GREEK_BANKS, "ratio": "roe", "from_year": 2024, "to_year": 2024}, ratio(GREEK_BANKS, "roe", 2024)),
     q("H03", "hard", "Which grew revenue fastest between 2021 and 2024: ASML, SAP or Nokia?", "growth_compare",
       {"companies": [ASML, SAP, NOKIA], "metric": "revenue", "from_year": 2021, "to_year": 2024},
@@ -210,6 +212,7 @@ QUESTIONS = [
          JOIN companies c USING (company_id) JOIN countries k ON k.country = c.country
          JOIN figures e ON e.company_id = f.company_id AND e.fiscal_year = f.fiscal_year AND e.metric = 'total_equity'
          WHERE f.metric = 'total_assets' AND f.fiscal_year = 2024 AND c.is_bank AND k.region = 'Europe' AND f.value_eur IS NOT NULL
+           AND c.company_id = c.canonical_id
          ORDER BY f.value_eur DESC LIMIT 5""", ordered=True, note="two steps (a ranking, then a ratio): level 2"),
     q("H11", "hard", "Which Greek company grew its net income the most from 2023 to 2024?", "growth_compare",
       {"country": "GR", "metric": "net_income", "from_year": 2023, "to_year": 2024, "n": 1},
@@ -217,8 +220,9 @@ QUESTIONS = [
          JOIN figures b ON a.company_id = b.company_id AND b.metric = a.metric AND b.fiscal_year = 2024
          JOIN companies c ON c.company_id = a.company_id
          WHERE a.metric = 'net_income' AND a.fiscal_year = 2023 AND c.country = 'GR' AND a.value > 0
+           AND c.company_id = c.canonical_id
          ORDER BY value DESC LIMIT 1""", ordered=True, note="growth from a positive base only"),
-    q("H12", "hard", "Operating margin of Airbus, Ferrari and Heineken in 2024", "ratio_trend",  # Airbus: no operating income in the data
+    q("H12", "hard", "Operating margin of Airbus, Ferrari and Heineken N.V. in 2024", "ratio_trend",  # Airbus: no operating income in the data
       {"companies": [AIRBUS, FERRARI, HEINEKEN], "ratio": "operating_margin", "from_year": 2024, "to_year": 2024},
       ratio([AIRBUS, FERRARI, HEINEKEN], "operating_margin", 2024)),
     q("H13", "hard", "Ericsson's revenue in 2024", "metric_trend",
@@ -227,15 +231,16 @@ QUESTIONS = [
 
     # ---- level 2: no template fits
     q("S01", "sql", "How many companies in the database are from Greece?", None, {},
-      "SELECT 'count' AS key, count(*) AS value FROM companies WHERE country = 'GR'"),
+      "SELECT 'count' AS key, count(*) AS value FROM companies WHERE country = 'GR' AND company_id = canonical_id"),
     q("S02", "sql", "Which 3 countries have the most banks in the database?", None, {},
-      """SELECT country AS key, count(*) AS value FROM companies WHERE is_bank GROUP BY country
+      """SELECT country AS key, count(*) AS value FROM companies WHERE is_bank AND company_id = canonical_id GROUP BY country
          ORDER BY value DESC, country LIMIT 3""", ordered=True),
     q("S03", "sql", "Average net margin of US technology companies in 2024", None, {},
       """SELECT 'average' AS key, avg(a.value / b.value) AS value FROM figures a
          JOIN figures b ON a.company_id = b.company_id AND b.fiscal_year = a.fiscal_year AND b.metric = 'revenue'
          JOIN companies c ON c.company_id = a.company_id
-         WHERE a.metric = 'net_income' AND a.fiscal_year = 2024 AND c.country = 'US' AND c.sector = 'Technology' AND b.value > 0"""),
+         WHERE a.metric = 'net_income' AND a.fiscal_year = 2024 AND c.country = 'US' AND c.sector = 'Technology' AND b.value > 0
+           AND c.company_id = c.canonical_id"""),
 
     # ---- follow-ups: the earlier turns given as history
     q("F01", "followup", "and Microsoft?", "metric_trend",

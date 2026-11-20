@@ -1,0 +1,117 @@
+"""Entity resolution (agent step 4): names written loosely find the right company, never a wrong one."""
+import duckdb
+import pytest
+
+from agent.entities import Resolver, norm, place_word, typo_ok
+
+ALIASES = [
+    ("LEI:I", "Industria de Diseno Textil, S.A.", "name"), ("LEI:I", "Inditex", "reviewed"), ("LEI:I", "ITX.MC", "ticker"),
+    ("LEI:L", "L'Oreal S.A.", "name"),
+    ("LEI:N", "Novo Nordisk A/S", "name"), ("LEI:N", "NOVO-B.CO", "ticker"),
+    ("CIK:1", "Apple Inc.", "name"), ("CIK:1", "AAPL", "ticker"),
+    ("CIK:2", "Microsoft", "name"), ("CIK:2", "MSFT", "ticker"),
+    ("LEI:H", "Heineken N.V.", "name"), ("LEI:HH", "Heineken Holding N.V.", "name"),
+    ("LEI:A", "Alpha Bank S.A.", "name"), ("LEI:A", "ALPHA ΥΠΗΡΕΣΙΩΝ ΚΑΙ ΣΥΜΜΕΤΟΧΩΝ ΑΝΩΝΥΜΗ ΕΤΑΙΡΕΙΑ", "filed_name"),
+    ("LEI:AR", "Alpha Real Estate Services S.A.", "name"),
+    ("LEI:G", "National Bank of Greece S.A.", "name"),
+    ("LEI:S", "Shell plc", "name"),
+    ("LEI:E", "Euronext N.V.", "name"),
+    ("LEI:T", "TT Electronics plc", "name"),
+    ("LEI:W", "Itway S.p.A.", "name"),
+    ("CIK:3", "Kroger", "name"),
+    ("LEI:B", "Basic-Fit N.V.", "name"),
+    ("CIK:4", "FactSet", "name"),
+    ("CIK:5", "JPMorgan Chase", "name"), ("CIK:5", "JP Morgan", "reviewed"),
+]
+
+
+@pytest.fixture(scope="module")
+def r():
+    con = duckdb.connect()
+    con.execute("CREATE TABLE aliases (company_id VARCHAR, alias VARCHAR, kind VARCHAR)")
+    con.executemany("INSERT INTO aliases VALUES (?, ?, ?)", ALIASES)
+    con.execute("""CREATE TABLE companies AS SELECT company_id, first(alias) AS name FROM aliases
+                   WHERE kind = 'name' GROUP BY 1""")
+    return Resolver(con)
+
+
+def ids(r, q):
+    return r.resolve(q).companies
+
+
+def test_norm_accents_punctuation_legal_forms():
+    assert norm("L'Oréal S.A.") == "l oreal"
+    assert norm("Heineken Holding N.V.") == norm("Heineken N.V.")           # why names are also indexed in full
+    assert norm("Heineken Holding N.V.", legal=False) == "heineken holding n v"
+
+
+@pytest.mark.parametrize("q, want", [
+    ("Revenue of Inditex since 2020", ["LEI:I"]),          # reviewed brand name
+    ("Loreal net income", ["LEI:L"]),                       # written together, no accent
+    ("JP Morgan vs Microsoft", ["CIK:5", "CIK:2"]),         # in the order asked
+    ("Compare Shell's revenue", ["LEI:S"]),                 # possessive
+    ("AAPL vs MSFT", ["CIK:1", "CIK:2"]),                  # tickers as written
+    ("National Bank of Greece net income", ["LEI:G"]),      # a name made only of common words, in full
+    ("Show me the figures of Heineken N.V.", ["LEI:H"]),    # the full name tells the two Heinekens apart
+    ("Alpha Bank results", ["LEI:A"]),
+])
+def test_exact(r, q, want):
+    assert ids(r, q) == want
+
+
+@pytest.mark.parametrize("q, want", [
+    ("Novo Nordsk margins", "LEI:N"), ("Microsfot revenue", "CIK:2"), ("Novonordisk revenue", "LEI:N"),
+])
+def test_typos_find_the_company(r, q, want):
+    assert ids(r, q) == [want]
+
+
+@pytest.mark.parametrize("q", [
+    "What will Apple earn next year?",                      # "earn next" is not Euronext
+    "Revenue of Samsung Electronics",                       # "Electronics" is not TT Electronics
+    "Biggest banks in Itlay",                               # Italy, not Itway
+    "Novo Nordisk net income in Danish kroner",             # kroner is not Kroger
+    "Basic EPS of Apple",                                   # basic is not Basic-Fit
+    "Which grew fastest: Apple or Microsoft?",              # fastest is not FactSet
+])
+def test_words_never_become_wrong_companies(r, q):
+    got = set(ids(r, q))
+    assert not got & {"LEI:E", "LEI:T", "LEI:W", "CIK:3", "LEI:B", "CIK:4"}
+
+
+def test_ambiguous_asks_back(r):
+    x = r.resolve("Show me Heineken's revenue")
+    assert x.companies == [] and {c for c, _ in x.ambiguous[0]["candidates"]} == {"LEI:H", "LEI:HH"}
+    x = r.resolve("Alpha revenue")                          # the Greek filed name must not make it exact
+    assert x.companies == [] and {c for c, _ in x.ambiguous[0]["candidates"]} == {"LEI:A", "LEI:AR"}
+
+
+def test_countries_regions_sectors_and_their_typos(r):
+    x = r.resolve("Top techology companies in Germnay")
+    assert x.countries == ["DE"] and x.sectors == ["Technology"]
+    x = r.resolve("Frence energy companies")                # france and french: both FR
+    assert x.countries == ["FR"] and x.sectors == ["Energy"]
+    x = r.resolve("Largest pharmaceutcal companies in Swizerland")
+    assert x.countries == ["CH"] and x.sectors == ["Healthcare"]
+    assert r.resolve("Largest European banks").regions == ["Europe"] and r.resolve("Greek banks").banks
+    assert r.resolve("The 5 largest US companies").countries == ["US"]
+    assert r.resolve("U.S. banks").countries == ["US"]
+    assert r.resolve("Tell us about Apple").countries == []   # "us" the word is not the US
+
+
+def test_not_covered_and_unknown_names(r):
+    x = r.resolve("Largest firms in Austrlia")              # never Austria
+    assert x.countries == [] and x.unknown == ["Austrlia"]
+    assert r.resolve("Largest firms in Australia").countries == ["AU"]
+    x = r.resolve("Compare Siemens with Microsoft")
+    assert x.companies == ["CIK:2"] and x.unknown == ["Siemens"]
+    assert r.resolve("Deutsche Bank and Commerzbank").unknown == ["Deutsche Bank", "Commerzbank"]
+    assert r.resolve("Revenue of Samsung Electronics").unknown == ["Samsung Electronics"]
+
+
+def test_typo_rules():
+    assert typo_ok(["nvidea"], ["nvidia"])
+    assert not typo_ok(["electronics"], ["tt", "electronics"])          # a whole word more
+    assert not typo_ok(["earn", "next"], ["euronext"])
+    assert not typo_ok(["bvidia"], ["nvidia"])                         # first letter wrong
+    assert place_word("germnay") == "germany" and place_word("apple") == "apple"

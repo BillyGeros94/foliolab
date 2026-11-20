@@ -215,7 +215,8 @@ def resolve_duplicates(out: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-NOT_SHARES = r"%|FRN|PIBS|Pref|PRF|Bond|Notes?|\d{2}/\d{2}"
+# whole words only: Bonduelle, NOTE AB and Prefab are companies ("Notes" is left to the % and date patterns)
+NOT_SHARES = r"%|\bFRN\b|\bPIBS\b|\bPRF\b|\bPref(?:erence|erred)?\s+(?:shares?|stock)\b|\bBonds?\b|\d{2}/\d{2}"
 
 
 def ordinary_shares_only(listings: pd.DataFrame) -> pd.DataFrame:

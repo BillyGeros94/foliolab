@@ -27,12 +27,18 @@ import sys
 from pathlib import Path
 
 import duckdb
+import pandas as pd
 
 from pipeline import logs, paths
+from pipeline.yahoo_files import read_yahoo
 
 SOURCE = paths.DB
 OUT = Path("data/serving.duckdb")          # not in paths.py: that file is a build rule (D51)
 METRICS = paths.METRIC_DEFINITIONS
+CROSS_LISTINGS = paths.CROSS_LISTINGS
+ALIASES = Path("reference/company_aliases.csv")      # reviewed brand and former names, by ticker
+LINKS = Path("reference/company_links.csv")          # reviewed same-company links the pipeline does not detect
+YAHOO = paths.YAHOO_INFO
 RATE_GAP_DAYS = 10                          # rates must reach within this of a fiscal year's start and end
 
 COUNTRIES = {  # iso2: (iso3, name, region)
@@ -60,6 +66,9 @@ DOCS = {
         "region": "Europe, North America or Asia."}),
     "companies": ("One row per company in the database.", {
         "company_id": "The company's ID: 'LEI:<LEI>' (European filings) or 'CIK:<CIK>' (SEC filings).",
+        "canonical_id": "The ID to use for this company: a company filing in two places (Ericsson: European "
+                        "filings and the SEC) or that moved its listing (Metlen) has two IDs with the same figures; "
+                        "the one with the longest history is canonical. Rankings use canonical companies only.",
         "name": "Company name in English.",
         "country": "Two-letter country code (see countries).",
         "sector": "Sector, one scheme for all companies (Yahoo's names; GICS names of S&P 500 companies mapped to "
@@ -75,6 +84,11 @@ DOCS = {
         "trading_currency": "Currency of the share price.",
         "first_year": "First fiscal year with figures.",
         "last_year": "Latest fiscal year with figures."}),
+    "aliases": ("Every name a company can be asked by: English and legal names, Yahoo's names, tickers, reviewed "
+                "brand and former names (Inditex, Mytilineos); for matching a question to companies.", {
+        "company_id": "The canonical company ID (see companies.canonical_id).",
+        "alias": "The name as written.",
+        "kind": "'name', 'filed_name', 'yahoo_name', 'ticker' or 'reviewed'."}),
     "metrics": ("The standard metrics every figure belongs to.", {
         "metric": "Metric code, as in figures.metric.",
         "label": "Metric name for display.",
@@ -127,7 +141,57 @@ def _q(s: str) -> str:
     return "'" + s.replace("'", "''") + "'"
 
 
-def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS) -> dict:
+def canonical_ids(companies: pd.DataFrame, years: pd.Series, pairs: list[tuple[str, str]]) -> dict:
+    """company_id -> canonical ID. Linked IDs form one company; the canonical one has the most years of figures,
+    then European filings (the home market), then the smaller ID: always the same choice."""
+    parent = {c: c for c in companies.company_id}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for a, b in pairs:
+        if a in parent and b in parent:
+            parent[find(a)] = find(b)
+    src = dict(zip(companies.company_id, companies.financials_source))
+    groups: dict = {}
+    for c in parent:
+        groups.setdefault(find(c), []).append(c)
+    out = {}
+    for members in groups.values():
+        best = sorted(members, key=lambda c: (-int(years.get(c, 0)), src.get(c) != "esef", c))[0]
+        out.update({c: best for c in members})
+    return out
+
+
+def alias_rows(companies: pd.DataFrame, filed: pd.DataFrame, canon: dict, reviewed: pd.DataFrame | None,
+               yahoo: Path) -> pd.DataFrame:
+    rows = []
+    for c in companies.itertuples():
+        cid = canon[c.company_id]
+        rows.append((cid, c.name, "name"))
+        if isinstance(c.yf_ticker, str) and c.yf_ticker:
+            rows.append((cid, c.yf_ticker, "ticker"))
+            y = read_yahoo(yahoo, c.yf_ticker) or {}
+            for k in ("shortName", "longName"):
+                v = (y.get("info") or {}).get(k)
+                if isinstance(v, str) and v.strip():
+                    rows.append((cid, v.strip(), "yahoo_name"))
+    for f in filed.itertuples():
+        if isinstance(f.name_as_filed, str) and f.company_id in canon:
+            rows.append((canon[f.company_id], f.name_as_filed, "filed_name"))
+    if reviewed is not None and len(reviewed):
+        by_ticker = dict(zip(companies.yf_ticker, companies.company_id))
+        for r in reviewed.itertuples():
+            if r.yf_ticker in by_ticker:
+                rows.append((canon[by_ticker[r.yf_ticker]], r.alias, "reviewed"))
+    a = pd.DataFrame(rows, columns=["company_id", "alias", "kind"]).dropna()
+    return a[a.alias.str.strip() != ""].drop_duplicates()
+
+
+def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross_listings: Path = CROSS_LISTINGS,
+          aliases: Path = ALIASES, links: Path = LINKS, yahoo: Path = YAHOO) -> dict:
     tmp = out.with_suffix(".building.duckdb")
     tmp.unlink(missing_ok=True)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -197,6 +261,26 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS) -> di
                    c.financials_source AS source, coalesce(cov.is_bank, false) AS is_bank,
                    cur.reporting_currency, c.trading_currency, cov.first_year, cov.last_year
             FROM src.companies c LEFT JOIN cov USING (company_id) LEFT JOIN cur USING (company_id)""")
+        # one company, one canonical ID (cross-listings found by the pipeline; reviewed links)
+        comp = con.execute("SELECT company_id, name, yf_ticker, financials_source FROM src.companies").df()
+        years = con.execute("SELECT company_id, count(DISTINCT fiscal_year) AS n FROM src.financials GROUP BY 1").df()
+        pairs = []
+        if cross_listings.exists():
+            x = pd.read_csv(cross_listings, dtype=str)
+            pairs += [(r.sec_company_id, r.esef_company_id) for r in x.itertuples() if str(r.ambiguous) != "True"]
+        if links.exists():
+            pairs += [(r.company_id, r.same_as) for r in pd.read_csv(links, dtype=str).itertuples()]
+        canon = canonical_ids(comp, years.set_index("company_id").n, pairs)
+        cmap = pd.DataFrame(list(canon.items()), columns=["company_id", "canonical_id"])
+        con.register("cmap", cmap)
+        con.execute("ALTER TABLE companies ADD COLUMN canonical_id VARCHAR")
+        con.execute("UPDATE companies SET canonical_id = cmap.canonical_id FROM cmap WHERE companies.company_id = cmap.company_id")
+        filed = con.execute("SELECT company_id, name_as_filed FROM src.company_identifiers").df()
+        al = alias_rows(comp, filed, canon, pd.read_csv(aliases, dtype=str) if aliases.exists() else None, yahoo)
+        con.register("al", al)
+        con.execute("CREATE TABLE aliases AS SELECT company_id, alias, kind FROM al")
+        con.unregister("al")
+        con.unregister("cmap")
         con.execute("""CREATE TABLE prices_monthly AS
             WITH u AS (SELECT p.company_id, p.yf_ticker, p.date::DATE AS date, p.close, p.currency
                        FROM src.prices_daily p JOIN src.companies c USING (company_id)
