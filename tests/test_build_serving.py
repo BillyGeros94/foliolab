@@ -70,11 +70,14 @@ def serving(tmp_path):
                      ("A", "ALP", date(2024, 9, 2), 140.0, "USD", "glitch", 2.0),      # a later 2:1 split (a flagged price still records it)
                      ("E", "ECH", date(2024, 7, 31), 50.0, "USD", "", 0.0)])            # unconfirmed link: never used
     con.execute("""CREATE TABLE filings (company_id VARCHAR, source VARCHAR, filing_id VARCHAR, form VARCHAR,
-                   period_end DATE, filed DATE, url VARCHAR)""")
-    con.execute("INSERT INTO filings VALUES ('A', 'sec', 'F1', '10-K', '2024-12-31', '2025-02-01', 'https://x')")
-    con.execute("INSERT INTO filings VALUES ('A', 'sec', 'F0', '10-K', '2023-12-31', '2024-02-01', NULL)")
-    con.execute("INSERT INTO filings VALUES ('CIK:0000320193', 'sec', '0000320193-24-000123', '10-K', '2024-09-28', '2024-11-01', NULL)")
-    con.execute("INSERT INTO filings VALUES ('LEI:X', 'esef', 'X-1', 'annual report (ESEF)', '2024-12-31', '2025-03-01', '/X/2024-12-31/ESEF/NL/0/x.json')")
+                   period_end DATE, filed DATE, url VARCHAR, viewer_url VARCHAR, published DATE)""")
+    con.execute("INSERT INTO filings VALUES ('A', 'sec', 'F1', '10-K', '2024-12-31', '2025-02-01', 'https://x', NULL, NULL)")
+    con.execute("INSERT INTO filings VALUES ('A', 'sec', 'F0', '10-K', '2023-12-31', '2024-02-01', NULL, NULL, NULL)")
+    con.execute("INSERT INTO filings VALUES ('CIK:0000320193', 'sec', '0000320193-24-000123', '10-K', '2024-09-28', '2024-11-01', NULL, NULL, NULL)")
+    con.execute("INSERT INTO filings VALUES ('LEI:X', 'esef', 'X-1', 'annual report (ESEF)', '2024-12-31', '2025-03-01', '/X/2024-12-31/ESEF/NL/0/x.json', NULL, NULL)")
+    # an older report the site added years late: its viewer link and the company's publication date are known
+    con.execute("INSERT INTO filings VALUES ('LEI:X', 'esef', 'X-0', 'annual report (ESEF)', '2023-12-31', '2026-10-20', "
+                "'/X/2023-12-31/ESEF/NL/0/x.json', '/X/2023-12-31/ESEF/NL/0/x/reports/ixbrlviewer.html', '2024-02-24')")
     con.execute("CREATE TABLE company_identifiers (company_id VARCHAR, name_as_filed VARCHAR)")
     con.execute("INSERT INTO company_identifiers VALUES ('A', 'ALPHA CORP')")
     con.close()
@@ -233,7 +236,10 @@ def test_filing_links(serving):
     links = dict(db.execute("SELECT filing_id, url FROM filings").fetchall())
     assert links["0000320193-24-000123"] == ("https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/"
                                              "0000320193-24-000123-index.htm")
-    assert links["X-1"] == "https://filings.xbrl.org/X/2024-12-31/ESEF/NL/0/x.json"
+    assert links["X-1"] == "https://filings.xbrl.org/X/2024-12-31/ESEF/NL/0/x.json"           # no viewer link yet
+    assert links["X-0"] == "https://filings.xbrl.org/X/2023-12-31/ESEF/NL/0/x/reports/ixbrlviewer.html"
+    dates = {r[0]: r[1:] for r in db.execute("SELECT filing_id, filed, published FROM filings").fetchall()}
+    assert dates["X-0"] == (date(2026, 10, 20), date(2024, 2, 24)) and dates["X-1"] == (date(2025, 3, 1), None)
     assert links["F1"] == "https://x"                         # not a CIK: kept as it was
 
 

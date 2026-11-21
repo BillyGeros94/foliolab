@@ -101,8 +101,12 @@ def list_filings_cached(session: Session, lei: str, refresh: bool = False) -> li
             break
         for f in d["data"]:
             a = f["attributes"]
+            # viewer_url: the human-readable report (D68: not derivable from json_url); published: the company's
+            # publication date where the site has it (date_added is the upload, often much later: D83)
             out.append({"lei": lei, "fxo_id": a["fxo_id"], "period_end": a["period_end"], "country": a["country"],
-                        "date_added": a["date_added"], "json_url": a["json_url"], "sha256": a.get("sha256")})
+                        "date_added": a["date_added"], "json_url": a["json_url"], "sha256": a.get("sha256"),
+                        "viewer_url": a.get("viewer_url"), "report_url": a.get("report_url"),
+                        "published": a.get("published")})
         if len(d["data"]) < 100:
             break
         page += 1
@@ -261,6 +265,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--second-pass", action="store_true", help="companies with no annual report yet: try every month")
     ap.add_argument("--fill-gaps", action="store_true", help="years with no annual report: fetch filings near the year end")
     ap.add_argument("--refresh-due", action="store_true", help="update (D55): read again the filings lists of companies with a report due")
+    ap.add_argument("--refresh-all", action="store_true", help="read every filings list again (once, 2026-11: the viewer "
+                                                                 "links and publication dates; also finds late reports)")
     args = ap.parse_args(argv)
     if args.fill_gaps:
         return fill_gaps()
@@ -274,10 +280,11 @@ def main(argv: list[str] | None = None) -> int:
         u = u[~u.lei.isin(have) | u.lei.isin(failed)]
         log.info("second pass: %d companies without an annual report or with a failed filing", len(u))
     due, months = set(), {}
-    if args.refresh_due and MANIFEST.exists():
+    if (args.refresh_due or args.refresh_all) and MANIFEST.exists():
         m = pd.read_csv(MANIFEST, dtype=str)
-        due, months = due_leis(m, u.lei, date.today()), known_months(m)
-        log.info("update: %d companies with a report due; their filings lists are read again", len(due))
+        due = set(u.lei) if args.refresh_all else due_leis(m, u.lei, date.today())
+        months = known_months(m)
+        log.info("update: %d companies' filings lists are read again", len(due))
     session = make_session()
     streak = Streak(DOWN_AFTER, "filings.xbrl.org")
     try:

@@ -30,6 +30,7 @@ import logging
 import re
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 import duckdb
 import pandas as pd
@@ -173,6 +174,18 @@ def fx_long() -> pd.DataFrame:
     return long[["date", "currency", "per_eur"]]
 
 
+def esef_index_links(index_dir: Path | None = None) -> pd.DataFrame:
+    """fxo_id -> the human-readable viewer link and the publication date, from the cached filing lists
+    (fetch_esef_universe). Lists cached before 2026-11-21 lack both: empty until the next refresh."""
+    index_dir = index_dir or paths.ESEF_INDEX
+    rows = []
+    for p in sorted(Path(index_dir).glob("*.json")):
+        for f in json.loads(p.read_text(encoding="utf-8")):
+            rows.append((f["fxo_id"], f.get("viewer_url"), f.get("published")))
+    d = pd.DataFrame(rows, columns=["fxo_id", "viewer_url", "published"], dtype=object)
+    return d.drop_duplicates("fxo_id", keep="first")
+
+
 def main() -> int:
     logs.setup()
     tmp = DB.with_suffix(".building.duckdb")
@@ -202,11 +215,12 @@ def main() -> int:
     # reviewed reports with every fact dated a year early (reference/esef_date_shifts.csv, D31)
     m["date_shift"] = pd.to_numeric(m.get("facts_shift_years"), errors="coerce").fillna(0).astype(int) if "facts_shift_years" in m else 0
     con.register("m", m)
+    con.register("ix", esef_index_links())
     con.execute("""CREATE TABLE filings AS
         SELECT l.company_id, 'esef' AS source, m.fxo_id AS filing_id, m.lei AS filer_id, 'annual report (ESEF)' AS form,
                CAST(m.period_end AS DATE) AS period_end, CAST(m.date_added AS TIMESTAMP) AS filed, m.json_url AS url,
-               m.annual_check, m.filing_country
-        FROM m JOIN lei_map l ON l.lei = m.lei""")
+               m.annual_check, m.filing_country, ix.viewer_url, TRY_CAST(ix.published AS DATE) AS published
+        FROM m JOIN lei_map l ON l.lei = m.lei LEFT JOIN ix ON ix.fxo_id = m.fxo_id""")
     con.execute(f"""CREATE TABLE facts AS
         SELECT l.company_id, 'esef' AS source, m.fxo_id AS filing_id,
                split_part(f.concept, ':', 1) AS taxonomy, split_part(f.concept, ':', 2) AS concept,
@@ -230,7 +244,7 @@ def main() -> int:
         FROM read_parquet('{SEC_FACTS}', union_by_name = true) f JOIN cik_map k ON k.cik = f.cik""")
     con.execute("""INSERT INTO filings
         SELECT company_id, 'sec', filing_id, split_part(company_id, ':', 2), any_value(form), max(end_date), any_value(filed),
-               NULL, NULL, NULL
+               NULL, NULL, NULL, NULL, NULL
         FROM facts WHERE source = 'sec' GROUP BY company_id, filing_id""")
     log.info("SEC facts loaded")
 

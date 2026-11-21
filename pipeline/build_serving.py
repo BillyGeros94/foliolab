@@ -175,8 +175,12 @@ DOCS = {
         "filing_id": "Report ID: SEC accession number or filings.xbrl.org ID.",
         "form": "Report type (10-K, 20-F, ESEF annual report...).",
         "period_end": "End of the period the report covers.",
-        "filed": "Date filed.",
-        "url": "Link to the report: the SEC filing index, or the report's data on filings.xbrl.org."}),
+        "filed": "Date filed: the SEC's filing date; for ESEF the day filings.xbrl.org added the report, which can be "
+                 "months or years after publication.",
+        "published": "ESEF: the company's publication date where filings.xbrl.org has it (empty otherwise and for "
+                     "the SEC). Figures take it as the report's date, and so its share basis.",
+        "url": "Link to the report: the SEC filing index, or the report in filings.xbrl.org's viewer (its data "
+               "where the viewer link is not known yet)."}),
     "company_years": ("One row per company and fiscal year: every currency metric in EUR (<metric>_eur), EPS and "
                       "shares on today's share basis, every ratio (pipeline/measures.py) and the market measures; "
                       "for rankings, screens, peer comparisons and group totals.", {
@@ -497,6 +501,16 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
             FROM src.financials x JOIN metrics m USING (metric)
             LEFT JOIN (SELECT filing_id, any_value(filed) AS filed FROM src.filings GROUP BY 1) l
                    ON l.filing_id = x.filing_id_latest""")
+        src_cols = {r[0] for r in con.execute("SELECT column_name FROM duckdb_columns() WHERE database_name = 'src' "
+                                              "AND table_name = 'filings'").fetchall()}
+        if "published" in src_cols:
+            # an ESEF report's 'filed' is the day filings.xbrl.org added it; the company's publication date, where the
+            # site has it, is the report's real date and so its share basis (D83: Aena's FY2020 report published
+            # 2021-02-24, added 2026-10-20)
+            con.execute("""UPDATE f SET filed = p.published FROM (
+                               SELECT filing_id, any_value(published) AS published FROM src.filings
+                               WHERE published IS NOT NULL GROUP BY 1) p
+                           WHERE f.filing_id = p.filing_id AND p.published < f.filed AND p.published > f.fy_end""")
         # one period per company and fiscal year: a company that moved its year end has two periods in one year -
         # keep the later if it reports income (a full year), else the earlier (the later is a short transition period)
         con.execute("""CREATE TEMP TABLE drop_ends AS
@@ -613,13 +627,16 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
                      AS share_basis_factor
             FROM last l ASOF LEFT JOIN r ON r.currency = l.currency AND r.date <= l.date""")
         con.execute("CREATE TABLE fx_rates AS SELECT date::DATE AS date, currency, per_eur FROM src.fx_rates")
-        con.execute("""CREATE TABLE filings AS SELECT company_id, source, filing_id, form, period_end::DATE AS period_end,
-                       filed::DATE AS filed,
+        # ESEF: the report itself in filings.xbrl.org's viewer where the filing list gave its link, else its data
+        link = ("coalesce(viewer_url, url)" if "viewer_url" in src_cols else "url")
+        published = ("CASE WHEN published < filed THEN published END" if "published" in src_cols else "NULL")
+        con.execute(f"""CREATE TABLE filings AS SELECT company_id, source, filing_id, form, period_end::DATE AS period_end,
+                       filed::DATE AS filed, ({published})::DATE AS published,
                        CASE WHEN source = 'sec' AND TRY_CAST(split_part(company_id, ':', 2) AS BIGINT) IS NOT NULL
                             THEN 'https://www.sec.gov/Archives/edgar/data/'
                                  || CAST(TRY_CAST(split_part(company_id, ':', 2) AS BIGINT) AS VARCHAR) || '/'
                                  || replace(filing_id, '-', '') || '/' || filing_id || '-index.htm'
-                            WHEN url LIKE '/%' THEN 'https://filings.xbrl.org' || url ELSE url END AS url
+                            WHEN {link} LIKE '/%' THEN 'https://filings.xbrl.org' || {link} ELSE {link} END AS url
                        FROM src.filings""")
         build_company_years(con)
         for table, (text, cols) in DOCS.items():

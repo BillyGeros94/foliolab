@@ -42,3 +42,15 @@ def test_link_basis():
     assert link_basis("mismatch", "isin", False) == "unconfirmed"      # identifiers never outweigh contradicting figures
     assert link_basis("mismatch", "isin", True) == "reviewed"
     assert link_basis("unverifiable", "auto", False) == "unconfirmed"
+
+
+def test_viewer_links_and_publication_dates_from_the_cached_filing_lists(tmp_path):
+    import json
+
+    from pipeline.build_db import esef_index_links
+    (tmp_path / "L1.json").write_text(json.dumps([
+        {"fxo_id": "L1-2024", "viewer_url": "/L1/2024/reports/ixbrlviewer.html", "published": "2025-02-24 00:00:00"},
+        {"fxo_id": "L1-2023"}]), encoding="utf-8")                  # cached before the fields were kept
+    d = esef_index_links(tmp_path).set_index("fxo_id")
+    assert d.loc["L1-2024"].tolist() == ["/L1/2024/reports/ixbrlviewer.html", "2025-02-24 00:00:00"]
+    assert d.loc["L1-2023"].isna().all()
