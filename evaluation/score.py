@@ -111,10 +111,11 @@ def template_oracle(con: duckdb.DuckDBPyConnection):
     from agent.catalog import Values
     from agent.templates import run
     vals = Values.load(con)
-    by_question = {qn["question"]: qn for qn in QUESTIONS}
+    # by text and history: two follow-ups can share a text ("and in 2023?") after different questions
+    by_question = {(qn["question"], tuple(qn["history"] or [])): qn for qn in QUESTIONS}
 
     def agent(question: str, history: list[str]) -> dict:
-        qn = by_question[question]
+        qn = by_question[(question, tuple(history or []))]
         if qn["kind"] != "answer" or not qn["template"]:
             return {"kind": qn["kind"] if qn["kind"] != "answer" else "decline", "template": None, "params": {}, "rows": []}
         a = run(con, vals, qn["template"], qn["params"])

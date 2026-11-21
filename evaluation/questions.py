@@ -293,6 +293,68 @@ QUESTIONS = [
          WHERE a.metric = 'net_income' AND a.fiscal_year = 2024 AND c.country = 'US' AND c.sector = 'Technology' AND b.value <> 0
            AND c.company_id = c.canonical_id"""),
 
+    # ---- step 8 (D79): model-written SQL, written before the build. company_years holds our checked numbers;
+    #      the Greek questions start in 2021, the first year of comparable coverage (14 companies in 2020, 93 in 2021)
+    q("S04", "sql", "Which of the 10 largest US companies by revenue had the highest return on equity in 2024?", None, {},
+      """WITH top AS (SELECT y.company_id, y.roe FROM company_years y JOIN companies c USING (company_id)
+                      WHERE y.fiscal_year = 2024 AND c.country = 'US' AND c.company_id = c.canonical_id
+                        AND y.revenue_eur IS NOT NULL ORDER BY y.revenue_eur DESC LIMIT 10)
+         SELECT company_id AS key, roe AS value FROM top WHERE roe IS NOT NULL ORDER BY roe DESC LIMIT 1""",
+      ordered=True, note="a ranking inside a ranking"),
+    q("S05", "sql", "Net income of the 5 largest Nordic banks by total assets in 2024", None, {},
+      """SELECT y.company_id AS key, y.net_income_eur AS value FROM company_years y JOIN companies c USING (company_id)
+         WHERE y.fiscal_year = 2024 AND c.is_bank AND c.country IN ('DK', 'FI', 'IS', 'NO', 'SE')
+           AND c.company_id = c.canonical_id AND y.total_assets_eur IS NOT NULL
+         ORDER BY y.total_assets_eur DESC LIMIT 5""",
+      ordered=True, note="a group of several countries (Nordic) and a ranking by another measure"),
+    q("S06", "sql", "How many Greek companies had a net margin above 10% in each year from 2021 to 2024?", None, {},
+      """SELECT CAST(y.fiscal_year AS VARCHAR) AS key, count(*) AS value FROM company_years y JOIN companies c USING (company_id)
+         WHERE c.country = 'GR' AND c.company_id = c.canonical_id AND y.fiscal_year BETWEEN 2021 AND 2024
+           AND y.net_margin > 0.10 GROUP BY y.fiscal_year""",
+      note="a count for each year"),
+    q("S07", "sql", "Among sectors with at least 10 European companies, which had the highest median operating margin "
+                    "in 2024?", None, {},
+      """SELECT c.sector AS key, median(y.operating_margin) AS value FROM company_years y JOIN companies c USING (company_id)
+         JOIN countries k ON k.country = c.country
+         WHERE k.region = 'Europe' AND c.company_id = c.canonical_id AND y.fiscal_year = 2024
+           AND y.operating_margin IS NOT NULL AND c.sector IS NOT NULL
+         GROUP BY c.sector HAVING count(*) >= 10 ORDER BY value DESC LIMIT 1""",
+      ordered=True, note="groups compared"),
+    q("S08", "sql", "Which Greek companies grew revenue every year from 2021 to 2024, and by how much in total?", None, {},
+      """WITH s AS (SELECT y.company_id, y.fiscal_year, y.revenue_eur AS r FROM company_years y JOIN companies c USING (company_id)
+                    WHERE c.country = 'GR' AND c.company_id = c.canonical_id AND y.fiscal_year BETWEEN 2021 AND 2024
+                      AND y.revenue_eur > 0),
+              g AS (SELECT company_id, count(*) AS years, bool_and(r > prev) FILTER (WHERE prev IS NOT NULL) AS up,
+                           max(r) FILTER (WHERE fiscal_year = 2024) / max(r) FILTER (WHERE fiscal_year = 2021) - 1 AS total
+                    FROM (SELECT *, lag(r) OVER (PARTITION BY company_id ORDER BY fiscal_year) AS prev FROM s)
+                    GROUP BY company_id)
+         SELECT company_id AS key, total AS value FROM g WHERE years = 4 AND up""",
+      note="a condition on every year (Technical Olympic's +5,150% is as filed: EUR 364k revenue in 2021)"),
+    q("S09", "sql", "What share of European companies reported a net loss in 2023 and in 2024?", None, {},
+      """SELECT CAST(y.fiscal_year AS VARCHAR) AS key, avg(CASE WHEN y.net_income_eur < 0 THEN 1.0 ELSE 0.0 END) AS value
+         FROM company_years y JOIN companies c USING (company_id) JOIN countries k ON k.country = c.country
+         WHERE k.region = 'Europe' AND c.company_id = c.canonical_id AND y.fiscal_year IN (2023, 2024)
+           AND y.net_income_eur IS NOT NULL GROUP BY y.fiscal_year""",
+      note="a share of a group"),
+    q("S10", "sql", "Which 5 European countries had the highest average dividend yield in 2024?", None, {},
+      """SELECT k.name AS key, avg(y.dividend_yield) AS value FROM company_years y JOIN companies c USING (company_id)
+         JOIN countries k ON k.country = c.country
+         WHERE k.region = 'Europe' AND c.company_id = c.canonical_id AND y.fiscal_year = 2024
+           AND y.dividend_yield IS NOT NULL GROUP BY k.name ORDER BY value DESC LIMIT 5""",
+      ordered=True, note="countries ranked by a group average"),
+    q("S11", "sql", "How many companies had negative total equity in 2024, by region?", None, {},
+      """SELECT k.region AS key, count(*) AS value FROM company_years y JOIN companies c USING (company_id)
+         JOIN countries k ON k.country = c.country
+         WHERE c.company_id = c.canonical_id AND y.fiscal_year = 2024 AND y.total_equity_eur < 0 GROUP BY k.region""",
+      note="a count by region"),
+    q("S12", "sql", "and in 2023?", None, {},
+      """SELECT y.company_id AS key, y.equity_to_assets AS value FROM company_years y JOIN companies c USING (company_id)
+         JOIN countries k ON k.country = c.country
+         WHERE y.fiscal_year = 2023 AND c.is_bank AND k.region = 'Europe' AND c.company_id = c.canonical_id
+           AND y.total_assets_eur IS NOT NULL ORDER BY y.total_assets_eur DESC LIMIT 5""",
+      ordered=True, history=["Equity to assets of the 5 largest European banks by total assets in 2024"],
+      note="a follow-up on a custom answer: the same query, another year"),
+
     # ---- step 5b: rankings by ratios and market value, shares of a total, screens, group totals, benchmarks,
     #      coverage, several share prices, statements, the new ratios - and pairs that differ by one word
     q("N01", "medium", "Top 5 European companies by market value", "ranking",
