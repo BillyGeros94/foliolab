@@ -1,4 +1,4 @@
-"""Metron: ask about listed companies' financials and get the answer with its chart, table and sources (agent
+"""Mimir: ask about listed companies' financials and get the answer with its chart, table and sources (agent
 step 7).
 
     streamlit run app.py
@@ -16,7 +16,7 @@ import time
 
 import streamlit as st
 
-BRAND = "Metron"            # placeholder name: the only place it is written (page title, top bar, sidebar)
+BRAND = "Mimir"             # the only place the name is written (page title, top bar, input, method)
 TAGLINE = "Companies and economies, analysed at the source."
 MAX_QUESTIONS = 40          # a visitor's questions per session: the free model quota is shared
 NO = "\x00no"              # the "No, another company" chip: answered here, no model call
@@ -38,6 +38,26 @@ PALETTE = {   # the same tokens as .streamlit/config.toml
     "dark": {"bg": "#0d0d0d", "ink": "#ededea", "ink2": "#bdbcb6", "muted": "#8f8e88", "line": "rgba(237,237,234,.12)",
              "soft": "#1a1a19"},
 }
+
+# The light / dark button. Streamlit has no call to set the theme, and a reload would lose the conversation. Its
+# frontend follows the system theme live: on the window's 'afterprint' event it reads matchMedia again. So the page's
+# matchMedia answers with the reader's choice and the event is fired: Streamlit switches its own theme, widgets and all.
+# If a Streamlit release changes this, the button still switches our palette and charts; the app keeps working.
+THEME_JS = """<script>
+const P = window.parent, want = "%s";
+if (!P.__readerMatch) P.__readerMatch = P.matchMedia.bind(P);
+P.__readerMode = want;
+P.matchMedia = q => {
+  const real = P.__readerMatch(q);
+  if (!/prefers-color-scheme/.test(q)) return real;
+  const dark = P.__readerMode === "dark";
+  return {matches: /dark/.test(q) ? dark : !dark, media: q, onchange: null,
+          addEventListener: (...a) => real.addEventListener(...a), removeEventListener: (...a) => real.removeEventListener(...a),
+          addListener: (...a) => real.addListener(...a), removeListener: (...a) => real.removeListener(...a),
+          dispatchEvent: e => real.dispatchEvent(e)};
+};
+P.dispatchEvent(new Event("afterprint"));
+</script>"""
 
 st.set_page_config(page_title=f"{BRAND} · {TAGLINE}", page_icon=":material/show_chart:", layout="centered",
                    initial_sidebar_state="collapsed")
@@ -62,7 +82,10 @@ header[data-testid="stHeader"] button, header[data-testid="stHeader"] a { pointe
 [data-testid="stLayoutWrapper"]:has(> .st-key-topbar) { position: sticky; top: 0; z-index: 1000; background: var(--bg); }
 .st-key-topbar { border-bottom: 1px solid var(--line); padding: .6rem 0; }
 .st-key-newchat button p { color: var(--bg) !important; }
-.st-key-totop { display: none; }
+.st-key-totop, .st-key-themejs { display: none; }
+.st-key-mode_btn button { border: 0 !important; background: transparent !important; min-height: 2.15rem; padding: 0 .3rem; }
+.st-key-mode_btn button [data-testid="stIconMaterial"] { color: var(--muted); }
+.st-key-mode_btn button:hover [data-testid="stIconMaterial"] { color: var(--ink); }
 .st-key-method button { border: 0 !important; background: transparent !important; min-height: 2.15rem; padding: 0 .4rem; }
 .st-key-method button p { font-size: .85rem; color: var(--muted); }
 .st-key-method button:hover p { color: var(--ink); }
@@ -134,7 +157,8 @@ header[data-testid="stHeader"] button, header[data-testid="stHeader"] a { pointe
   [class*="st-key-card_"] button strong { display: block; min-width: 0; }
   .st-key-topbar [data-testid="stHorizontalBlock"] { flex-wrap: nowrap; gap: .5rem; }
   .st-key-topbar [data-testid="stColumn"] { min-width: 0 !important; width: auto !important; flex: 0 0 5.6rem !important; }
-  .st-key-topbar [data-testid="stColumn"]:nth-child(2) { flex: 0 0 auto !important; }
+  .st-key-topbar [data-testid="stColumn"]:nth-child(2), .st-key-topbar [data-testid="stColumn"]:nth-child(4) {
+    flex: 0 0 auto !important; }
   .st-key-topbar [data-testid="stColumn"]:first-child { flex: 1 1 auto !important; }
 }
 </style>
@@ -153,6 +177,9 @@ def agent():
 
 
 def theme() -> str:
+    """The reader's choice (the button, kept in the URL as ?theme=), else the browser's."""
+    if st.session_state.get("mode") in ("light", "dark"):
+        return st.session_state.mode
     try:
         return "dark" if st.context.theme.type == "dark" else "light"
     except Exception:                                          # noqa: BLE001 - older or headless: light
@@ -196,16 +223,24 @@ def typed(text: str):
 
 def top_bar():
     with st.container(key="topbar"):
-        left, method, mid, right = st.columns([4.7, 0.9, 1.25, 1.35], vertical_alignment="center")
+        left, method, mid, mode, right = st.columns([4.25, 0.9, 1.25, 0.45, 1.35], vertical_alignment="center")
         left.markdown(f'<div class="brand">{MARK}<b>{BRAND}</b></div>', unsafe_allow_html=True)
         with method.container(key="method"):
             with st.popover("Method", width="stretch"):
                 methodology()
         mid.selectbox("Currency", CURRENCIES, key="currency", label_visibility="collapsed",
                       help="The currency answers are shown in; each figure is converted at the rate of its own period.")
+        dark = theme() == "dark"
+        mode.button("", icon=":material/light_mode:" if dark else ":material/dark_mode:", key="mode_btn",
+                    help="Light mode" if dark else "Dark mode", on_click=flip_theme)
         if right.button("New chat", key="newchat", type="primary", width="stretch"):
             st.session_state.messages = []
             st.rerun()
+
+
+def flip_theme():
+    st.session_state.mode = "light" if theme() == "dark" else "dark"
+    st.query_params["theme"] = st.session_state.mode           # a reload or a shared link keeps the choice
 
 
 def landing():
@@ -306,10 +341,18 @@ def methodology():
         "at the year-end rate, prices at the day's rate. Reported values are always shown beside.\n\n"
         "**Limits.** No forecasts, no investment advice; German, Swiss and Irish companies only where they file "
         "with the SEC.")
+    st.markdown(f'<div class="note" style="margin-top:.4rem">{BRAND}: in Norse myth, the keeper of the well of '
+                'knowledge. Here the well is the companies\' own filings.</div>', unsafe_allow_html=True)
 
 
 def main():
+    if "mode" not in st.session_state:
+        st.session_state.mode = st.query_params.get("theme") if st.query_params.get("theme") in ("light", "dark") else None
     st.markdown(CSS % PALETTE[theme()], unsafe_allow_html=True)
+    if st.session_state.mode:
+        with st.container(key="themejs"):
+            import streamlit.components.v1 as components
+            components.html(THEME_JS % st.session_state.mode, height=0)
     st.session_state.setdefault("messages", [])
     st.session_state.setdefault("asked", 0)
     top_bar()
@@ -324,7 +367,7 @@ def main():
                 st.markdown(m["text"])
             else:
                 show_reply(m["reply"], i, last=i == len(msgs) - 1, animate=i == animate)
-    question = st.chat_input("Ask about a company, a country or a sector") or st.session_state.pop("pending", None)
+    question = st.chat_input(f"Ask {BRAND} about a company, a country or a sector") or st.session_state.pop("pending", None)
     if not question:
         return
     if st.session_state.asked >= MAX_QUESTIONS:
