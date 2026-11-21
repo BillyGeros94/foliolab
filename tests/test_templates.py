@@ -68,12 +68,12 @@ def db():
     con.execute("CREATE TABLE fx_rates (date DATE, currency VARCHAR, per_eur DOUBLE)")
     con.executemany("INSERT INTO fx_rates VALUES (?, ?, ?)", rates)
     con.execute("""CREATE TABLE prices_monthly (company_id VARCHAR, ticker VARCHAR, month DATE, price_date DATE, close DOUBLE,
-                   currency VARCHAR, close_eur DOUBLE, split_factor DOUBLE)""")
-    con.executemany("INSERT INTO prices_monthly VALUES (?,?,?,?,?,?,?,?)", [
-        ("A", "ALP", date(2022, 12, 1), date(2022, 12, 30), 50.0, "USD", 40.0, 4.0),   # split-adjusted close
-        ("A", "ALP", date(2023, 12, 1), date(2023, 12, 29), 60.0, "USD", 48.0, 1.0),
-        ("B", "BET.AT", date(2023, 12, 1), date(2023, 12, 29), 3.0, "EUR", 3.0, 1.0),
-        ("C", "GAM", date(2023, 12, 1), date(2023, 12, 29), 2.0, "USD", 1.6, 1.0)])
+                   currency VARCHAR, close_eur DOUBLE, split_factor DOUBLE, share_basis_factor DOUBLE)""")
+    con.executemany("INSERT INTO prices_monthly VALUES (?,?,?,?,?,?,?,?,?)", [
+        ("A", "ALP", date(2022, 12, 1), date(2022, 12, 30), 50.0, "USD", 40.0, 4.0, 1.0),   # split-adjusted close (a real split)
+        ("A", "ALP", date(2023, 12, 1), date(2023, 12, 29), 60.0, "USD", 48.0, 1.0, 1.0),
+        ("B", "BET.AT", date(2023, 12, 1), date(2023, 12, 29), 3.0, "EUR", 3.0, 1.0, 1.0),
+        ("C", "GAM", date(2023, 12, 1), date(2023, 12, 29), 2.0, "USD", 1.6, 1.0, 1.0)])
     build_company_years(con)
     return con, Values.load(con)
 

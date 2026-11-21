@@ -33,6 +33,7 @@ from pipeline import logs, paths
 from pipeline.financials.metrics import EARLY_JANUARY
 from pipeline.measures import (MARKET, PB_RANGE, PE_MIN, PRICE_DAYS, RATIOS, SHARES_AGREE, SHARES_STABLE, YIELD_MAX,
                                ratio_sql)
+from pipeline.splits import classify
 from pipeline.yahoo_files import read_yahoo
 
 SOURCE = paths.DB
@@ -41,6 +42,7 @@ METRICS = paths.METRIC_DEFINITIONS
 CROSS_LISTINGS = paths.CROSS_LISTINGS
 ALIASES = Path("reference/company_aliases.csv")      # reviewed brand and former names, by ticker
 LINKS = Path("reference/company_links.csv")          # reviewed same-company links the pipeline does not detect
+SPLIT_KINDS = Path("reference/split_kinds.csv")      # reviewed Yahoo events that are not what their ratio says (D82)
 YAHOO = paths.YAHOO_INFO
 RATE_GAP_DAYS = 10                          # rates must reach within this of a fiscal year's start and end
 
@@ -128,13 +130,21 @@ DOCS = {
         "correction": "Empty when the figure is as reported; else what was corrected and why "
                       "(e.g. 'eps_in_pence_div100 (vs Yahoo)').",
         "split_factor": "Share splits since the report was filed, as one factor (1 for every metric but EPS and share "
-                        "counts): share counts x split_factor and EPS / split_factor are on today's share basis, "
-                        "comparable over years and with the split-adjusted prices (Nvidia's 2023 EPS 1.76 was reported "
-                        "before its 10:1 split of 2024: 0.176 on today's basis)."}),
-    "splits": ("Share splits and reverse splits (Yahoo), for putting share counts, EPS and prices on one basis.", {
+                        "counts; spin-offs are not splits): share counts x split_factor and EPS / split_factor are on "
+                        "today's share basis, comparable over years (Nvidia's 2023 EPS 1.76 was reported before its "
+                        "10:1 split of 2024: 0.176 on today's basis). Prices on this basis: prices_monthly.close x "
+                        "share_basis_factor (Yahoo's close is also adjusted for spin-offs)."}),
+    "splits": ("Share splits, reverse splits and Yahoo's other price adjustments (spin-offs, ADS ratio changes), "
+               "each with what it did to the price and to the number of shares (D82).", {
         "company_id": "The company (see companies).",
-        "date": "The day the split took effect.",
-        "ratio": "New shares per old share (4.0 = a 4-for-1 split; 0.1 = a 1-for-10 reverse split)."}),
+        "date": "The day the event took effect.",
+        "ratio": "Yahoo's adjustment of the close for the event (4.0 = a 4-for-1 split; 0.1 = a 1-for-10 reverse "
+                 "split; 2.084 = Abbott's AbbVie spin-off; 1 = a split Yahoo does not record).",
+        "share_ratio": "New shares per old share (1 for a spin-off or an ADS ratio change: the shares did not change).",
+        "kind": "'split' (the number of shares changed), 'adjustment' (a spin-off: the price only) or 'unit' (an "
+                "ADS ratio change: the listing's unit, not the shares).",
+        "basis": "'rule' (a ratio of whole numbers is a split, any other an adjustment), 'reviewed' "
+                 "(reference/split_kinds.csv, with the filings' evidence) or 'reviewed, not in Yahoo'."}),
     "prices_monthly": ("Month-end closing share price, from usable daily prices only (D43).", {
         "company_id": "The company (see companies).",
         "ticker": "Yahoo Finance ticker.",
@@ -143,7 +153,12 @@ DOCS = {
         "close": "Closing price in the trading currency (major units, e.g. GBP not pence).",
         "currency": "Trading currency.",
         "close_eur": "Closing price in EUR at that day's ECB rate (or the last one up to 10 days before).",
-        "split_factor": "Splits since the date as one factor: close x split_factor is the price as quoted on the day (close is split-adjusted, comparable over time); for market values with the shares reported then."}),
+        "split_factor": "Yahoo's adjustments since the date as one factor (splits and spin-offs): close x split_factor "
+                        "is the price as quoted on the day (close is adjusted, comparable over time).",
+        "share_basis_factor": "close x share_basis_factor is the price per share on today's share basis, the basis "
+                              "of EPS / figures.split_factor and shares x figures.split_factor: use it for price / "
+                              "EPS and market values (1 unless a spin-off or a split Yahoo misses came later; see "
+                              "splits)."}),
     "fx_rates": ("The ECB's daily reference rates since 1999.", {
         "date": "Rate date (ECB working days).",
         "currency": "ISO currency code.",
@@ -223,7 +238,9 @@ def build_company_years(con: duckdb.DuckDBPyConnection) -> None:
         WHERE (prev IS NULL OR shares / prev BETWEEN {s_lo} AND {s_hi})
           AND (next IS NULL OR next / shares BETWEEN {s_lo} AND {s_hi})""")
     con.execute(f"""CREATE TEMP TABLE mv AS
-        WITH px AS (SELECT w.company_id, w.fiscal_year, w.currency, m.price_date, m.close_eur
+        WITH px AS (SELECT w.company_id, w.fiscal_year, w.currency, m.price_date,
+                           -- the price per share on today's share basis, the basis of w.shares (D82)
+                           m.close_eur * m.share_basis_factor AS close_eur
                     FROM w JOIN prices_monthly m ON m.company_id = w.company_id
                          AND m.price_date BETWEEN w.fiscal_year_end - {PRICE_DAYS} AND w.fiscal_year_end + {PRICE_DAYS}
                     QUALIFY row_number() OVER (PARTITION BY w.company_id, w.fiscal_year
@@ -337,8 +354,24 @@ def alias_rows(companies: pd.DataFrame, filed: pd.DataFrame, canon: dict, review
     return a[a.alias.str.strip() != ""].drop_duplicates()
 
 
+def _missing_by_company(con: duckdb.DuckDBPyConnection, missing: Path) -> pd.DataFrame | None:
+    """reference/missing_splits.csv (by Yahoo ticker) as rows per company."""
+    if not missing.exists():
+        return None
+    m = pd.read_csv(missing, dtype=str)
+    if m.empty:
+        return None
+    tick = con.execute("SELECT company_id, yf_ticker FROM src.companies WHERE yf_ticker IS NOT NULL").df()
+    out = m.merge(tick, on="yf_ticker")
+    lost = set(m.yf_ticker) - set(out.yf_ticker)
+    if lost:
+        log.warning("missing_splits: no company with ticker %s", sorted(lost))
+    return out[["company_id", "date", "ratio"]]
+
+
 def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross_listings: Path = CROSS_LISTINGS,
-          aliases: Path = ALIASES, links: Path = LINKS, yahoo: Path = YAHOO) -> dict:
+          aliases: Path = ALIASES, links: Path = LINKS, yahoo: Path = YAHOO, split_kinds: Path = SPLIT_KINDS,
+          missing_splits: Path = paths.MISSING_SPLITS) -> dict:
     tmp = out.with_suffix(".building.duckdb")
     tmp.unlink(missing_ok=True)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -380,8 +413,15 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
             SELECT company_id, fy_end FROM p
             QUALIFY row_number() OVER (PARTITION BY company_id, fiscal_year ORDER BY has_income DESC, fy_end DESC) > 1""")
         con.execute("DELETE FROM f WHERE EXISTS (SELECT 1 FROM drop_ends d WHERE d.company_id = f.company_id AND d.fy_end = f.fy_end)")
-        con.execute("""CREATE TABLE splits AS SELECT DISTINCT company_id, date::DATE AS date, split_ratio AS ratio
-                       FROM src.prices_daily WHERE split_ratio > 0 AND split_ratio <> 1""")
+        yahoo_events = con.execute("""SELECT DISTINCT company_id, date::DATE AS date, split_ratio AS ratio
+                                      FROM src.prices_daily WHERE split_ratio > 0 AND split_ratio <> 1""").df()
+        sp = classify(yahoo_events, pd.read_csv(split_kinds, dtype=str) if split_kinds.exists() else None,
+                      _missing_by_company(con, missing_splits))
+        log.info("splits: %s", sp.groupby(["kind", "basis"]).size().to_dict())
+        con.register("sp", sp)
+        con.execute("""CREATE TABLE splits AS SELECT company_id, date::DATE AS date, ratio, share_ratio, kind, basis
+                       FROM sp ORDER BY company_id, date""")
+        con.unregister("sp")
         g = RATE_GAP_DAYS
         # flows and per-share figures: the average over the fiscal year, only when rates cover the whole year
         con.execute(f"""CREATE TEMP TABLE avg_rate AS
@@ -412,7 +452,7 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
                         ELSE 'no_rate' END AS eur_rate_basis,
                    f.restated, f.derived, f.filing_id, f.filed, f.concept, f.correction,
                    CASE WHEN f.unit_kind IN ('shares', 'currency_per_share')
-                        THEN coalesce((SELECT product(s.ratio) FROM splits s WHERE s.company_id = f.company_id
+                        THEN coalesce((SELECT product(s.share_ratio) FROM splits s WHERE s.company_id = f.company_id
                                        AND s.date > f.filed), 1.0)
                         ELSE 1.0 END AS split_factor
             FROM f
@@ -464,15 +504,16 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
                        FROM src.prices_daily p JOIN src.companies c USING (company_id)
                        WHERE p.quality_flag = '' AND c.link_basis <> 'unconfirmed' AND p.close IS NOT NULL),
                  last AS (SELECT * FROM u
-                          QUALIFY row_number() OVER (PARTITION BY company_id, date_trunc('month', date) ORDER BY date DESC) = 1),
-                 splits AS (SELECT company_id, date::DATE AS date, split_ratio FROM src.prices_daily
-                            WHERE split_ratio > 0 AND split_ratio <> 1)
+                          QUALIFY row_number() OVER (PARTITION BY company_id, date_trunc('month', date) ORDER BY date DESC) = 1)
             SELECT l.company_id, l.yf_ticker AS ticker, date_trunc('month', l.date)::DATE AS month, l.date AS price_date,
                    l.close, l.currency,
                    CASE WHEN l.currency = 'EUR' THEN l.close
                         WHEN r.date >= l.date - 10 THEN l.close / r.per_eur END AS close_eur,
-                   coalesce((SELECT product(s.split_ratio) FROM splits s
-                             WHERE s.company_id = l.company_id AND s.date > l.date), 1.0) AS split_factor
+                   coalesce((SELECT product(s.ratio) FROM splits s
+                             WHERE s.company_id = l.company_id AND s.date > l.date), 1.0) AS split_factor,
+                   coalesce((SELECT product(CASE WHEN s.kind = 'unit' THEN 1.0 ELSE s.ratio / s.share_ratio END)
+                             FROM splits s WHERE s.company_id = l.company_id AND s.date > l.date), 1.0)
+                     AS share_basis_factor
             FROM last l ASOF LEFT JOIN r ON r.currency = l.currency AND r.date <= l.date""")
         con.execute("CREATE TABLE fx_rates AS SELECT date::DATE AS date, currency, per_eur FROM src.fx_rates")
         con.execute("""CREATE TABLE filings AS SELECT company_id, source, filing_id, form, period_end::DATE AS period_end,

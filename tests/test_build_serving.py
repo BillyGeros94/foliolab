@@ -263,9 +263,9 @@ def test_company_years_ratios_and_market_measures():
     con.executemany("INSERT INTO figures VALUES (?,?,?,?,?,?,?,?)", rows)
     con.execute("CREATE TABLE companies (company_id VARCHAR, listed_shares DOUBLE)")
     con.executemany("INSERT INTO companies VALUES (?, ?)", [("A", 100.0), ("ADR", 100.0), ("X", 100.0)])  # ADR: 4 per listed
-    con.execute("""CREATE TABLE prices_monthly (company_id VARCHAR, month DATE, price_date DATE, close_eur DOUBLE)""")
-    con.executemany("INSERT INTO prices_monthly VALUES (?,?,?,?)",
-                    [(c, date(2024, 12, 1), date(2024, 12, 30), 16.0) for c in ("A", "ADR", "X")])
+    con.execute("""CREATE TABLE prices_monthly (company_id VARCHAR, month DATE, price_date DATE, close_eur DOUBLE, split_factor DOUBLE, share_basis_factor DOUBLE)""")
+    con.executemany("INSERT INTO prices_monthly VALUES (?,?,?,?,?,?)",     # the 4:1 split since: in price and shares
+                    [(c, date(2024, 12, 1), date(2024, 12, 30), 16.0, 4.0, 1.0) for c in ("A", "ADR", "X")])
     con.execute("CREATE TABLE fx_rates (date DATE, currency VARCHAR, per_eur DOUBLE)")
     con.execute("INSERT INTO fx_rates VALUES ('2024-12-30', 'USD', 1.25)")
     bs.build_company_years(con)
@@ -298,8 +298,8 @@ def test_market_measures_need_a_stable_share_count():
                  ("D", y, end, "dividends_paid", 1.0, "EUR", 1.0, 1.0), ("D", y, end, "shares_weighted_basic", sh, None, None, 1.0)]
     con.executemany("INSERT INTO figures VALUES (?,?,?,?,?,?,?,?)", rows)
     con.execute("CREATE TABLE companies AS SELECT 'D' AS company_id, 1000.0 AS listed_shares")
-    con.execute("CREATE TABLE prices_monthly (company_id VARCHAR, month DATE, price_date DATE, close_eur DOUBLE)")
-    con.executemany("INSERT INTO prices_monthly VALUES ('D', ?, ?, 1.0)",
+    con.execute("CREATE TABLE prices_monthly (company_id VARCHAR, month DATE, price_date DATE, close_eur DOUBLE, split_factor DOUBLE, share_basis_factor DOUBLE)")
+    con.executemany("INSERT INTO prices_monthly VALUES ('D', ?, ?, 1.0, 1.0, 1.0)",
                     [(date(y, 12, 1), date(y, 12, 31)) for y in (2023, 2024, 2025)])
     con.execute("CREATE TABLE fx_rates (date DATE, currency VARCHAR, per_eur DOUBLE)")
     bs.build_company_years(con)
@@ -323,13 +323,48 @@ def test_shares_from_net_income_and_eps_when_not_reported():
         ("E", 2024, end, "eps_basic", 8.0, "EUR", 8.0, 4.0),          # 8.0 before a later 4:1 split = 2.0 today
         ("L", 2024, end, "net_income", -50.0, "EUR", -50.0, 1.0), ("L", 2024, end, "eps_basic", 0.5, "EUR", 0.5, 1.0)])
     con.execute("CREATE TABLE companies AS SELECT * FROM (VALUES ('E', 100.0), ('L', 100.0)) t(company_id, listed_shares)")
-    con.execute("CREATE TABLE prices_monthly (company_id VARCHAR, month DATE, price_date DATE, close_eur DOUBLE)")
-    con.execute("INSERT INTO prices_monthly VALUES ('E', '2024-12-01', '2024-12-31', 30.0)")
+    con.execute("CREATE TABLE prices_monthly (company_id VARCHAR, month DATE, price_date DATE, close_eur DOUBLE, split_factor DOUBLE, share_basis_factor DOUBLE)")
+    con.execute("INSERT INTO prices_monthly VALUES ('E', '2024-12-01', '2024-12-31', 30.0, 4.0, 1.0)")
     con.execute("CREATE TABLE fx_rates (date DATE, currency VARCHAR, per_eur DOUBLE)")
     bs.build_company_years(con)
     e = con.execute("SELECT shares, shares_source, market_value, pe FROM company_years WHERE company_id = 'E'").fetchone()
     assert e == (100.0, "net income / EPS", 3000.0, 15.0)            # 200 / 2.0 = 100 shares; P/E = 30 / 2.0
     assert con.execute("SELECT shares FROM company_years WHERE company_id = 'L'").fetchone() == (None,)   # signs disagree
+
+
+def test_market_value_with_a_spin_off_a_split_yahoo_misses_and_an_ads_ratio_change():
+    """D82: a spin-off adjusts Yahoo's close but not the shares; a split Yahoo misses changes the shares but not
+    its close; an ADS ratio change changes the listing's unit only. Market value = the price per share then x the
+    shares then, in all three."""
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE metrics AS SELECT * FROM (VALUES ('net_income', 'Net income', 'flow', 'currency'),
+        ('total_equity', 'Total equity', 'stock', 'currency'), ('revenue', 'Revenue', 'flow', 'currency'),
+        ('dividends_paid', 'Dividends paid', 'flow', 'currency'), ('shares_weighted_basic', 'Shares', 'flow', 'shares'))
+        t(metric, label, kind, unit_kind)""")
+    con.execute("""CREATE TABLE figures (company_id VARCHAR, fiscal_year INT, fiscal_year_end DATE, metric VARCHAR,
+                   value DOUBLE, currency VARCHAR, value_eur DOUBLE, split_factor DOUBLE)""")
+    end = date(2012, 12, 31)
+    rows = []
+    # S: 1,000 shares, a later spin-off Yahoo records as 2.0: shares unchanged (factor 1), close halved
+    # M: 1,000 shares, a later 1-for-20 Yahoo misses: shares x0.05 on today's basis, close as quoted
+    # U: 1,000 shares, a later ADS ratio change (1 ADS = 5 shares -> 1): Yahoo's close is per share already
+    for cid, sf in (("S", 1.0), ("M", 0.05), ("U", 1.0)):
+        rows += [(cid, 2012, end, "net_income", 100.0, "EUR", 100.0, 1.0), (cid, 2012, end, "total_equity", 1000.0, "EUR", 1000.0, 1.0),
+                 (cid, 2012, end, "shares_weighted_basic", 1000.0, None, None, sf)]
+    con.executemany("INSERT INTO figures VALUES (?,?,?,?,?,?,?,?)", rows)
+    con.execute("CREATE TABLE companies AS SELECT * FROM (VALUES ('S', 1000.0), ('M', 50.0), ('U', 1000.0)) t(company_id, listed_shares)")
+    con.execute("""CREATE TABLE prices_monthly (company_id VARCHAR, month DATE, price_date DATE, close_eur DOUBLE,
+                   split_factor DOUBLE, share_basis_factor DOUBLE)""")
+    con.executemany("INSERT INTO prices_monthly VALUES (?, '2012-12-01', '2012-12-31', ?, ?, ?)",
+                    [("S", 1.0, 2.0, 2.0),        # quoted 2.0: Yahoo's close is halved for the spin-off
+                     ("M", 2.0, 1.0, 20.0),       # quoted 2.0: Yahoo never adjusted it; 50 shares today = 1,000 then
+                     ("U", 2.0, 5.0, 1.0)])       # quoted 10.0 per ADS of 5 shares = 2.0 per share
+    con.execute("CREATE TABLE fx_rates (date DATE, currency VARCHAR, per_eur DOUBLE)")
+    bs.build_company_years(con)
+    got = dict(con.execute("SELECT company_id, market_value FROM company_years").fetchall())
+    assert got == pytest.approx({"S": 2000.0, "M": 2000.0, "U": 2000.0})     # 2.0 a share x 1,000 shares then
+    pe = dict(con.execute("SELECT company_id, pe FROM company_years").fetchall())
+    assert pe == pytest.approx({"S": 20.0, "M": 20.0, "U": 20.0})
 
 
 def test_a_locked_database_leaves_no_temporary_file(serving, tmp_path, monkeypatch):
