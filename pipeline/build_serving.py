@@ -94,7 +94,10 @@ DOCS = {
         "market_value_date": "The day of that price.",
         "listed_shares": "Shares the main listing stands for, all share classes (Yahoo, latest). Against the reported "
                          "share count it shows whether price x shares is a market value: an ADR can stand for "
-                         "several shares (Ryanair 2, Addex 120), so valuations are shown only where the two agree."}),
+                         "several shares (Ryanair 2, Addex 120), so valuations are shown only where the two agree.",
+        "per_share_withheld": "True when the company's EPS and share counts are left out: repeated reverse splits "
+                              "left figures that cannot be put on one share basis (D83). Its statements are "
+                              "complete."}),
     "aliases": ("Every name a company can be asked by: English and legal names, Yahoo's names, tickers, reviewed "
                 "brand and former names (Inditex, Mytilineos); for matching a question to companies.", {
         "company_id": "The canonical company ID (see companies.canonical_id).",
@@ -133,7 +136,10 @@ DOCS = {
                         "counts; spin-offs are not splits): share counts x split_factor and EPS / split_factor are on "
                         "today's share basis, comparable over years (Nvidia's 2023 EPS 1.76 was reported before its "
                         "10:1 split of 2024: 0.176 on today's basis). Prices on this basis: prices_monthly.close x "
-                        "share_basis_factor (Yahoo's close is also adjusted for spin-offs)."}),
+                        "share_basis_factor (Yahoo's close is also adjusted for spin-offs).",
+        "split_basis": "For EPS and share counts: 'filed' (split_factor counts the splits after the report was "
+                       "filed) or 'year end' (after the fiscal year end: a split between the two, and the figure fits "
+                       "the company's other years only on the basis before it, D83). Empty for other metrics."}),
     "splits": ("Share splits, reverse splits and Yahoo's other price adjustments (spin-offs, ADS ratio changes), "
                "each with what it did to the price and to the number of shares (D82).", {
         "company_id": "The company (see companies).",
@@ -223,6 +229,16 @@ def build_company_years(con: duckdb.DuckDBPyConnection) -> None:
     con.execute("UPDATE w SET shares_source = 'reported' WHERE shares > 0")
     con.execute("""UPDATE w SET shares = r_net_income / eps_basic, shares_source = 'net income / EPS'
                    WHERE shares IS NULL AND eps_basic <> 0 AND r_net_income / eps_basic > 0""")
+    # a derived count off both neighbours that agree with each other is the EPS's doing, not the shares' (a small EPS
+    # rounded to two decimals, EPS after hybrid coupons: Engie 2022 216m / 0.06 = 3.6bn against 2.5bn): not shown
+    con.execute(f"""UPDATE w SET shares = NULL, shares_source = NULL FROM (
+        SELECT company_id, fiscal_year FROM (
+            SELECT company_id, fiscal_year, shares, shares_source,
+                   lag(shares) OVER s AS prev, lead(shares) OVER s AS next
+            FROM w WHERE shares > 0 WINDOW s AS (PARTITION BY company_id ORDER BY fiscal_year))
+        WHERE shares_source = 'net income / EPS' AND next / prev BETWEEN 0.9 AND 1.11
+          AND abs(ln(shares / prev)) > ln({SHARES_STABLE[1]})) x
+        WHERE w.company_id = x.company_id AND w.fiscal_year = x.fiscal_year""")
     # whose share count is a market value's: the latest shares against the listing's
     con.execute(f"""CREATE TEMP TABLE shares_ok AS
         SELECT c.company_id FROM companies c
@@ -287,6 +303,83 @@ def build_company_years(con: duckdb.DuckDBPyConnection) -> None:
         WHERE c.listed_shares > 0) x
         WHERE companies.company_id = x.company_id""")
     assert set(MARKET) == {"market_value", "pe", "pb", "ps", "dividend_yield"}
+
+
+PER_SHARE = ("eps_basic", "eps_diluted", "shares_weighted_basic")
+BASIS_FIT = 1.5     # a reading fits the company's other years within this factor; the other must be off by more
+
+
+def resolve_share_basis(con: duckdb.DuckDBPyConnection) -> None:
+    """The share basis of a per-share figure when a split falls between its fiscal year end and its filed date (D83).
+    The filed date cannot say then: ESEF's is the day filings.xbrl.org added the report, often months or years
+    after the accounts were authorised (Novo Nordisk's 2020 EPS 18.05, 'filed' 2023-11-15, is on the basis before its
+    2:1 split of 2023), and a later report can repeat a comparative unrestated (Aena's 2024 EPS in its FY2025
+    report). Two readings: splits after the filed date (the rule) or after the year end. The year end is taken only
+    when its implied share count (shares, or net income / EPS) fits the company's unambiguous years within 1-3
+    years by BASIS_FIT and the rule's does not; every per-share figure of that report and year then follows."""
+    con.execute("ALTER TABLE figures ADD COLUMN split_basis VARCHAR")
+    con.execute(f"UPDATE figures SET split_basis = 'filed' WHERE metric IN {PER_SHARE}")
+    con.execute(f"""CREATE TEMP TABLE basis AS
+        WITH ps AS (SELECT f.company_id, f.fiscal_year, f.metric, f.value, f.filing_id, f.split_factor AS k_filed,
+                           coalesce((SELECT product(s.share_ratio) FROM splits s WHERE s.company_id = f.company_id
+                                     AND s.date > f.fiscal_year_end), 1.0) AS k_end
+                    FROM figures f WHERE f.metric IN {PER_SHARE} AND f.value <> 0),
+             ni AS (SELECT company_id, fiscal_year, value AS ni FROM figures WHERE metric = 'net_income'),
+             sh AS (SELECT ps.*, abs(k_end / k_filed - 1) > 1e-9 AS ambiguous,
+                           CASE WHEN metric = 'shares_weighted_basic' THEN value * k_filed ELSE ni * k_filed / value END AS sh_filed,
+                           CASE WHEN metric = 'shares_weighted_basic' THEN value * k_end ELSE ni * k_end / value END AS sh_end
+                    FROM ps LEFT JOIN ni USING (company_id, fiscal_year)),
+             ref AS (SELECT company_id, fiscal_year, median(sh_filed) AS ref FROM sh
+                     WHERE NOT ambiguous AND sh_filed > 0 GROUP BY 1, 2),
+             near AS (SELECT a.company_id, a.fiscal_year, a.metric, a.filing_id, a.k_end, a.sh_filed, a.sh_end,
+                             median(r.ref) AS ref
+                      FROM sh a JOIN ref r ON r.company_id = a.company_id AND abs(r.fiscal_year - a.fiscal_year) BETWEEN 1 AND 3
+                      WHERE a.ambiguous GROUP BY ALL)
+        SELECT DISTINCT company_id, fiscal_year, filing_id FROM near
+        WHERE sh_filed > 0 AND sh_end > 0 AND ref > 0
+          AND abs(ln(sh_end / ref)) <= ln({BASIS_FIT})
+          AND abs(ln(sh_filed / ref)) - abs(ln(sh_end / ref)) >= ln({BASIS_FIT})""")
+    con.execute(f"""UPDATE figures SET split_basis = 'year end',
+                       split_factor = coalesce((SELECT product(s.share_ratio) FROM splits s
+                                                WHERE s.company_id = figures.company_id
+                                                  AND s.date > figures.fiscal_year_end), 1.0)
+                    FROM basis b
+                    WHERE figures.company_id = b.company_id AND figures.fiscal_year = b.fiscal_year
+                      AND figures.filing_id = b.filing_id AND figures.metric IN {PER_SHARE}""")
+    n = con.execute("SELECT count(*), count(DISTINCT company_id) FROM figures WHERE split_basis = 'year end'").fetchone()
+    log.info("share basis from the year end, not the filed date: %d figures of %d companies", *n)
+
+
+WITHHOLD_SPREAD = 100    # a share count on today's basis that spans more than this cannot be one basis
+WITHHOLD_OFF = 3         # reported shares against net income / EPS of the same year
+
+
+def withhold_per_share(con: duckdb.DuckDBPyConnection) -> None:
+    """EPS and share counts left out for companies whose per-share figures cannot be put on one basis (D83): two
+    or more reverse splits within our years and either a share count on today's basis spanning more than
+    WITHHOLD_SPREAD times or a year whose reported shares and net income / EPS differ by more than WITHHOLD_OFF times
+    (Top Ships, 12 reverse splits; Biodexa, 9). Their statements stay; the full database keeps the per-share
+    figures as filed. Recorded in companies.per_share_withheld."""
+    con.execute(f"""CREATE TEMP TABLE per_share_withheld AS
+        WITH first AS (SELECT company_id, min(filed) AS f0 FROM figures WHERE metric IN {PER_SHARE} GROUP BY 1),
+             rs AS (SELECT s.company_id FROM splits s JOIN first USING (company_id)
+                    WHERE s.kind = 'split' AND s.share_ratio < 1 AND s.date > first.f0 GROUP BY 1 HAVING count(*) >= 2),
+             y AS (SELECT company_id, fiscal_year,
+                          max(value * split_factor) FILTER (WHERE metric = 'shares_weighted_basic') AS rep,
+                          max(value) FILTER (WHERE metric = 'net_income')
+                            / max(value / split_factor) FILTER (WHERE metric = 'eps_basic') AS impl
+                   FROM figures GROUP BY 1, 2),
+             t AS (SELECT company_id, coalesce(rep, CASE WHEN impl > 0 THEN impl END) AS sh, rep, impl FROM y),
+             m AS (SELECT company_id, max(sh) / min(sh) AS spread,
+                          count(*) FILTER (WHERE rep > 0 AND impl > 0 AND abs(ln(rep / impl)) > ln({WITHHOLD_OFF})) AS off
+                   FROM t WHERE sh > 0 GROUP BY 1)
+        SELECT company_id FROM rs JOIN m USING (company_id) WHERE m.spread > {WITHHOLD_SPREAD} OR m.off >= 1""")
+    n = con.execute(f"""SELECT count(*) FROM figures WHERE metric IN {PER_SHARE}
+                        AND company_id IN (SELECT company_id FROM per_share_withheld)""").fetchone()[0]
+    con.execute(f"""DELETE FROM figures WHERE metric IN {PER_SHARE}
+                    AND company_id IN (SELECT company_id FROM per_share_withheld)""")
+    log.info("per-share figures withheld: %d companies, %d figures",
+             con.execute("SELECT count(*) FROM per_share_withheld").fetchone()[0], n)
 
 
 def _q(s: str) -> str:
@@ -458,6 +551,8 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
             FROM f
             LEFT JOIN avg_rate a ON f.kind = 'flow' AND a.currency = f.currency AND a.fy_start = f.fy_start AND a.fy_end = f.fy_end
             LEFT JOIN end_rate e ON f.kind = 'stock' AND e.currency = f.currency AND e.fy_end = f.fy_end""")
+        resolve_share_basis(con)
+        withhold_per_share(con)
         con.execute("""CREATE TABLE companies AS
             WITH cov AS (SELECT b.company_id, y.first_year, y.last_year, b.is_bank
                          FROM (SELECT company_id, bool_or(is_bank) AS is_bank FROM src.financials GROUP BY 1) b
@@ -492,6 +587,8 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
         con.register("ls", ls)
         con.execute("ALTER TABLE companies ADD COLUMN listed_shares DOUBLE")
         con.execute("UPDATE companies SET listed_shares = ls.listed_shares FROM ls WHERE companies.company_id = ls.company_id")
+        con.execute("ALTER TABLE companies ADD COLUMN per_share_withheld BOOLEAN")
+        con.execute("UPDATE companies SET per_share_withheld = company_id IN (SELECT company_id FROM per_share_withheld)")
         con.unregister("ls")
         filed = con.execute("SELECT company_id, name_as_filed FROM src.company_identifiers").df()
         al = alias_rows(comp, filed, canon, pd.read_csv(aliases, dtype=str) if aliases.exists() else None, yahoo)

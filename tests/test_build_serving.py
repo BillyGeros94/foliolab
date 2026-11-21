@@ -379,3 +379,82 @@ def test_a_locked_database_leaves_no_temporary_file(serving, tmp_path, monkeypat
     with pytest.raises(PermissionError):
         bs.build(src, out, tmp_path / "metrics.csv", **_no_reference(tmp_path))
     assert not out.with_suffix(".building.duckdb").exists() and not (tmp_path / "locked.building.duckdb").exists()
+
+
+def test_share_basis_from_the_year_end_only_when_the_figures_say_so():
+    """D83: a split between the year end and the filed date. N (Novo-like): the report was 'filed' (uploaded) after
+    the 2:1 split, its EPS is on the old basis: the year end fits. U (a US 10-K): restated before filing, the filed
+    date fits. T: a 3:2 split, too close to tell: the rule stands."""
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE splits (company_id VARCHAR, date DATE, ratio DOUBLE, share_ratio DOUBLE,
+                   kind VARCHAR, basis VARCHAR)""")
+    con.executemany("INSERT INTO splits VALUES (?, ?, ?, ?, 'split', 'rule')",
+                    [("N", date(2021, 2, 1), 2.0, 2.0), ("U", date(2021, 2, 1), 2.0, 2.0), ("T", date(2021, 2, 1), 1.5, 1.5)])
+    con.execute("""CREATE TABLE figures (company_id VARCHAR, fiscal_year INT, fiscal_year_end DATE, metric VARCHAR,
+                   value DOUBLE, filing_id VARCHAR, filed DATE, split_factor DOUBLE)""")
+    rows = []
+    for cid, ni, eps2020, filed2020 in (("N", 1000.0, 10.0, date(2023, 11, 15)),    # 100 old shares = 200 today
+                                         ("U", 1000.0, 5.0, date(2021, 2, 20)),      # 10-K restated: 200 today
+                                         ("T", 1000.0, 10.0, date(2021, 2, 20))):    # 100 or 150: too close to 120
+        later = 200.0 if cid != "T" else 120.0
+        for y, e, filed, k in ((2020, eps2020, filed2020, 1.0 if cid != "T" else 1.0),
+                               (2021, ni / later, date(2024, 3, 1), 1.0), (2022, ni / later, date(2024, 3, 1), 1.0)):
+            end = date(y, 12, 31)
+            rows += [(cid, y, end, "net_income", ni, f"{cid}{y}", filed, 1.0),
+                     (cid, y, end, "eps_basic", e, f"{cid}{y}", filed, k),
+                     (cid, y, end, "eps_diluted", e, f"{cid}{y}", filed, k)]
+    con.executemany("INSERT INTO figures VALUES (?,?,?,?,?,?,?,?)", rows)
+    bs.resolve_share_basis(con)
+    got = {(c, m): (b, k) for c, m, b, k in con.execute(
+        "SELECT company_id, metric, split_basis, split_factor FROM figures WHERE fiscal_year = 2020 AND metric <> 'net_income'").fetchall()}
+    assert got[("N", "eps_basic")] == ("year end", 2.0) and got[("N", "eps_diluted")] == ("year end", 2.0)
+    assert got[("U", "eps_basic")] == ("filed", 1.0)
+    assert got[("T", "eps_basic")] == ("filed", 1.0)
+    assert con.execute("SELECT DISTINCT split_basis FROM figures WHERE metric = 'net_income'").fetchall() == [(None,)]
+
+
+def test_a_derived_share_count_that_spikes_for_one_year_is_not_shown():
+    """Point 4 of the share review (2026-11-21): 100, 360, 102 derived shares - the middle year's EPS, not its shares."""
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE metrics AS SELECT * FROM (VALUES ('net_income', 'Net income', 'flow', 'currency'),
+        ('eps_basic', 'Basic EPS', 'flow', 'currency_per_share'), ('total_equity', 'Total equity', 'stock', 'currency'),
+        ('revenue', 'Revenue', 'flow', 'currency'), ('dividends_paid', 'Dividends paid', 'flow', 'currency'))
+        t(metric, label, kind, unit_kind)""")
+    con.execute("""CREATE TABLE figures (company_id VARCHAR, fiscal_year INT, fiscal_year_end DATE, metric VARCHAR,
+                   value DOUBLE, currency VARCHAR, value_eur DOUBLE, split_factor DOUBLE)""")
+    rows = []
+    for y, ni, eps in ((2021, 300.0, 3.0), (2022, 18.0, 0.05), (2023, 306.0, 3.0)):
+        end = date(y, 12, 31)
+        rows += [("G", y, end, "net_income", ni, "EUR", ni, 1.0), ("G", y, end, "eps_basic", eps, "EUR", eps, 1.0)]
+    con.executemany("INSERT INTO figures VALUES (?,?,?,?,?,?,?,?)", rows)
+    con.execute("CREATE TABLE companies AS SELECT 'G' AS company_id, 100.0 AS listed_shares")
+    con.execute("""CREATE TABLE prices_monthly (company_id VARCHAR, month DATE, price_date DATE, close_eur DOUBLE,
+                   split_factor DOUBLE, share_basis_factor DOUBLE)""")
+    con.execute("CREATE TABLE fx_rates (date DATE, currency VARCHAR, per_eur DOUBLE)")
+    bs.build_company_years(con)
+    got = con.execute("SELECT fiscal_year, shares, shares_source FROM company_years ORDER BY 1").fetchall()
+    assert got == [(2021, 100.0, "net income / EPS"), (2022, None, None), (2023, 102.0, "net income / EPS")]
+
+
+def test_per_share_figures_withheld_when_no_basis_holds():
+    """D83: two reverse splits in our years and a share count spanning x10,000 on today's basis (a serial
+    reverse-splitter): EPS and shares go; revenue stays. One reverse split and a steady count: kept."""
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE splits (company_id VARCHAR, date DATE, ratio DOUBLE, share_ratio DOUBLE,
+                   kind VARCHAR, basis VARCHAR)""")
+    con.executemany("INSERT INTO splits VALUES (?, ?, ?, ?, 'split', 'rule')",
+                    [("R", date(2022, 6, 1), 0.1, 0.1), ("R", date(2024, 6, 1), 0.01, 0.01), ("K", date(2022, 6, 1), 0.1, 0.1)])
+    con.execute("""CREATE TABLE figures (company_id VARCHAR, fiscal_year INT, fiscal_year_end DATE, metric VARCHAR,
+                   value DOUBLE, filing_id VARCHAR, filed DATE, split_factor DOUBLE)""")
+    rows = []
+    for cid, counts in (("R", (1e6, 1e8, 1e10)), ("K", (1e7, 1.1e6, 1.2e6))):
+        for i, (y, sh) in enumerate(zip((2021, 2023, 2025), counts)):
+            filed = date(y + 1, 3, 1)
+            k = 1.0 if cid == "K" and y > 2021 else (0.1 if cid == "K" else [0.001, 0.01, 1.0][i])
+            rows += [(cid, y, date(y, 12, 31), "revenue", 50.0, f"{cid}{y}", filed, 1.0),
+                     (cid, y, date(y, 12, 31), "shares_weighted_basic", sh, f"{cid}{y}", filed, k)]
+    con.executemany("INSERT INTO figures VALUES (?,?,?,?,?,?,?,?)", rows)
+    bs.withhold_per_share(con)
+    assert con.execute("SELECT company_id FROM per_share_withheld").fetchall() == [("R",)]
+    left = dict(con.execute("SELECT company_id || ' ' || metric, count(*) FROM figures GROUP BY 1").fetchall())
+    assert left == {"R revenue": 3, "K revenue": 3, "K shares_weighted_basic": 3}
