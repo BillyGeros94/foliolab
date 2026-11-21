@@ -158,9 +158,10 @@ TEMPLATES = {
         "answers": "Which companies the data holds: a list for a group, or counts by country and sector, with the "
                    "years covered.",
         "use_when": ["Which Greek companies do you have? (a list)", "How many banks are in the data?",
-                     "Which countries have the most banks? (by: country)", "What do you cover? (by: country)"],
+                     "Which countries have the most banks? (by: country)", "What do you cover? (by: country)",
+                     "Which 3 countries have the most banks? (by: country, n: 3)"],
         "not_when": "any figure (the other templates)",
-        "params": {**GROUP, "by": ("by", False)},
+        "params": {**GROUP, "by": ("by", False), "n": ("n", False)},
         "chart": "bars of company counts (the list as a table)"},
 }
 

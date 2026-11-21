@@ -324,3 +324,39 @@ def test_words_of_direction_must_match_the_observations():
     assert direction_ok("Net margin improved overall, falling only in 2023.", both, q)
     assert direction_ok("Revenue rose every year while net margin dipped in 2023.", both, q)
     assert not direction_ok("Net margin dipped in 2022.", both, q)                                # wrong year
+
+
+def test_a_harmless_default_is_dropped_so_the_reply_stands():
+    from agent.agent import _normalise
+    assert _normalise("growth_compare", {"n": 1, "order": "desc"}) == {"n": 1}      # "highest first" is the default
+    assert _normalise("growth_compare", {"n": 1, "order": "asc"}) == {"n": 1, "order": "asc"}   # "lowest": kept, refused
+    assert _normalise("ranking", {"n": 1, "order": "desc"}) == {"n": 1, "order": "desc"}      # a real parameter there
+
+
+def test_top_1_survives_an_extra_order(con):
+    llm = FakeLLM([route("growth_compare", country="GR", metric="revenue", from_year=2022, to_year=2023, n=1,
+                         order="desc")])
+    r = Agent(con, llm, write=False).ask("Which Greek company grew revenue the most from 2022 to 2023?")
+    assert r.kind == "answer" and r.params["n"] == 1 and len(llm.sent) == 1        # no retry, the top 1 kept
+
+
+def test_rules_in_code_profits_and_growth():
+    from agent.agent import _steer
+    pbt = {"template": "metric_trend", "params": {"company": "A", "metric": "profit_before_tax"}}
+    assert _steer(pbt, "Novo Nordisk profits in danish crowns")["params"]["metric"] == "net_income"
+    assert _steer(pbt, "Novo Nordisk profit before tax")["params"]["metric"] == "profit_before_tax"
+    assert _steer(pbt, "Novo Nordisk pre-tax earnings")["params"]["metric"] == "profit_before_tax"
+    assert _steer(pbt, "Τα κέρδη της Novo Nordisk")["params"]["metric"] == "net_income"
+    assert _steer(pbt, "Τα κέρδη προ φόρων της Novo Nordisk")["params"]["metric"] == "profit_before_tax"
+    trend = {"template": "metric_trend", "params": {"company": "A", "metric": "revenue", "from_year": 2018,
+                                                     "to_year": None, "currency": "EUR"}}
+    got = _steer(trend, "Microsoft revenue growth per year since 2018")
+    assert got["template"] == "growth_compare" and got["params"] == {"companies": ["A"], "metric": "revenue",
+                                                                     "from_year": 2018, "to_year": None}
+    assert _steer(trend, "Microsoft revenue since 2018")["template"] == "metric_trend"   # amounts asked: amounts
+
+
+def test_a_growth_question_about_one_company_gets_its_growth(con):
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2021, to_year=2023)])
+    r = Agent(con, llm, write=False).ask("Alpha revenue growth per year since 2021")
+    assert r.template == "growth_compare" and list(r.answer.table.columns) == ["Fiscal year", "Reported", "Growth"]

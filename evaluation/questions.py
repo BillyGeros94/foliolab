@@ -280,10 +280,11 @@ QUESTIONS = [
     q("S01", "sql", "How many companies in the database are from Greece?", "coverage", {"country": "GR"},
       "SELECT 'count' AS key, count(*) AS value FROM companies WHERE country = 'GR' AND company_id = canonical_id",
       note="coverage since step 5b"),
-    q("S02", "sql", "Which 3 countries have the most banks in the database?", None, {},
-      """SELECT country AS key, count(*) AS value FROM companies WHERE is_bank AND company_id = canonical_id GROUP BY country
-         ORDER BY value DESC, country LIMIT 3""", ordered=True,
-      note="a count with a top 3: model-written SQL (coverage by country would answer with every country ranked)"),
+    q("S02", "sql", "Which 3 countries have the most banks in the database?", "coverage",
+      {"banks": True, "by": "country", "n": 3},
+      """SELECT k.name AS key, count(*) AS value FROM companies c JOIN countries k ON k.country = c.country
+         WHERE c.is_bank AND c.company_id = c.canonical_id GROUP BY k.name ORDER BY value DESC, k.name LIMIT 3""",
+      ordered=True, note="a count with a top 3: coverage by country with n (D78; was model-written SQL)"),
     q("S03", "sql", "Average net margin of US technology companies in 2024", "group_trend",
       {"metric": "net_margin", "stat": "average", "country": "US", "sector": "Technology", "from_year": 2024, "to_year": 2024},
       """SELECT '2024' AS key, avg(a.value / b.value) AS value FROM figures a

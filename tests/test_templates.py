@@ -242,3 +242,16 @@ def test_routing_by_the_companies_named():
     assert set().union(*(candidates(n) for n in range(7))) == set(TEMPLATES)   # every template reachable
     for name, spec in TEMPLATES.items():                                         # the catalog is complete for the router
         assert spec["answers"] and len(spec["use_when"]) >= 2 and spec["not_when"] and spec["params"], name
+
+
+def test_coverage_top_n_by_country(db):
+    a = go(db, "coverage", by="country", n=1)
+    assert a.rows == [("Greece", 3)] and len(a.table) == 1 and "most from Greece (3)." in a.text
+
+
+def test_growth_of_one_company_shows_every_year(db):
+    a = go(db, "growth_compare", companies=["A"], metric="revenue", from_year=2021, to_year=2023)
+    assert a.rows == [("A", pytest.approx(2 ** 0.5 - 1))]                      # the headline: average annual growth
+    assert list(a.table.columns) == ["Fiscal year", "Reported", "Growth"]
+    assert list(a.table["Fiscal year"]) == ["2021", "2022", "2023"] and a.table["Growth"][0] == "-"   # no base for 2021
+    assert all(g.endswith("%") for g in a.table["Growth"][1:])

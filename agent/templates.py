@@ -786,6 +786,12 @@ def growth_compare(con, vals, p, mode):
                           f"Fiscal {to}": [money(v, c) for v, c in zip(df.v_to, df.currency)],
                           kind.capitalize(): [f"{g:+.1%}" for g in df.growth]})
     chart = charts.bars(list(zip(df.name, df.growth)), title, kind.capitalize(), percent=True, mode=mode)
+    yearly = _yearly_growth(con, metric, df.iloc[0], frm, to) if named and len(p["companies"]) == 1 and yrs > 1 else None
+    if yearly is not None:          # one company over several years: each year's growth, the average in the headline
+        table = yearly
+        pts = [(y, float(g.rstrip("%")) / 100) for y, g in zip(yearly["Fiscal year"], yearly["Growth"]) if g != "-"]
+        chart = charts.bars(pts, f"{df.iloc[0]['name']}: {lab.lower()} growth by year, {frm}-{to}", "Growth",
+                            percent=True, mode=mode)
     top = df.iloc[0]
     text = f"{top['name']} grew {lab.lower()} the most, {top.growth:+.1%}" + ("" if yrs == 1 else " a year") + f" from {frm} to {to}."
     if named and len(df) > 1:
@@ -794,6 +800,23 @@ def growth_compare(con, vals, p, mode):
     return Answer("growth_compare", p | {"from_year": frm, "to_year": to, "n": n}, title, table=table, rows=list(zip(df.company_id, df.growth)),
                   chart=chart, sources=sources(con, list(zip(df.company_id, df.filing_id)) + list(zip(df.company_id, df.filing_id_b))),
                   notes=notes, sql=[sql], text=text)
+
+
+def _yearly_growth(con, metric, row, frm, to):
+    """One company's figure for every year from frm to to, and each year's growth on the year before (from a
+    positive base only; a missing year leaves a gap, never a growth over two years)."""
+    s = con.execute("""SELECT fiscal_year, value, currency FROM figures WHERE company_id = ? AND metric = ?
+                       AND fiscal_year BETWEEN ? AND ? ORDER BY fiscal_year""",
+                    [row["company_id"], metric, frm, to]).df()
+    if len(s) < 3:
+        return None
+    growth, prev = [], {}
+    for y, v in zip(s.fiscal_year, s.value):
+        b = prev.get(y - 1)
+        growth.append(f"{v / b - 1:+.1%}" if b and b > 0 and v is not None else "-")
+        prev[y] = v
+    return pd.DataFrame({"Fiscal year": s.fiscal_year.astype(str), "Reported": [money(v, c) for v, c in zip(s.value, s.currency)],
+                         "Growth": growth})
 
 
 # ---------------------------------------------------------------- 10. peer_scatter
@@ -1037,16 +1060,19 @@ def coverage(con, vals, p, mode):
         return Answer("coverage", p | {"by": by}, title, table=table, rows=[("count", total)],
                       chart=chart, notes=notes, sql=[sql], text=text)
     key = "k.name" if by == "country" else "coalesce(c.sector, 'No sector')"
+    top = p.get("n")                                     # "the 3 countries with the most banks": only those
     sql = f"""SELECT {key} AS k, count(*) AS n, min(c.first_year) AS first_year, max(c.last_year) AS last_year
-              FROM companies c JOIN countries k ON k.country = c.country WHERE {where} GROUP BY 1 ORDER BY n DESC, k"""
+              FROM companies c JOIN countries k ON k.country = c.country WHERE {where} GROUP BY 1 ORDER BY n DESC, k
+              {f'LIMIT {int(top)}' if top else ''}"""
     df = con.execute(sql).df()
-    title = f"{group[0].upper() + group[1:]} in the data by {by}: {total}"
+    title = (f"{group[0].upper() + group[1:]} in the data: the top {len(df)} {by}s of {total}" if top else
+             f"{group[0].upper() + group[1:]} in the data by {by}: {total}")
     table = pd.DataFrame({by.capitalize(): df.k, "Companies": df.n,
                           "Years": [f"{a}-{b}" for a, b in zip(df.first_year, df.last_year)]})
     chart = charts.bars(list(zip(df.k, df.n)), title, "Companies", mode=mode)
     notes = ["Coverage: listed companies filing annual reports with the SEC (US and foreign filers) or in the "
              "European ESEF format; Germany, Switzerland and others file elsewhere and are covered only through the SEC."]
-    text = f"{total} {group} in the data; most from " + ", ".join(f"{r.k} ({r.n})" for r in df.head(3).itertuples()) + "."
+    text = f"{total} {group} in the data; most from " + ", ".join(f"{r.k} ({r.n})" for r in df.head(top or 3).itertuples()) + "."
     return Answer("coverage", p | {"by": by}, title, table=table, rows=list(zip(df.k, df.n)), chart=chart, notes=notes,
                   sql=[sql], text=text)
 

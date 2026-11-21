@@ -306,7 +306,7 @@ class Agent:
             plans = route.get("plans") or [{"template": route.get("template"), "params": route["params"]}]
             done, problems, gaps = [], [], []
             for plan in plans[:MAX_PLANS]:
-                plan = {**plan, "params": _normalise(plan.get("template"), plan.get("params") or {})}
+                plan = _steer({**plan, "params": _normalise(plan.get("template"), plan.get("params") or {})}, question)
                 if self.currency and "currency" in TEMPLATES.get(plan.get("template"), {}).get("params", {}):
                     plan["params"].setdefault("currency", self.currency)     # the display currency, unless asked otherwise
                 issue = self._check(plan, allowed, cands)
@@ -426,7 +426,29 @@ def _normalise(template, params: dict) -> dict:
     if "year" in spec and "from_year" not in spec and ("to_year" in p or "from_year" in p):
         p["year"] = p.pop("to_year", None) or p.pop("from_year", None)
         p.pop("from_year", None)
+    if "order" not in spec and str(p.get("order", "")).lower() == "desc":
+        p.pop("order")      # "highest first" is what a template without an order already does; "asc" is not dropped
     return p
+
+
+# "growth", "grew", "growing" (and Greek "ανάπτυξη"): a growth rate, never the amounts
+GROWTH = re.compile(r"\b(growth|grew|grow|growing)\b|ανάπτυξ", re.I)
+# "profit", "profits", "earnings" (and Greek "κέρδη") mean net income, unless the question names another profit
+PROFIT = re.compile(r"\b(profits?|earnings)\b|κέρδ", re.I)
+OTHER_PROFIT = re.compile(r"before\s+tax|pre-?tax|operating|gross|ebit|προ\s+φόρων|λειτουργικ|μικτ", re.I)
+
+
+def _steer(plan: dict, question: str) -> dict:
+    """Rules in code, so they hold whatever the model replies: a growth question about one company gets its growth
+    (the growth template), not the amounts; "profits" are net income unless the question names another profit."""
+    template, p = plan.get("template"), dict(plan.get("params") or {})
+    if p.get("metric") == "profit_before_tax" and PROFIT.search(question) and not OTHER_PROFIT.search(question):
+        p["metric"] = "net_income"
+    if template == "metric_trend" and GROWTH.search(question) and p.get("company"):
+        template = "growth_compare"
+        p = {"companies": [p["company"]], "metric": p.get("metric"), "from_year": p.get("from_year"),
+             "to_year": p.get("to_year")}
+    return {**plan, "template": template, "params": p}
 
 
 # "the highest ROE among the 10 largest banks by assets", "equity ratio of the 5 biggest": a ranking inside a ranking

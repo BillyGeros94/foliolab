@@ -91,6 +91,7 @@ def check(r, want: dict) -> list[str]:
 
 
 def main() -> int:
+    sys.stdout.reconfigure(encoding="utf-8")   # the Greek dialogue: Windows' console encoding cannot print it
     from agent.agent import Agent
     from agent.data import connect
     from agent.llm import Groq
