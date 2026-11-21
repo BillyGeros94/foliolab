@@ -26,6 +26,8 @@ import duckdb
 from rapidfuzz import process
 from rapidfuzz.distance import OSA
 
+from agent.geography import (GREEK_COUNTRIES, GREEK_NOT_PLACES, GREEK_REGIONS, GREEK_WHOLE_WORDS, GROUP_WORDS,
+                             GROUPS, UNDEFINED)
 from pipeline.match_universe import LEGAL_FORMS
 
 COMMON = set("""
@@ -79,7 +81,12 @@ DEMONYMS = {
     "AE": ["uae", "emirates"], "NZ": ["new zealand"], "UA": ["ukraine", "ukrainian"], "BG": ["bulgaria", "bulgarian"],
     "HR": ["croatia", "croatian"], "RS": ["serbia", "serbian"],
 }
-REGIONS = {"Europe": ["europe", "european", "eu"], "North America": ["north america", "north american"], "Asia": ["asia", "asian"]}
+REGIONS = {"Europe": ["europe", "european"], "North America": ["north america", "north american"], "Asia": ["asia", "asian"]}
+GROUP_NAMES = {name: words for name, (_, _, words, _) in GROUPS.items()}
+# place phrases of two or more words: claimed before any company, so "Hong Kong" is never a company called "Hong Kong
+# ..." and "Southern European" never Southern Company; a longer company name that contains one still matches first
+GEO_PHRASES = {n for d in (DEMONYMS, REGIONS, GROUP_NAMES) for names in d.values() for n in names if " " in n} | \
+              {n for n in UNDEFINED if " " in n and not n.startswith(("anad", "anapt"))}
 SECTORS = {
     "Technology": ["tech", "technology", "software", "semiconductor", "semiconductors"],
     "Healthcare": ["healthcare", "health care", "pharma", "pharmaceutical", "pharmaceuticals", "biotech", "medical"],
@@ -101,9 +108,13 @@ action admiral appear ball capital compass conduit crescent delta everest flex f
 ideal investor kid less man moment momentum news noble note option opus orange personal pierce prim princes profile
 quest rank reach record saga sage signify sol solar text triad unite vale wise zest mosaic booking amigo apetit
 """.split())
-PLACE_KEY = {w: (kind, key) for kind, d in (("country", DEMONYMS), ("region", REGIONS), ("sector", SECTORS))
+PLACE_KEY = {w: (kind, key) for kind, d in (("country", DEMONYMS), ("region", REGIONS), ("group", GROUP_NAMES),
+                                             ("sector", SECTORS))
              for key, names in d.items() for n in names for w in n.split() if w not in COMMON or len(n.split()) == 1}
 PLACE_WORDS = set(PLACE_KEY)
+# words that are a place by themselves ("Nordic", "Greek"), not only part of one ("southern" in "Southern Europe")
+SINGLE_PLACES = {n for d in (DEMONYMS, REGIONS, GROUP_NAMES, SECTORS) for names in d.values() for n in names
+                 if " " not in n}
 
 
 GREEK = str.maketrans({"α": "a", "β": "v", "γ": "g", "δ": "d", "ε": "e", "ζ": "z", "η": "i", "θ": "th", "ι": "i",
@@ -160,12 +171,19 @@ def place_word(w: str) -> str:
     return near[0] if near and len({PLACE_KEY[p] for p in near}) == 1 else w   # "frence": france, french - both FR
 
 
+def _capitalised(word: str, question: str) -> bool:
+    """The word is written with a capital in the question (a name), not in lower case ("Copper", not "copper")."""
+    return bool(re.search(rf"(?<![A-Za-z]){re.escape(word[:1].upper() + word[1:])}(?![a-z])", question))
+
+
 @dataclass
 class Resolution:
     companies: list = field(default_factory=list)      # canonical IDs, in the order the question names them
     ambiguous: list = field(default_factory=list)      # [{"text": ..., "candidates": [(id, name), ...]}]
     countries: list = field(default_factory=list)
     regions: list = field(default_factory=list)
+    groups: list = field(default_factory=list)         # groups of countries: "Nordic", "Eurozone" (agent.geography)
+    undefined: list = field(default_factory=list)      # "emerging markets": the agent asks which countries are meant
     sectors: list = field(default_factory=list)
     banks: bool = False
     how: dict = field(default_factory=dict)            # company ID -> 'exact', 'typo', 'prefix', 'ticker'
@@ -232,7 +250,8 @@ class Resolver:
         raw_used = set()
         ticker_found = []
         for tok in re.findall(r"\b[A-Z][A-Z0-9\-]*(?:\.[A-Z]{1,3})?\b", question):
-            if tok in TICKER_STOP or len(tok) < 2 or tok not in self.tickers or tok.lower() in self.exact:
+            if tok in TICKER_STOP or len(tok) < 2 or tok not in self.tickers or tok.lower() in self.exact \
+                    or tok.lower() in GROUP_WORDS:                 # "DACH", "G7": groups of countries, not tickers
                 continue
             ids = self.tickers[tok]
             if len(ids) == 1:
@@ -243,12 +262,20 @@ class Resolver:
         words = norm(question, legal=False).split()
         used = [w in raw_used for w in words]
         found = [(-1, cid) for _, cid in sorted(ticker_found)]   # (position, company ID): the order they are named
+        claimed = []                                             # place phrases of two or more words
         # companies: the longest spans first, each word used once
         for size in range(min(6, len(words)), 0, -1):
             for i in range(0, len(words) - size + 1):
                 if any(used[i:i + size]):
                     continue
                 span_words = words[i:i + size]
+                if size >= 2 and " ".join(span_words) in GEO_PHRASES:
+                    claimed.append(" ".join(span_words))
+                    for j in range(i, i + size):
+                        used[j] = True
+                    continue
+                if size == 1 and span_words[0] in GROUP_WORDS:
+                    continue                              # "Nordic", "Baltic": a group; "Nordic Semiconductor" a company
                 if all(w in COMMON for w in span_words):
                     if size < 3 or not (self.exact.get(" ".join(span_words))):
                         continue                          # only a full name: "National Bank of Greece"
@@ -260,6 +287,10 @@ class Resolver:
                 kind, ids = self.match(" ".join(span_words))
                 if not ids:
                     continue
+                if size == 1 and kind == "exact" and i + 1 < len(words) and not used[i + 1] and \
+                        words[i + 1] not in COMMON and words[i + 1] not in PLACE_WORDS and \
+                        not words[i + 1].isdigit() and _capitalised(words[i + 1], question):
+                    continue                              # "Southern Copper" is not Southern Company
                 one_word_prefix = kind == "prefix" and size == 1
                 if one_word_prefix and (span_words[0] in PLACE_WORDS or not re.search(
                         rf"(?<![A-Za-z]){span_words[0][0].upper()}{re.escape(span_words[0][1:])}", question)):
@@ -277,18 +308,21 @@ class Resolver:
             if cid not in r.companies:
                 r.companies.append(cid)
         # countries, regions, sectors, banks: only from words no company name used
-        text = " " + " ".join(place_word(w) for w, u in zip(words, used) if not u) + " "
+        text = " " + " ".join(place_word(w) for w, u in zip(words, used) if not u) + " " + " ".join(claimed) + " "
+        text = self._groups(text, r)                      # groups first: "Southern Europe" is not all of Europe
+        text = self._greek(text, r)
         for code, names in DEMONYMS.items():
             if any(f" {n} " in text for n in names) and code not in r.countries:
                 r.countries.append(code)
         if re.search(r"(?<![A-Za-z])U\.?S\.?(?![A-Za-z])", question) and "US" not in r.countries:
             r.countries.append("US")
-        r.regions = [k for k, names in REGIONS.items() if any(f" {n} " in text for n in names)]
+        r.regions += [k for k, names in REGIONS.items() if any(f" {n} " in text for n in names) and k not in r.regions]
         r.sectors = [k for k, names in SECTORS.items() if any(f" {n} " in text for n in names)]
         r.banks = any(f" {n} " in text for n in BANK_WORDS)
         # names nothing matched ("Siemens", "Samsung Electronics"): the agent says they are not in the data
-        unused = set(text.split())
-        free = unused - COMMON - PLACE_WORDS
+        unused = set(text.split()) | {w for g in r.groups for w in " ".join(GROUP_NAMES[g]).split()}
+        free = unused - COMMON - SINGLE_PLACES             # "Southern Copper" is reported whole, not as "Copper"
+        free -= {w for phrase in claimed for w in phrase.split()}    # "Hong Kong", "Western European": places
         asked = re.sub(r"(?<![A-Za-z])U\.?S\.?(?![A-Za-z])", " ", question)
         for run in re.findall(r"[A-Z][\w&.\-]*(?:\s+[A-Z][\w&.\-]*)*", asked):
             toks = run.split()
@@ -300,3 +334,54 @@ class Resolver:
                 if name not in r.unknown:
                     r.unknown.append(name)
         return r
+
+    @staticmethod
+    def _groups(text: str, r: Resolution) -> str:
+        """Groups of countries and the undefined ones, longest words first; their words are then taken out, so
+        "Southern European" is Southern Europe, not Europe as well, and "euro area" is not a currency."""
+        for phrase, name in sorted(UNDEFINED.items(), key=lambda kv: -len(kv[0])):
+            if f" {phrase} " in text:
+                if name not in r.undefined:
+                    r.undefined.append(name)
+                text = text.replace(f" {phrase} ", " ")
+        for name, words in sorted(GROUP_NAMES.items(), key=lambda kv: -max(len(w) for w in kv[1])):
+            for w in sorted(words, key=len, reverse=True):
+                if f" {w} " in text:
+                    if name not in r.groups:
+                        r.groups.append(name)
+                    text = text.replace(f" {w} ", " ")
+        return text
+
+    @staticmethod
+    def _greek(text: str, r: Resolution) -> str:
+        """Greek place words after transliteration, by the start of the word (Greek case endings vary): groups
+        ("σκανδιναβικές", "Δυτική Ευρώπη"), countries ("γερμανικές", "ΗΠΑ") and continents ("ευρωπαϊκές")."""
+        def starts(start: str) -> str:
+            *head, last = start.split()
+            return r"(?<= )" + "".join(re.escape(h) + r"\w* " for h in head) + re.escape(last) + r"\w*(?= )"
+
+        for name, (_, _, _, greek) in GROUPS.items():
+            for g in sorted(greek, key=len, reverse=True):
+                m = re.search(starts(g), text)
+                if m:
+                    if name not in r.groups:
+                        r.groups.append(name)
+                    text = text[:m.start()] + text[m.end():]
+        for w in text.split():
+            if w in GREEK_WHOLE_WORDS and GREEK_WHOLE_WORDS[w] not in r.countries:
+                r.countries.append(GREEK_WHOLE_WORDS[w])
+        for start, region in GREEK_REGIONS:
+            if " " in start and re.search(starts(start), text):
+                if region not in r.regions:
+                    r.regions.append(region)
+                text = re.sub(starts(start), "", text)
+        for w in text.split():
+            if w.startswith(GREEK_NOT_PLACES):
+                continue
+            code = next((c for s, c in GREEK_COUNTRIES if w.startswith(s)), None)
+            if code and code not in r.countries:
+                r.countries.append(code)
+            region = next((g for s, g in GREEK_REGIONS if " " not in s and w.startswith(s)), None)
+            if region and not code and region not in r.regions:
+                r.regions.append(region)
+        return text

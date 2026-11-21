@@ -20,6 +20,7 @@ import duckdb
 import pandas as pd
 
 from agent import charts
+from agent.geography import GROUP_LABEL, GROUP_MEMBERS
 from agent.catalog import TEMPLATES, Values, validate
 from agent.data import has_daily
 from pipeline.measures import MARKET, PRICE_DAYS, RATIOS
@@ -52,6 +53,13 @@ class Answer:
 def run(con: duckdb.DuckDBPyConnection, vals: Values, template: str, params: dict, mode: str = "light") -> Answer:
     p = validate(template, params, vals)
     a = FUNCS[template](con, vals, p, mode)
+    if p.get("group"):                   # a group only partly in the data says so: never answered as if whole
+        have = {r[0] for r in con.execute("SELECT DISTINCT country FROM companies").fetchall()}
+        missing = [m for m in GROUP_MEMBERS[p["group"]] if m not in have]
+        if missing:
+            names = dict(con.execute("SELECT country, name FROM countries").fetchall())
+            a.notes.append(f"{GROUP_LABEL[p['group']][0].upper() + GROUP_LABEL[p['group']][1:]}: no companies in the "
+                           f"data from " + ", ".join(names.get(m, m) for m in missing) + ".")
     # a missing number is None, never NaN (a P/E in a loss year, a figure without a rate): one rule for every template
     a.rows = [(k, None if v is None or (isinstance(v, float) and v != v) else v) for k, v in a.rows]
     return a
@@ -164,6 +172,8 @@ def peer_where(p: dict) -> str:
         w.append(f"c.country = {q(p['country'])}")
     if p.get("region"):
         w.append(f"k.region = {q(p['region'])}")
+    if p.get("group"):
+        w.append(f"c.country IN ({', '.join(q(m) for m in GROUP_MEMBERS[p['group']])})")
     if p.get("sector"):
         w.append(f"c.sector = {q(p['sector'])}")
     if p.get("banks"):
@@ -180,6 +190,8 @@ def peer_text(p: dict, con) -> str:
         places.append(("the " if name.startswith(("United", "Netherlands", "Czech Republic", "Isle of")) else "") + name)
     if p.get("region"):
         places.append(p["region"])
+    if p.get("group"):
+        places.append(GROUP_LABEL[p["group"]])
     return what + (" in " + " and ".join(places) if places else "")
 
 
@@ -636,7 +648,7 @@ def peer_benchmark(con, vals, p, mode):
     if me is None or me[0] is None:
         return no_data("peer_benchmark", p, f"{name}: {lab}", f"{name} has no {lab.lower()} for fiscal {year}.")
     value, sector, country, region, is_bank = me
-    given = {k: p[k] for k in ("country", "region", "sector", "banks") if p.get(k)}
+    given = {k: p[k] for k in ("country", "region", "group", "sector", "banks") if p.get(k)}
     tries = [given] if given else [
         {"sector": sector, "region": region, **({"banks": True} if is_bank else {})},
         {"sector": sector, **({"banks": True} if is_bank else {})}, {"region": region}]
@@ -1040,7 +1052,7 @@ def coverage(con, vals, p, mode):
     where = peer_where(p)
     group = peer_text(p, con)
     total = con.execute(f"SELECT count(*) FROM companies c JOIN countries k ON k.country = c.country WHERE {where}").fetchone()[0]
-    by = p["by"] or ("list" if total <= MAX_LIST and any(p.get(k) for k in ("country", "region", "sector", "banks"))
+    by = p["by"] or ("list" if total <= MAX_LIST and any(p.get(k) for k in ("country", "region", "group", "sector", "banks"))
                      else ("sector" if p.get("country") else "country"))
     if total == 0:
         return no_data("coverage", p, f"Coverage: {group}", f"No {group} in the data.")

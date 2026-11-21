@@ -28,7 +28,8 @@ MAX_CONDITIONS = 5
 SCALES = {"": 1.0, "k": 1e3, "m": 1e6, "bn": 1e9, "tn": 1e12}
 OPS = (">", ">=", "<", "<=")
 
-GROUP = {"country": ("country", False), "region": ("region", False), "sector": ("sector", False),
+GROUP = {"country": ("country", False), "region": ("region", False), "group": ("group", False),
+         "sector": ("sector", False),
          "banks": ("bool", False)}
 
 TEMPLATES = {
@@ -251,6 +252,9 @@ def _check(kind: str, v, vals: Values, problems: list[str], name: str):
         return v if v in vals.countries else bad(f"no companies from {v!r}")
     if kind == "region":
         return v if v in vals.regions else bad(f"unknown region {v!r}")
+    if kind == "group":
+        from agent.geography import GROUP_MEMBERS
+        return v if v in GROUP_MEMBERS else bad(f"unknown group of countries {v!r}")
     if kind == "sector":
         return v if v in vals.sectors else bad(f"unknown sector {v!r}")
     if kind == "currency":
@@ -341,7 +345,7 @@ def validate(template: str, params: dict, vals: Values) -> dict:
     for a, b in (("from_year", "to_year"), ("from_date", "to_date")):
         if out.get(a) is not None and out.get(b) is not None and out[a] > out[b]:
             problems.append(f"{a} is after {b}")
-    if template == "growth_compare" and not out.get("companies") and not any(out.get(k) for k in ("country", "region", "sector")):
+    if template == "growth_compare" and not out.get("companies") and not any(out.get(k) for k in ("country", "region", "group", "sector")):
         problems.append("companies, or a country, region or sector to rank")
     if template == "compare_companies" and out.get("companies") and len(out["companies"]) < 2:
         problems.append("companies: two or more to compare (one company: metric_trend)")

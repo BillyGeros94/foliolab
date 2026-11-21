@@ -360,3 +360,9 @@ def test_a_growth_question_about_one_company_gets_its_growth(con):
     llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2021, to_year=2023)])
     r = Agent(con, llm, write=False).ask("Alpha revenue growth per year since 2021")
     assert r.template == "growth_compare" and list(r.answer.table.columns) == ["Fiscal year", "Reported", "Growth"]
+
+
+def test_an_undefined_group_is_asked_about_with_no_model_call(con):
+    llm = FakeLLM([])
+    r = Agent(con, llm, write=False).ask("Top 5 emerging markets banks by total assets")
+    assert r.kind == "ask_back" and "emerging markets" in r.text and llm.sent == []

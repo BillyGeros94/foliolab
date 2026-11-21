@@ -227,7 +227,12 @@ class Agent:
                     f'Which "{a["text"]}" do you mean: ' + " or ".join(n for _, n in c[:4])
                     + ("" if len(c) <= 4 else ", or another") + "?")
             return self._done(Reply("ask_back", text, options=[n for _, n in c[:6]], ambiguous=a["text"]), t0, calls0, tok0)
-        own_group = res.countries or res.regions or res.sectors or res.banks
+        if res.undefined:                           # "emerging markets": index providers disagree on who belongs
+            g = res.undefined[0]
+            return self._done(Reply("ask_back", f"Which countries do you mean by {g}? Index providers (MSCI, FTSE, "
+                                                "S&P) define the list differently; name the countries or a region "
+                                                "and I will answer for those."), t0, calls0, tok0)
+        own_group = res.countries or res.regions or res.groups or res.sectors or res.banks
         if previous and not companies and not own_group:
             companies = list(previous["companies"])      # "and in 2023?", "show it in dollars": the same companies
         # a message naming its own group ("the most valuable companies in Greece") is a new question: nothing carried
