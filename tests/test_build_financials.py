@@ -550,6 +550,24 @@ def test_value_fix_negates_a_loss_tagged_without_its_sign(monkeypatch):
     assert out[0]["value"] == out[0]["value_reported"] == out[0]["value_latest"] == -2.214e6
 
 
+def test_value_fix_scale_all_corrects_the_year_and_its_later_restatement(monkeypatch):
+    # Tatry Mountain Resorts 2024: shares x1000 in its own report and in the next report's comparative; EPS x0.01,
+    # and the next report restates the loss: the restated figure must stay the restated one, corrected
+    import pipeline.build_financials as bf
+    monkeypatch.setattr("pipeline.financials.fixes._FIXES", pd.DataFrame([
+        {"company_id": "LEI:T", "fiscal_year_end": "2024-10-31", "metric": "shares_weighted_basic", "action": "scale_all",
+         "value": 0.001, "reason": "x"},
+        {"company_id": "LEI:T", "fiscal_year_end": "2024-10-31", "metric": "eps_basic", "action": "scale_all",
+         "value": 100, "reason": "x"}]))
+    rows = [{"fiscal_year_end": "2024-10-31", "metric": "shares_weighted_basic", "value": 8.053186e9,
+             "value_reported": 8.053186e9, "value_latest": 8.053186e9, "correction": None},
+            {"fiscal_year_end": "2024-10-31", "metric": "eps_basic", "value": -0.00256, "value_reported": -0.00205,
+             "value_latest": -0.00256, "correction": None}]
+    out = {r["metric"]: r for r in bf.apply_value_fixes(rows, "LEI:T", pd.DataFrame())}
+    assert abs(out["shares_weighted_basic"]["value"] - 8.053186e6) < 1e-3
+    assert abs(out["eps_basic"]["value"] + 0.256) < 1e-9 and abs(out["eps_basic"]["value_reported"] + 0.205) < 1e-9
+
+
 def test_derived_figure_keeps_its_value():
     from pipeline.build_financials import choose_value
     out = choose_value([{"value": 1.5e9, "value_reported": None, "value_latest": None, "correction": "derived"}])

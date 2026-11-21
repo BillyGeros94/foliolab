@@ -78,6 +78,16 @@ def apply_value_fixes(rows: list[dict], cid: str, facts: pd.DataFrame) -> list[d
                 if r.get("filing_id_latest") == r.get("filing_id") and r.get("value_latest") is not None and pd.notna(r.get("value_latest")):
                     r["value_latest"] = r["value_latest"] * float(f.value)
                 _add_note(r, f"value_fix: the report is tagged without its scale, x{float(f.value):g} (reference/value_fixes.csv)")
+        elif f.action == "scale_all":
+            # the same slip in every report that covers the year (Tatry Mountain Resorts: shares x1000 and EPS x0.01
+            # in its own report and in the next report's comparative): the year's own figure and the later
+            # restatement are scaled alike, so a restated figure keeps its restatement
+            for r in hit:
+                for k in ("value", "value_reported", "value_latest"):
+                    if r.get(k) is not None and pd.notna(r.get(k)):
+                        r[k] = r[k] * float(f.value)
+                _add_note(r, f"value_fix: every report covering the year carries the slip, x{float(f.value):g} "
+                             "(reference/value_fixes.csv)")
         elif f.action == "currency":
             # a report tagged with the wrong currency code: the numbers are right, the label is not (found
             # 2026-11-17: Josef Manner FY2025 'FJD' for EUR, Wise FY2025 'GIP' for GBP; the next report repeats
