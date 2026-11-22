@@ -356,6 +356,18 @@ def test_rules_in_code_profits_and_growth():
     assert _steer(trend, "Microsoft revenue since 2018")["template"] == "metric_trend"   # amounts asked: amounts
 
 
+def test_one_year_asked_is_that_year_not_an_open_period():
+    from agent.agent import _steer
+    g = {"template": "group_trend", "params": {"metric": "net_margin", "stat": "average", "from_year": 2024}}
+    assert _steer(g, "Average net margin of US technology companies in 2024")["params"]["to_year"] == 2024
+    assert _steer(g, "Μέσο καθαρό περιθώριο το 2024")["params"]["to_year"] == 2024
+    for q in ("Average net margin since 2024", "Net margin from 2024", "Net margin 2024 onwards",
+              "Καθαρό περιθώριο από το 2024", "Net margin from 2024 to 2025"):
+        assert _steer(g, q)["params"].get("to_year") is None, q        # an open period, or two years: left alone
+    given = {"template": "group_trend", "params": {"metric": "net_margin", "from_year": 2024, "to_year": 2025}}
+    assert _steer(given, "Net margin in 2024")["params"]["to_year"] == 2025          # the model's own end kept
+
+
 def test_a_growth_question_about_one_company_gets_its_growth(con):
     llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2021, to_year=2023)])
     r = Agent(con, llm, write=False).ask("Alpha revenue growth per year since 2021")

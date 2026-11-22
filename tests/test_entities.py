@@ -59,6 +59,8 @@ def test_norm_accents_punctuation_legal_forms():
     ("National Bank of Greece net income", ["LEI:G"]),      # a name made only of common words, in full
     ("Show me the figures of Heineken N.V.", ["LEI:H"]),    # the full name tells the two Heinekens apart
     ("Alpha Bank results", ["LEI:A"]),
+    ("Revenue of Kroger, Shell and Microsoft", ["CIK:3", "LEI:S", "CIK:2"]),   # a list: the first name before a comma
+    ("Margins of Shell; Kroger", ["LEI:S", "CIK:3"]),
 ])
 def test_exact(r, q, want):
     assert ids(r, q) == want

@@ -449,11 +449,20 @@ def _steer(plan: dict, question: str) -> dict:
     template, p = plan.get("template"), dict(plan.get("params") or {})
     if p.get("metric") == "profit_before_tax" and PROFIT.search(question) and not OTHER_PROFIT.search(question):
         p["metric"] = "net_income"
+    years = YEAR.findall(question)
+    if p.get("from_year") is not None and p.get("to_year") is None and len(years) == 1 and \
+            int(years[0]) == p["from_year"] and not OPEN_START.search(question):
+        p["to_year"] = p["from_year"]             # "in 2024" is that year, not 2024 to the latest (S03)
     if template == "metric_trend" and GROWTH.search(question) and p.get("company"):
         template = "growth_compare"
         p = {"companies": [p["company"]], "metric": p.get("metric"), "from_year": p.get("from_year"),
              "to_year": p.get("to_year")}
     return {**plan, "template": template, "params": p}
+
+
+YEAR = re.compile(r"(?<!\d)(?:19|20)\d\d(?!\d)")
+# a year that opens a period: "since 2020", "from 2020", "after 2020", "2020 onwards", Greek "από το 2020", "μετά το 2020"
+OPEN_START = re.compile(r"\b(since|from|after|starting|onwards?)\b|(?<!\w)(από|απο|μετά|μετα)(?!\w)", re.I)
 
 
 # "the highest ROE among the 10 largest banks by assets", "equity ratio of the 5 biggest": a ranking inside a ranking

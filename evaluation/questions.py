@@ -429,7 +429,7 @@ QUESTIONS = [
     q("N15", "medium", "Dividend yield and P/E of Shell and BP at the end of 2024", "valuation",
       {"companies": [SHELL, BP], "from_year": 2024, "to_year": 2024},
       f"""SELECT f.company_id || '|2024' AS key,
-                 p.close_eur * CASE WHEN f.currency = 'EUR' THEN 1 ELSE r.per_eur END / (f.value / f.split_factor) AS value
+                 p.close_eur * p.share_basis_factor * CASE WHEN f.currency = 'EUR' THEN 1 ELSE r.per_eur END / (f.value / f.split_factor) AS value
           FROM figures f
           JOIN prices_monthly p ON p.company_id = f.company_id AND p.month = '2024-12-01'
           ASOF LEFT JOIN fx_rates r ON r.currency = f.currency AND r.date <= p.price_date

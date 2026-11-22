@@ -261,6 +261,11 @@ class Resolver:
                 raw_used.update(norm(tok).split())
         words = norm(question, legal=False).split()
         used = [w in raw_used for w in words]
+        # word positions followed by a comma or semicolon: a list ("HSBC, Barclays and BNP"), not one name
+        breaks, n = set(), 0
+        for part in re.split(r"[,;]", question)[:-1]:
+            n += len(norm(part, legal=False).split())
+            breaks.add(n - 1)
         found = [(-1, cid) for _, cid in sorted(ticker_found)]   # (position, company ID): the order they are named
         claimed = []                                             # place phrases of two or more words
         # companies: the longest spans first, each word used once
@@ -287,7 +292,7 @@ class Resolver:
                 kind, ids = self.match(" ".join(span_words))
                 if not ids:
                     continue
-                if size == 1 and kind == "exact" and i + 1 < len(words) and not used[i + 1] and \
+                if size == 1 and kind == "exact" and i + 1 < len(words) and i not in breaks and not used[i + 1] and \
                         words[i + 1] not in COMMON and words[i + 1] not in PLACE_WORDS and \
                         not words[i + 1].isdigit() and _capitalised(words[i + 1], question):
                     continue                              # "Southern Copper" is not Southern Company
