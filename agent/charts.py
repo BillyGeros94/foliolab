@@ -22,6 +22,22 @@ THEMES = {
              "series": ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#0ca30c", "#9085e9", "#e66767"]},
 }
 FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif'
+
+
+def chart_css() -> str:
+    """CSS that gives the charts their dark colours in the dark theme. The app draws every chart with the light
+    colours; Plotly writes each colour into an inline fill or stroke style of the SVG, and light-dark() picks by the
+    theme the page shows (the device's, or Dark chosen in Streamlit's menu), so the swap needs no rerun."""
+    light, dark = THEMES["light"], THEMES["dark"]
+    pairs = {light[k]: dark[k] for k in light if k != "series"} | dict(zip(light["series"], dark["series"]))
+    rules = []
+    for lo, hi in pairs.items():
+        if lo.lower() == hi.lower():
+            continue
+        rgb = f"rgb({int(lo[1:3], 16)}, {int(lo[3:5], 16)}, {int(lo[5:7], 16)})"
+        for prop in ("fill", "stroke"):
+            rules.append(f'[data-testid="stPlotlyChart"] [style*="{prop}: {rgb}"] {{ {prop}: light-dark({lo}, {hi}) !important; }}')
+    return "\n".join(rules)
 MAX_SERIES = 8             # more series: the template splits or folds them; never a generated colour
 MAX_LABELLED = 20          # bars labelled with their value at the tip (a long ranking: the axis and tooltip carry it)
 
@@ -182,7 +198,8 @@ def segmented(parts: list[tuple[str, float]], title: str, mode: str = "light") -
         fig.add_trace(go.Bar(
             y=[""], x=[share], name=name, orientation="h", marker={"color": cols[name], "line": {"width": 2, "color": t["surface"]}},
             text=[f"{share:.0%}" if share >= 0.06 else ""], textposition="inside", insidetextanchor="start",
-            textfont={"color": "#0b0b0b" if cols[name] in ("#eda100", "#c98500") else "#ffffff", "size": 13},
+            # dark text on the yellow bar in both themes: #0a0a0a, one step from the ink, so chart_css leaves it
+            textfont={"color": "#0a0a0a" if cols[name] in ("#eda100", "#c98500") else "#ffffff", "size": 13},
             hovertemplate=f"<b>{name}</b><br>{share:.1%} of the total<extra></extra>"))
     _layout(fig, title, mode, legend=True, height=190)
     fig.update_layout(barmode="stack", bargap=0.1, barcornerradius=4, legend={"traceorder": "normal"})

@@ -39,26 +39,6 @@ PALETTE = {   # the same tokens as .streamlit/config.toml
              "soft": "#1a1a19"},
 }
 
-# The light / dark button. Streamlit has no call to set the theme, and a reload would lose the conversation. Its
-# frontend follows the system theme live: on the window's 'afterprint' event it reads matchMedia again. So the page's
-# matchMedia answers with the reader's choice and the event is fired: Streamlit switches its own theme, widgets and all.
-# If a Streamlit release changes this, the button still switches our palette and charts; the app keeps working.
-THEME_JS = """<script>
-const P = window.parent, want = "%s";
-if (!P.__readerMatch) P.__readerMatch = P.matchMedia.bind(P);
-P.__readerMode = want;
-P.matchMedia = q => {
-  const real = P.__readerMatch(q);
-  if (!/prefers-color-scheme/.test(q)) return real;
-  const dark = P.__readerMode === "dark";
-  return {matches: /dark/.test(q) ? dark : !dark, media: q, onchange: null,
-          addEventListener: (...a) => real.addEventListener(...a), removeEventListener: (...a) => real.removeEventListener(...a),
-          addListener: (...a) => real.addListener(...a), removeListener: (...a) => real.removeListener(...a),
-          dispatchEvent: e => real.dispatchEvent(e)};
-};
-P.dispatchEvent(new Event("afterprint"));
-</script>"""
-
 st.set_page_config(page_title=f"{BRAND} · {TAGLINE}", page_icon=":material/show_chart:", layout="centered",
                    initial_sidebar_state="collapsed")
 
@@ -82,10 +62,7 @@ header[data-testid="stHeader"] button, header[data-testid="stHeader"] a { pointe
 [data-testid="stLayoutWrapper"]:has(> .st-key-topbar) { position: sticky; top: 0; z-index: 1000; background: var(--bg); }
 .st-key-topbar { border-bottom: 1px solid var(--line); padding: .6rem 0; }
 .st-key-newchat button p { color: var(--bg) !important; }
-.st-key-totop, .st-key-themejs { display: none; }
-.st-key-mode_btn button { border: 0 !important; background: transparent !important; min-height: 2.15rem; padding: 0 .3rem; }
-.st-key-mode_btn button [data-testid="stIconMaterial"] { color: var(--muted); }
-.st-key-mode_btn button:hover [data-testid="stIconMaterial"] { color: var(--ink); }
+.st-key-totop { display: none; }
 .st-key-method button { border: 0 !important; background: transparent !important; min-height: 2.15rem; padding: 0 .4rem; }
 .st-key-method button p { font-size: .85rem; color: var(--muted); }
 .st-key-method button:hover p { color: var(--ink); }
@@ -157,8 +134,7 @@ header[data-testid="stHeader"] button, header[data-testid="stHeader"] a { pointe
   [class*="st-key-card_"] button strong { display: block; min-width: 0; }
   .st-key-topbar [data-testid="stHorizontalBlock"] { flex-wrap: nowrap; gap: .5rem; }
   .st-key-topbar [data-testid="stColumn"] { min-width: 0 !important; width: auto !important; flex: 0 0 5.6rem !important; }
-  .st-key-topbar [data-testid="stColumn"]:nth-child(2), .st-key-topbar [data-testid="stColumn"]:nth-child(4) {
-    flex: 0 0 auto !important; }
+  .st-key-topbar [data-testid="stColumn"]:nth-child(2) { flex: 0 0 auto !important; }
   .st-key-topbar [data-testid="stColumn"]:first-child { flex: 1 1 auto !important; }
 }
 </style>
@@ -174,16 +150,6 @@ def load_agent():
 
 def agent():
     return st.session_state.get("_agent") or load_agent()     # tests put a scripted agent here
-
-
-def theme() -> str:
-    """The reader's choice (the button, kept in the URL as ?theme=), else the browser's."""
-    if st.session_state.get("mode") in ("light", "dark"):
-        return st.session_state.mode
-    try:
-        return "dark" if st.context.theme.type == "dark" else "light"
-    except Exception:                                          # noqa: BLE001 - older or headless: light
-        return "light"
 
 
 @st.cache_data(show_spinner=False, ttl=3600)
@@ -223,24 +189,16 @@ def typed(text: str):
 
 def top_bar():
     with st.container(key="topbar"):
-        left, method, mid, mode, right = st.columns([4.25, 0.9, 1.25, 0.45, 1.35], vertical_alignment="center")
+        left, method, mid, right = st.columns([4.7, 0.9, 1.25, 1.35], vertical_alignment="center")
         left.markdown(f'<div class="brand">{MARK}<b>{BRAND}</b></div>', unsafe_allow_html=True)
         with method.container(key="method"):
             with st.popover("Method", width="stretch"):
                 methodology()
         mid.selectbox("Currency", CURRENCIES, key="currency", label_visibility="collapsed",
                       help="The currency answers are shown in; each figure is converted at the rate of its own period.")
-        dark = theme() == "dark"
-        mode.button("", icon=":material/light_mode:" if dark else ":material/dark_mode:", key="mode_btn",
-                    help="Light mode" if dark else "Dark mode", on_click=flip_theme)
         if right.button("New chat", key="newchat", type="primary", width="stretch"):
             st.session_state.messages = []
             st.rerun()
-
-
-def flip_theme():
-    st.session_state.mode = "light" if theme() == "dark" else "dark"
-    st.query_params["theme"] = st.session_state.mode           # a reload or a shared link keeps the choice
 
 
 def landing():
@@ -248,7 +206,7 @@ def landing():
     head, tail = TAGLINE.split(", ", 1)
     st.markdown(f'<div class="hero"><div class="mono">{c["companies"]:,} companies · {c["countries"]} countries · '
                 f'filings to FY{c["year"]} · EN / ΕΛ</div><div class="title">{head},<br><span>{tail}</span></div>'
-                '<p>Results, ratios, peers and valuations of listed companies in Europe and North America, in '
+                '<p>Results, ratios, peers and valuations of listed companies in Europe and the US, and companies worldwide listed in New York, in '
                 'English or Greek. Every figure comes with its source.</p></div>',
                 unsafe_allow_html=True)
     with st.container(key="cards"):
@@ -309,7 +267,8 @@ def show_answer(a, key: str, reply):
     if "Chart" in tabs:
         import plotly.io as pio
         with tabs["Chart"]:
-            fig = pio.from_json(chart_json(a.template, json.dumps(a.params, default=str), theme()))
+            # drawn light; chart_css() in the page's styles gives the dark colours when the theme is dark
+            fig = pio.from_json(chart_json(a.template, json.dumps(a.params, default=str), "light"))
             fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
                               margin={"t": 56, "b": 16, "l": 16, "r": 24})
             st.plotly_chart(fig, width="stretch", theme=None, key=f"chart{key}", config={"displaylogo": False})
@@ -346,13 +305,11 @@ def methodology():
 
 
 def main():
-    if "mode" not in st.session_state:
-        st.session_state.mode = st.query_params.get("theme") if st.query_params.get("theme") in ("light", "dark") else None
-    st.markdown(CSS % PALETTE[theme()], unsafe_allow_html=True)
-    if st.session_state.mode:
-        with st.container(key="themejs"):
-            import streamlit.components.v1 as components
-            components.html(THEME_JS % st.session_state.mode, height=0)
+    # each colour is light-dark(light, dark): the browser picks by the theme Streamlit is showing (the device's, or
+    # Light / Dark chosen in Streamlit's menu), at once and without a rerun
+    from agent.charts import chart_css
+    st.markdown(CSS % {k: f"light-dark({PALETTE['light'][k]}, {PALETTE['dark'][k]})" for k in PALETTE["light"]}
+                + f"<style>{chart_css()}</style>", unsafe_allow_html=True)
     st.session_state.setdefault("messages", [])
     st.session_state.setdefault("asked", 0)
     top_bar()
