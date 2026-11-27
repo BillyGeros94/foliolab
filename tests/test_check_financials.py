@@ -37,6 +37,8 @@ def test_plausibility():
     assert next(i for i in issues if i["metric"] == "revenue")["severity"] == "warning"
     assert check_plausibility(rows(("cash", -3.9e6, "GBP", False)))[0]["severity"] == "warning"     # net of overdrafts (IAS 7)
     assert check_plausibility(rows(("cash", 5e14, "JPY", False))) == []
+    assert check_plausibility(rows(("total_assets", 1.18e14, "COP", False))) == []       # Ecopetrol: about EUR 25bn
+    assert check_plausibility(rows(("total_assets", 1.18e14, "USD", False)))[0]["severity"] == "error"
 
 
 def test_identity_includes_temporary_equity():
@@ -88,6 +90,11 @@ def test_currency_check_and_confirmed_sign():
     s = rows(("net_income", -509.0, "EUR", False), ("net_income_incl_minorities", 625.0, "EUR", False))
     s["correction"] = ["sign confirmed: owners + minorities = total in the filing", ""]
     assert check_sign(s) == []
+    # FEMSA 2020: no EPS tagged; a reviewed value fix sets the figure: a warning that still needs its review, no more an error
+    s["correction"] = ["value_fix: the filing's own fact under a swapped context (reference/value_fixes.csv)", ""]
+    assert [i["severity"] for i in check_sign(s)] == ["warning"]
+    s["correction"] = ["scaled x1000", ""]
+    assert [i["severity"] for i in check_sign(s)] == ["error"]
 
 
 def test_jump_check():
@@ -229,3 +236,55 @@ def test_stamp_reviews_fills_only_empty_values():
                             columns=["check", "company_id", "fiscal_year_end", "metric", "explanation", "checked_value"])
     out, n = stamp_reviews(reviewed, w)
     assert n == 1 and float(out.checked_value[0]) == 100.0 and out.checked_value[1] == "40.0"
+
+
+def test_yahoo_comparison_takes_the_closest_of_its_alternative_lines(monkeypatch):
+    """Bradesco 2022: our net income is the parent's 21.2bn, Yahoo's "Net Income"; Yahoo's "common stockholders" line is
+    the ordinary share class alone (10.1bn). Agreeing with either listed line is agreement; a figure matching neither
+    still shows its gap."""
+    from pipeline.financial_checks import yahoo as yc
+    y = {"info": {"financialCurrency": "BRL"},
+         "income": {"2022-12-31": {"Net Income Common Stockholders": 10106323000.0, "Net Income": 21223264000.0}}}
+    monkeypatch.setattr(yc, "read_yahoo", lambda folder, ticker: y)
+    w = rows(("net_income", 21223264000.0, "BRL", False))
+    w["fiscal_year_end"] = date(2022, 12, 31)
+    d = yc.compare_yahoo(w, {"C": "BBD"})
+    assert abs(d["diff"].iloc[0]) < 1e-9
+    w["value"] = 30e9
+    assert abs(yc.compare_yahoo(w, {"C": "BBD"})["diff"].iloc[0] - (30e9 / 21223264000.0 - 1)) < 1e-9
+
+
+def test_bank_cash_below_yahoos_wider_line_is_explained_only_for_banks():
+    from pipeline.check_financials import explain
+    issues = pd.DataFrame([("vs_yahoo", "warning", c, "2024-10-31", "cash", "ours vs Yahoo") for c in ("BANK", "SHOP", "HIGH")],
+                          columns=["check", "severity", "company_id", "fiscal_year_end", "metric", "detail"])
+    w = pd.DataFrame([(c, "2024-10-31", "cash", 56.7, 56.7, 56.7, "f", "f", "ifrs-full:CashAndCashEquivalents", b)
+                      for c, b in (("BANK", True), ("SHOP", False), ("HIGH", True))],
+                     columns=["company_id", "fiscal_year_end", "metric", "value", "value_reported", "value_latest",
+                              "filing_id", "filing_id_latest", "concept", "is_bank"])
+    y = pd.DataFrame([(c, "2024-10-31", "cash", 56.7, yv, 56.7 / yv - 1) for c, yv in (("BANK", 122.7), ("SHOP", 122.7),
+                                                                                      ("HIGH", 30.0))],
+                     columns=["company_id", "fiscal_year_end", "metric", "ours", "yahoo", "diff"])
+    out = explain(issues, w, y, pd.DataFrame()).explanation.tolist()
+    assert out[0].startswith("a bank's cash") and out[1] is None and out[2] is None   # not a bank; above Yahoo's
+
+
+def test_revenue_restated_alone():
+    from pipeline.check_financials import check_revenue_restated
+
+    def years(rev24, first24, rev25, ni24=(10.0, 10.0)):
+        out = []
+        for e, (v, r) in ((date(2024, 12, 31), (rev24, first24)), (date(2025, 12, 31), (rev25, rev25))):
+            out += [{"company_id": "C", "fiscal_year_end": e, "metric": "revenue", "value": v, "value_reported": r}]
+            out += [{"company_id": "C", "fiscal_year_end": e, "metric": m, "value": a, "value_reported": b}
+                    for m, (a, b) in (("net_income", ni24), ("total_assets", (500.0, 500.0)))]
+        return pd.DataFrame(out)
+    # Lumo (battery): the new report makes last year's revenue 1.3x, nothing else moves, the new year is normal
+    assert [i["check"] for i in check_revenue_restated(years(130.0, 100.0, 104.0))] == ["revenue_restated"]
+    # gross to net (Computacenter, Atea): the restated year fits the next year's basis
+    assert check_revenue_restated(years(70.0, 100.0, 75.0)) == []
+    # other lines restated too: a real restatement of the year; small or power-of-ten moves belong elsewhere
+    assert check_revenue_restated(years(130.0, 100.0, 104.0, ni24=(13.0, 10.0))) == []
+    assert check_revenue_restated(years(115.0, 100.0, 104.0)) == []
+    assert check_revenue_restated(years(100000.0, 100.0, 104.0)) == []
+    assert check_revenue_restated(years(130.0, 100.0, 104.0).drop(columns="value_reported")) == []

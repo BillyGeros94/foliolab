@@ -76,6 +76,10 @@ def correct_parent_equity(rows: list[dict], facts: pd.DataFrame) -> list[dict]:
             # minorities line, only a clearly broken owners' figure (under 10% of total) is corrected
             if not has_n and 0.1 <= p / t <= 1.5:
                 continue
+            # nor when the year's profit shows minorities: their equity is simply under another tag
+            # (Brookfield Renewable 2024: owners 3.6bn of 36.5bn, the rest Brookfield's other holders) (D91)
+            if not has_n and minorities_in_profit(by_year.get(end, {})):
+                continue
             # the profit split mirrors the equity split: when the owners' share of profit matches
             # the tagged owners' share of equity, the minorities are genuinely large (Heineken
             # Holding 2021: 0.44 of profit, 0.44 of equity) and the tagged figure stands
@@ -87,6 +91,61 @@ def correct_parent_equity(rows: list[dict], facts: pd.DataFrame) -> list[dict]:
         if changed:
             _add_note(r, "equity_parent = total equity - minority interest (the report's own facts)")
     return rows
+
+
+def minorities_in_profit(year: dict, tol: float = 0.02) -> bool:
+    """The year's income statement gives the minorities a share: net income and net income including
+    minorities differ by more than 2%. Unknown (either missing) counts as no."""
+    n, c = year.get("net_income"), year.get("net_income_incl_minorities")
+    if n is None or c is None or pd.isna(n) or pd.isna(c):
+        return False
+    return abs(n - c) > tol * max(abs(c), 1.0)
+
+
+def owners_equity_from_total(rows: list[dict], facts: pd.DataFrame) -> list[dict]:
+    """Owners' equity taken from total equity (ifrs-full:Equity, for filers with no owners' line) is total
+    equity minus the minorities' equity of the same report (D91). When the year's profit shows
+    minorities and the report tags no minorities' equity, the figure is dropped: total equity would
+    overstate the owners' (Brookfield Corp 2022: 142bn of which the owners' about 44bn). Works by ratio,
+    (total - minorities) / total from the raw facts, so corrections already made to the figure stay."""
+    targets = [r for r in rows if r.get("metric") == "equity_parent" and str(r.get("concept", "")) == "ifrs-full:Equity"]
+    if not targets:
+        return rows
+    raw = {}
+    if facts is not None and not facts.empty and "concept" in facts:
+        f = facts[facts.concept.isin(NCI_CONCEPTS + ("Equity",))]
+        if "dimensions" in f:
+            f = f[f.dimensions.fillna("") == ""]
+        for c, fid, e, v in zip(f.concept, f.filing_id, f.end, f.value):
+            raw.setdefault((c, str(fid), str(e)[:10]), float(v))
+    by_year = {}
+    for r in rows:
+        by_year.setdefault(str(r["fiscal_year_end"])[:10], {})[r["metric"]] = r.get("value")
+    drop = []
+    for r in targets:
+        end = str(r["fiscal_year_end"])[:10]
+        has_minorities = minorities_in_profit(by_year.get(end, {}))
+        changed, unresolved = False, False
+        for key, fkey in (("value_reported", "filing_id"), ("value_latest", "filing_id_latest")):
+            a, fid = r.get(key), str(r.get(fkey))
+            if a is None or pd.isna(a):
+                continue
+            n = next((raw[(c, fid, end)] for c in NCI_CONCEPTS if (c, fid, end) in raw), None)
+            t = raw.get(("Equity", fid, end))
+            if n is None or not t:
+                unresolved = unresolved or has_minorities
+                continue
+            if n:
+                r[key] = a * (t - n) / t
+                changed = True
+        if unresolved:
+            drop.append(id(r))
+            continue
+        if changed:
+            r["concept"] = "derived:ifrs-full:Equity-NoncontrollingInterests"
+            r["derived"] = True
+            _add_note(r, "owners' equity = total equity - minorities' equity of the same report (D91)")
+    return [r for r in rows if id(r) not in drop]
 
 
 def choose_value(rows: list[dict]) -> list[dict]:

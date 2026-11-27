@@ -72,8 +72,15 @@ def currency_of(unit: str) -> str:
     return clean_unit(unit).split("/")[0]
 
 
-NCI_INCOME = pd.DataFrame([{"taxonomy": "us-gaap", "concept": "NetIncomeLossAttributableToNoncontrollingInterest", "priority": 1},
-                           {"taxonomy": "ifrs-full", "concept": "ProfitLossAttributableToNoncontrollingInterests", "priority": 1}])
+# the minorities' share of profit (D31); second choices seen in the D85 foreign filers: redeemable minorities only
+# (Hamilton: 613m - 213m = the owners' 400m; Colliers, FirstService) and the continuing-operations share (FEMSA 2024:
+# 40,236m - 13,501m = the owners' 26,735m, which is Yahoo's figure)
+NCI_INCOME = pd.DataFrame([
+    {"taxonomy": "us-gaap", "concept": "NetIncomeLossAttributableToNoncontrollingInterest", "priority": 1},
+    {"taxonomy": "ifrs-full", "concept": "ProfitLossAttributableToNoncontrollingInterests", "priority": 1},
+    {"taxonomy": "us-gaap", "concept": "NetIncomeLossAttributableToRedeemableNoncontrollingInterest", "priority": 2},
+    {"taxonomy": "ifrs-full", "concept": "ProfitLossFromContinuingOperationsAttributableToNoncontrollingInterests",
+     "priority": 2}])
 
 
 def _refresh_value(r: dict) -> None:

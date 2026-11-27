@@ -10,11 +10,12 @@ Definitions, as of 2026:
   Western Asia, is in Southern Europe, as markets and readers place it; the Channel Islands and the Isle of Man are in
   Northern Europe. Central Europe (not a UN region): Austria, Czechia, Germany, Hungary, Liechtenstein, Poland,
   Slovakia, Slovenia, Switzerland.
-- The Americas, Latin America, the Middle East, East Asia and Greater China: their usual members; most have no
-  companies in the data yet, so the agent says so rather than answering for the rest.
+- The Americas, Latin America, the Middle East, East Asia, Southeast Asia and Greater China: their usual members.
+  Since D85 (the SEC filers of the rest of the world) most have companies; a member without any is said to have no data.
 - "Emerging markets" and "developed markets" are not defined here: index providers (MSCI, FTSE, S&P) disagree on who
   belongs, so the agent asks which countries are meant instead of choosing a list.
-Continents with companies in the data (Europe, Asia, North America) stay regions: countries.region holds them.
+Continents stay regions (countries.region holds them): Europe, North America (with Central America and the
+Caribbean), South America, Asia (with the Middle East), Africa, Oceania.
 """
 
 GROUPS = {
@@ -47,13 +48,15 @@ GROUPS = {
                       ["mediterranean"], ["mesogei"]),
     "Balkans": ("the Balkans", "AL BA BG HR GR ME MK RO RS SI XK", ["balkan", "balkans"], ["valkani"]),
     "G7": ("the G7", "US JP DE GB FR IT CA", ["g7", "g 7", "group of seven"], []),
-    "Americas": ("the Americas", "US CA MX BR AR CL CO PE", ["americas", "the americas"], []),
-    "Latin America": ("Latin America", "MX BR AR CL CO PE", ["latin america", "latin american", "latam"],
+    "Americas": ("the Americas", "US CA MX BR AR CL CO PE UY PA CR BM KY VG BS", ["americas", "the americas"], []),
+    "Latin America": ("Latin America", "MX BR AR CL CO PE UY PA CR", ["latin america", "latin american", "latam"],
                       ["latiniki amerik", "latinikis amerik"]),
     "Middle East": ("the Middle East", "AE BH IL JO KW LB OM QA SA TR", ["middle east", "middle eastern"],
                     ["mesi anatoli"]),
     "East Asia": ("East Asia", "CN HK JP KR MO MN TW", ["east asia", "east asian"], ["anatoliki asia", "anatolikis asias"]),
     "Greater China": ("Greater China", "CN HK MO TW", ["greater china"], []),
+    "Southeast Asia": ("Southeast Asia", "BN KH ID LA MY MM PH SG TH TL VN", ["southeast asia", "south east asia",
+                       "southeast asian", "south east asian", "asean"], ["notioanatoliki asia", "notioanatolikis asias"]),
 }
 GROUP_MEMBERS = {name: members.split() for name, (_, members, _, _) in GROUPS.items()}
 GROUP_LABEL = {name: label for name, (label, _, _, _) in GROUPS.items()}
@@ -78,9 +81,13 @@ GREEK_COUNTRIES = [
     ("voulgar", "BG"), ("kroat", "HR"), ("servia", "RS"), ("servik", "RS"), ("tsech", "CZ"), ("slovaki", "SK"), ("sloveni", "SI"),
     ("estoni", "EE"), ("letoni", "LV"), ("lithouan", "LT"), ("louxemvourg", "LU"), ("malt", "MT"), ("kanad", "CA"),
     ("indi", "IN"), ("vrazil", "BR"), ("mexik", "MX"), ("rosi", "RU"), ("oukrani", "UA"), ("israil", "IL"),
+    ("notioafrik", "ZA"), ("singapour", "SG"), ("taivan", "TW"), ("malaisi", "MY"), ("indonisi", "ID"),
+    ("tailand", "TH"), ("filippin", "PH"), ("kolomvi", "CO"), ("perou", "PE"), ("ourougoua", "UY"),
 ]
 GREEK_REGIONS = [("eyrop", "Europe"), ("asia", "Asia"), ("asiat", "Asia"),
-                 ("voreia amerik", "North America"), ("voreioamerik", "North America")]
+                 ("voreia amerik", "North America"), ("voreioamerik", "North America"),
+                 ("notia amerik", "South America"), ("notioamerik", "South America"),
+                 ("afrik", "Africa"), ("okeani", "Oceania")]
 # Greek words that begin like a place but are not one: "δάνεια" (loans), "κίνηση" (movement), "ινδικές" stays India
 GREEK_NOT_PLACES = ("daneia", "daneion", "kinisi", "kinit", "germanio", "indikt", "kinim")
 GREEK_WHOLE_WORDS = {"ipa": "US", "ipa's": "US"}          # "ΗΠΑ": only as a word of its own

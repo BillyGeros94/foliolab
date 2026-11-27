@@ -154,6 +154,45 @@ def load_yahoo(ticker: str) -> dict | None:
     return read_yahoo(YAHOO, ticker)
 
 
+def korea_assets(manifest: pd.DataFrame) -> pd.DataFrame:
+    """One company's total assets per year end from its OpenDART reports (each report's own year)."""
+    rows = []
+    for r in manifest.itertuples():
+        end = date.fromisoformat(r.period_end)
+        f = pd.read_parquet(r.file, columns=["concept", "period_type", "end", "unit", "value", "dimensions"])
+        f = f.assign(end=pd.to_datetime(f.end).dt.date, dimensions=f.dimensions.fillna(""))
+        v, cur, how = esef_assets(f, end)
+        if v is not None:
+            rows.append({"end": end, "value": v, "currency": cur, "how": how})
+    return pd.DataFrame(rows, columns=["end", "value", "currency", "how"])
+
+
+def record_korea(record, manifest: pd.DataFrame, universe: pd.DataFrame) -> None:
+    """The universe gives each corp_code its .KS ticker; companies without a report are recorded too."""
+    by_corp = {c: g for c, g in manifest.groupby("corp_code")}
+    for r in universe.itertuples():
+        g = by_corp.get(r.corp_code, manifest.iloc[0:0])
+        record("dart", r.yf_ticker, r.company_id, korea_assets(g))
+
+
+JP_ASSETS = ("jppfs:Assets", "jpigp:Assets", "jpsum:TotalAssets")
+
+
+def japan_assets(manifest: pd.DataFrame) -> pd.DataFrame:
+    """One company's total assets per year end from its EDINET reports (each report's own year, consolidated)."""
+    rows = []
+    for r in manifest.itertuples():
+        end = date.fromisoformat(r.period_end)
+        f = pd.read_parquet(r.file, columns=["concept", "end", "unit", "value", "dimensions"])
+        f = f[(pd.to_datetime(f.end).dt.date == end) & (f.dimensions.fillna("") == "")]
+        for c in JP_ASSETS:
+            v = f[f.concept == c].value
+            if v.nunique() == 1:
+                rows.append({"end": end, "value": float(v.iloc[0]), "currency": "JPY", "how": c})
+                break
+    return pd.DataFrame(rows, columns=["end", "value", "currency", "how"])
+
+
 def main() -> int:
     logs.setup()
     fx = ecb_rates()
@@ -203,6 +242,17 @@ def main() -> int:
                      for c in g.cik if (SEC_FACTS / f"{c}.parquet").exists()]
             if parts:
                 record("sec", ticker, "|".join(g.cik), sec_assets(pd.concat(parts, ignore_index=True)))
+
+    # Korea (D90): OpenDART statements as ESEF-layout facts, the ticker joined on the stock code
+    if paths.DART_MANIFEST.exists() and paths.KR_UNIVERSE.exists():
+        record_korea(record, pd.read_csv(paths.DART_MANIFEST, dtype=str), pd.read_csv(paths.KR_UNIVERSE, dtype=str))
+
+    # Japan (D93): EDINET reports, the ticker joined on the securities code
+    if paths.EDINET_MANIFEST.exists() and paths.JP_UNIVERSE.exists():
+        em = pd.read_csv(paths.EDINET_MANIFEST, dtype=str)
+        by_code = {c: g for c, g in em.groupby("edinet_code")}
+        for r in pd.read_csv(paths.JP_UNIVERSE, dtype=str).itertuples():
+            record("edinet", r.yf_ticker, r.company_id, japan_assets(by_code.get(r.edinet_code, em.iloc[0:0])))
 
     res = pd.DataFrame(out)
     OUT.parent.mkdir(parents=True, exist_ok=True)

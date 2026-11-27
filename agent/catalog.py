@@ -12,10 +12,13 @@ Parameter kinds:
   ratio                a ratio (pipeline/measures.py RATIOS)
   measure              a metric, a ratio or a market measure (market value, P/E, P/B, P/S, dividend yield)
   year                 a fiscal year with data; None = the latest (complete) year
+  indicator            a macro indicator (macro_indicators: GDP, growth, inflation, unemployment, rates, debt...)
+  area / areas         a macro area: a country's ISO code or an aggregate the source publishes (EU, euro area, World)
+  macro_year           a calendar year with macro figures
   country, region, sector, currency, n, order, frequency, date, bool, stat, conditions   as named
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 
 import duckdb
@@ -23,6 +26,8 @@ import duckdb
 from pipeline.measures import MARKET, RATIOS
 
 MAX_COMPANIES = 6          # a comparison stays readable
+MAX_AREAS = 6              # economies on one chart
+MACRO_AGGREGATES = {"EU": "European Union", "XC": "euro area", "1W": "World", "XU": "North America", "OE": "OECD members"}
 MAX_N = 50
 MAX_CONDITIONS = 5
 SCALES = {"": 1.0, "k": 1e3, "m": 1e6, "bn": 1e9, "tn": 1e12}
@@ -164,6 +169,29 @@ TEMPLATES = {
         "not_when": "any figure (the other templates)",
         "params": {**GROUP, "by": ("by", False), "n": ("n", False)},
         "chart": "bars of company counts (the list as a table)"},
+    "macro_trend": {
+        "companies": (0, 0),
+        "answers": f"An economy's indicator over years (GDP, growth, inflation, unemployment, interest rates, "
+                   f"government debt...) for 1-{MAX_AREAS} countries or areas (EU, euro area, World), as the World Bank "
+                   "or IMF publish it; past years only, never forecasts.",
+        "use_when": ["Greece's GDP growth since 2015", "inflation in Germany, France and Italy",
+                     "euro area unemployment over time", "government debt of Greece against the EU"],
+        "not_when": "a company's figures (metric_trend); a company beside its economy (company_vs_macro); "
+                    "a forecast (decline)",
+        "params": {"indicator": ("indicator", True), "areas": ("areas", True), "from_year": ("macro_year", False),
+                   "to_year": ("macro_year", False)},
+        "chart": "lines (bars for one year)"},
+    "company_vs_macro": {
+        "companies": (1, 1),
+        "answers": "One company's reported figure or ratio over years beside an indicator of an economy (its home "
+                   "country unless another area is named), in two small charts sharing the years; shown side by "
+                   "side, never as a cause.",
+        "use_when": ["Eurobank's net income against Greek GDP growth", "Inditex revenue and Spanish inflation",
+                     "Apple's revenue against US GDP since 2015"],
+        "not_when": "the company alone (metric_trend, ratio_trend); the economy alone (macro_trend)",
+        "params": {"company": ("company", True), "measure": ("metric_or_ratio", True), "indicator": ("indicator", True),
+                   "area": ("area", False), "from_year": ("year", False), "to_year": ("year", False)},
+        "chart": "two small charts, one above the other, sharing the years (never two y-axes)"},
 }
 
 ROUTING = """How to choose (the companies named are already resolved; only the candidates are offered):
@@ -172,7 +200,9 @@ ROUTING = """How to choose (the companies named are already resolved; only the c
   peer_scatter; the fastest growers -> growth_compare; which companies exist -> coverage.
 - One company: all its figures -> company_snapshot; one metric -> metric_trend; a ratio -> ratio_trend; against its
   sector or peers -> peer_benchmark; its share price -> price_history; P/E, P/B, dividend yield -> valuation;
-  where a figure comes from -> filing_source; its growth -> growth_compare.
+  where a figure comes from -> filing_source; its growth -> growth_compare; against GDP, inflation or another
+  indicator of its economy -> company_vs_macro.
+- No company, an economy's indicator (GDP, inflation, unemployment, debt, rates) -> macro_trend.
 - Two or more companies: a reported metric -> compare_companies; a ratio -> ratio_trend; growth -> growth_compare;
   share prices -> price_history; P/E, P/B, dividend yield -> valuation.
 - A forecast, advice, or anything not in the data -> decline; a question missing what it asks about -> ask back."""
@@ -201,18 +231,27 @@ class Values:
     currencies: set
     years: tuple              # (first, last) fiscal year with figures
     companies: set            # canonical IDs
+    indicators: dict = field(default_factory=dict)   # macro indicator -> (name, unit); empty without macro tables
+    areas: dict = field(default_factory=dict)        # macro area code -> name
+    macro_years: tuple = (None, None)
 
     @classmethod
     def load(cls, con: duckdb.DuckDBPyConnection) -> "Values":
         m = {r[0]: r[1:] for r in con.execute("SELECT metric, label, kind, unit_kind, applies_to FROM metrics").fetchall()}
         one = lambda sql: {r[0] for r in con.execute(sql).fetchall() if r[0] is not None}
+        tables = one("SELECT table_name FROM duckdb_tables()")
+        macro = {"macro", "macro_indicators", "macro_areas"} <= tables       # a database built without macro still works
         return cls(metrics=m,
                    countries=one("SELECT country FROM countries"),
                    regions=one("SELECT DISTINCT region FROM countries"),
                    sectors=one("SELECT DISTINCT sector FROM companies"),
                    currencies=one("SELECT DISTINCT currency FROM fx_rates") | {"EUR"},
                    years=con.execute("SELECT min(fiscal_year), max(fiscal_year) FROM figures").fetchone(),
-                   companies=one("SELECT company_id FROM companies WHERE company_id = canonical_id"))
+                   companies=one("SELECT company_id FROM companies WHERE company_id = canonical_id"),
+                   indicators={r[0]: (r[1], r[2]) for r in con.execute(
+                       "SELECT indicator, name, unit FROM macro_indicators").fetchall()} if macro else {},
+                   areas=dict(con.execute("SELECT area, name FROM macro_areas").fetchall()) if macro else {},
+                   macro_years=con.execute("SELECT min(year), max(year) FROM macro").fetchone() if macro else (None, None))
 
     def unit(self, measure: str) -> str:
         """'currency', 'currency_per_share', 'shares', 'percent' or 'multiple'."""
@@ -243,6 +282,26 @@ def _check(kind: str, v, vals: Values, problems: list[str], name: str):
         return v if v in RATIOS else bad(f"unknown ratio {v!r}")
     if kind == "measure":
         return v if v in vals.metrics or v in RATIOS or v in MARKET else bad(f"unknown measure {v!r}")
+    if kind == "metric_or_ratio":
+        return v if v in vals.metrics or v in RATIOS else bad(f"a reported metric or a ratio, not {v!r}")
+    if kind == "indicator":
+        return v if v in vals.indicators else bad(f"unknown indicator {v!r}")
+    if kind == "area":
+        return v if v in vals.areas else bad(f"no macro figures for {v!r}")
+    if kind == "areas":
+        v = [v] if isinstance(v, str) else v                  # one area named as a string
+        if not isinstance(v, list) or not v:
+            return bad("a list of areas is needed")
+        out = list(dict.fromkeys(v))
+        unknown = [a for a in out if a not in vals.areas]
+        if unknown:
+            return bad(f"no macro figures for {unknown}")
+        return out if len(out) <= MAX_AREAS else bad(f"at most {MAX_AREAS} areas")
+    if kind == "macro_year":
+        if not isinstance(v, int) or isinstance(v, bool):
+            return bad("a year is a whole number")
+        lo, hi = vals.macro_years
+        return v if lo is not None and lo <= v <= hi else bad(f"{v} is outside the years with macro figures ({lo}-{hi})")
     if kind == "year":
         if not isinstance(v, int) or isinstance(v, bool):
             return bad("a year is a whole number")
@@ -330,7 +389,7 @@ def validate(template: str, params: dict, vals: Values) -> dict:
                 problems.append(f"{name}: needed")
             out[name] = None
             continue
-        if kind not in ("companies", "conditions"):
+        if kind not in ("companies", "conditions", "areas"):
             if isinstance(v, list) and len(v) == 1:
                 v = v[0]                              # ["Technology"] for one sector: the sector
             if isinstance(v, (list, dict)):

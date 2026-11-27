@@ -184,6 +184,34 @@ def bars_and_line(x: list, bar_values: list, bar_name: str, line_values: list, l
     return fig
 
 
+def two_panels(x: list, top: list, top_name: str, bottom: list, bottom_name: str, title: str, top_percent: bool = False,
+               top_bars: bool = True, bottom_suffix: str = "", mode: str = "light") -> go.Figure:
+    """A company's figure above and an economy's indicator below, sharing the years (D92: two small charts, never two
+    y-axes). The top is an amount (bars, scaled to k/m/bn) or a ratio (a line, as a percentage); the bottom is the
+    indicator as its source publishes it (5.2 = 5.2%: the suffix only labels it)."""
+    t = THEMES[mode]
+    div, suffix = (1.0, "") if top_percent else scale(top)
+    ys = [None if v is None else v / div for v in top]
+    fmt = ".1%" if top_percent else ",.2f"
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.55, 0.45], vertical_spacing=0.1)
+    if top_bars:
+        fig.add_trace(go.Bar(x=x, y=ys, name=top_name, marker={"color": t["single"], "line": {"width": 0}},
+                             hovertemplate=f"<b>{top_name}</b><br>%{{x}}: %{{y:{fmt}}} {suffix}<extra></extra>"), row=1, col=1)
+    else:
+        fig.add_trace(go.Scatter(x=x, y=ys, name=top_name, mode="lines+markers", line={"width": 2, "color": t["single"]},
+                                 marker={"size": 8, "color": t["single"], "line": {"width": 2, "color": t["surface"]}},
+                                 hovertemplate=f"<b>{top_name}</b><br>%{{x}}: %{{y:{fmt}}}<extra></extra>"), row=1, col=1)
+    fig.add_trace(go.Scatter(x=x, y=bottom, name=bottom_name, mode="lines+markers", line={"width": 2, "color": t["ink"]},
+                             marker={"size": 8, "color": t["ink"], "line": {"width": 2, "color": t["surface"]}},
+                             hovertemplate=f"<b>{bottom_name}</b><br>%{{x}}: %{{y:,.2f}}{bottom_suffix}<extra></extra>"),
+                  row=2, col=1)
+    _layout(fig, title, mode, legend=False, height=540)         # each panel's axis title names it
+    fig.update_xaxes(type="category", showgrid=False)
+    fig.update_yaxes(title_text=f"{top_name} {suffix}".strip(), tickformat=".0%" if top_percent else ",.1f", row=1, col=1)
+    fig.update_yaxes(title_text=bottom_name, tickformat=",.1f", row=2, col=1)
+    return fig
+
+
 def segmented(parts: list[tuple[str, float]], title: str, mode: str = "light") -> go.Figure:
     """One whole split into its parts (6 or fewer, in the given order, the rest folded into the last part): each
     part's share printed inside it when it fits; the legend names them in order."""

@@ -73,15 +73,26 @@ DEMONYMS = {
     "SK": ["slovakia", "slovak"], "US": ["usa", "united states", "america", "american"],   # "US" only in capitals
     "JP": ["japan", "japanese"], "KR": ["korea", "south korea", "korean"], "CN": ["china", "chinese"],
     "MT": ["malta", "maltese"], "MC": ["monaco"], "JE": ["jersey"], "GG": ["guernsey"], "IM": ["isle of man"],
-    # not covered (yet): named so the agent says "no data" instead of a typo finding a neighbour (Austrlia -> Austria)
+    # D85: the SEC filers of the rest of the world
     "AU": ["australia", "australian"], "CA": ["canada", "canadian"], "IN": ["india", "indian"],
-    "BR": ["brazil", "brazilian"], "MX": ["mexico", "mexican"], "RU": ["russia", "russian"], "TR": ["turkey", "turkish"],
-    "ZA": ["south africa", "south african"], "SG": ["singapore"], "HK": ["hong kong"], "TW": ["taiwan", "taiwanese"],
-    "IL": ["israel", "israeli"], "AR": ["argentina", "argentinian"], "SA": ["saudi arabia", "saudi"],
-    "AE": ["uae", "emirates"], "NZ": ["new zealand"], "UA": ["ukraine", "ukrainian"], "BG": ["bulgaria", "bulgarian"],
-    "HR": ["croatia", "croatian"], "RS": ["serbia", "serbian"],
+    "BR": ["brazil", "brazilian"], "MX": ["mexico", "mexican"], "ZA": ["south africa", "south african"],
+    "SG": ["singapore"], "HK": ["hong kong"], "TW": ["taiwan", "taiwanese"], "IL": ["israel", "israeli"],
+    "AE": ["uae", "united arab emirates", "emirates"], "CL": ["chile", "chilean"], "CO": ["colombia", "colombian"],
+    "PE": ["peru", "peruvian"], "UY": ["uruguay", "uruguayan"], "MY": ["malaysia", "malaysian"],
+    "ID": ["indonesia", "indonesian"], "TH": ["thailand", "thai"], "PH": ["philippines", "filipino"],
+    "KH": ["cambodia", "cambodian"], "KZ": ["kazakhstan", "kazakh"], "MO": ["macao", "macau"], "JO": ["jordan"],
+    "BM": ["bermuda"], "KY": ["cayman islands", "cayman"], "VG": ["british virgin islands"], "BS": ["bahamas"],
+    "PA": ["panama", "panamanian"], "CR": ["costa rica", "costa rican"], "MH": ["marshall islands"],
+    "GI": ["gibraltar"],
+    # not covered: named so the agent says "no data" instead of a typo finding a neighbour (Austrlia -> Austria);
+    # Argentina and Turkey are left out on purpose (D85: hyperinflation)
+    "RU": ["russia", "russian"], "TR": ["turkey", "turkish"], "AR": ["argentina", "argentinian"],
+    "SA": ["saudi arabia", "saudi"], "NZ": ["new zealand"], "UA": ["ukraine", "ukrainian"],
+    "BG": ["bulgaria", "bulgarian"], "HR": ["croatia", "croatian"], "RS": ["serbia", "serbian"],
 }
-REGIONS = {"Europe": ["europe", "european"], "North America": ["north america", "north american"], "Asia": ["asia", "asian"]}
+REGIONS = {"Europe": ["europe", "european"], "North America": ["north america", "north american"],
+           "South America": ["south america", "south american"], "Asia": ["asia", "asian"],
+           "Africa": ["africa", "african"], "Oceania": ["oceania"]}
 GROUP_NAMES = {name: words for name, (_, _, words, _) in GROUPS.items()}
 # place phrases of two or more words: claimed before any company, so "Hong Kong" is never a company called "Hong Kong
 # ..." and "Southern European" never Southern Company; a longer company name that contains one still matches first
@@ -101,6 +112,31 @@ SECTORS = {
     "Financial Services": ["financial", "financials", "insurance", "insurers", "asset management"],
 }
 BANK_WORDS = ["bank", "banks", "banking", "lenders", "trapeza", "trapezes", "trapezon", "trapezas"]
+# macro indicators (D97, phase 5b step 1): English phrases matched whole, longest first ("gdp growth" before "gdp");
+# Greek by the start of the word after transliteration (case endings vary: πληθωρισμός, πληθωρισμού)
+INDICATOR_WORDS = {
+    "gdp_growth": ["gdp growth", "economic growth", "growth of the economy", "real growth"],
+    "gdp_per_capita_usd": ["gdp per capita", "gdp per head", "income per person", "per capita income"],
+    "gdp_usd": ["gdp", "gross domestic product", "size of the economy"],
+    "inflation": ["inflation", "consumer prices", "cpi"],
+    "unemployment": ["unemployment", "unemployment rate", "jobless rate", "joblessness"],
+    "government_debt_pct_gdp": ["government debt", "public debt", "national debt", "sovereign debt", "debt to gdp"],
+    "lending_rate": ["lending rate", "lending rates", "interest rate", "interest rates", "borrowing costs"],
+    "real_interest_rate": ["real interest rate", "real interest rates"],
+    "current_account_pct_gdp": ["current account", "current account balance"],
+    "exports_pct_gdp": ["exports"], "imports_pct_gdp": ["imports"],
+    "population": ["population"],
+    "npl_ratio": ["non performing loans", "nonperforming loans", "npl ratio", "npls", "bad loans"],
+    "private_credit_pct_gdp": ["private credit", "credit to the private sector"],
+    "market_cap_pct_gdp": ["market capitalisation to gdp", "market cap to gdp", "stock market to gdp"],
+    "investment_pct_gdp": ["capital formation", "investment to gdp"],
+}
+GREEK_INDICATOR_STEMS = {    # transliterated stems (agent.entities.norm): ΑΕΠ, ανάπτυξη, πληθωρισμός, ανεργία, χρέος...
+    "gdp_growth": ["anaptyx", "anaptix"], "gdp_usd": ["aep"], "inflation": ["plithorism"], "unemployment": ["anergi"],
+    "government_debt_pct_gdp": ["chreos", "xreos", "chreous", "xreous"], "lending_rate": ["epitoki"],
+    "population": ["plithysm", "plithism"], "npl_ratio": ["kokkina daneia", "kokkinon daneion"],
+    "exports_pct_gdp": ["exagog"], "imports_pct_gdp": ["eisagog"],
+}
 # one-word company names that are everyday English: a company only when written with a capital ("Orange's revenue"),
 # never in lower case ("a high margin", "the capital ratio", "a solar company")
 CAPITALISED_ONLY = set("""
@@ -112,6 +148,9 @@ PLACE_KEY = {w: (kind, key) for kind, d in (("country", DEMONYMS), ("region", RE
                                              ("sector", SECTORS))
              for key, names in d.items() for n in names for w in n.split() if w not in COMMON or len(n.split()) == 1}
 PLACE_WORDS = set(PLACE_KEY)
+# countries and continents by their words, longest first (resolve): each phrase takes its words before a shorter one
+PLACE_PHRASES = sorted(((n, kind, key) for kind, d in (("country", DEMONYMS), ("region", REGIONS))
+                        for key, names in d.items() for n in names), key=lambda x: -len(x[0]))
 # words that are a place by themselves ("Nordic", "Greek"), not only part of one ("southern" in "Southern Europe")
 SINGLE_PLACES = {n for d in (DEMONYMS, REGIONS, GROUP_NAMES, SECTORS) for names in d.values() for n in names
                  if " " not in n}
@@ -186,6 +225,7 @@ class Resolution:
     undefined: list = field(default_factory=list)      # "emerging markets": the agent asks which countries are meant
     sectors: list = field(default_factory=list)
     banks: bool = False
+    indicators: list = field(default_factory=list)     # macro indicators named: "GDP growth", "πληθωρισμός" (D97)
     how: dict = field(default_factory=dict)            # company ID -> 'exact', 'typo', 'prefix', 'ticker'
     unknown: list = field(default_factory=list)        # capitalised names that matched nothing: "Siemens"
 
@@ -316,17 +356,25 @@ class Resolver:
         text = " " + " ".join(place_word(w) for w, u in zip(words, used) if not u) + " " + " ".join(claimed) + " "
         text = self._groups(text, r)                      # groups first: "Southern Europe" is not all of Europe
         text = self._greek(text, r)
-        for code, names in DEMONYMS.items():
-            if any(f" {n} " in text for n in names) and code not in r.countries:
-                r.countries.append(code)
+        # countries and continents together, the longest words first, each taking its words: "North America" is the
+        # continent, not also "America" (the US); "South African" is the country, not also "African" (the continent)
+        place_text = text
+        for n, kind, key in PLACE_PHRASES:
+            if f" {n} " in place_text:
+                found_in = r.countries if kind == "country" else r.regions
+                if key not in found_in:
+                    found_in.append(key)
+                place_text = place_text.replace(f" {n} ", " ")
+        r.countries.sort(key=lambda c: (c not in DEMONYMS, list(DEMONYMS).index(c) if c in DEMONYMS else 0))
+        r.regions.sort(key=lambda k: list(REGIONS).index(k) if k in REGIONS else -1)
         if re.search(r"(?<![A-Za-z])U\.?S\.?(?![A-Za-z])", question) and "US" not in r.countries:
             r.countries.append("US")
-        r.regions += [k for k, names in REGIONS.items() if any(f" {n} " in text for n in names) and k not in r.regions]
         r.sectors = [k for k, names in SECTORS.items() if any(f" {n} " in text for n in names)]
         r.banks = any(f" {n} " in text for n in BANK_WORDS)
+        ind_words = self._indicators(text, r)
         # names nothing matched ("Siemens", "Samsung Electronics"): the agent says they are not in the data
         unused = set(text.split()) | {w for g in r.groups for w in " ".join(GROUP_NAMES[g]).split()}
-        free = unused - COMMON - SINGLE_PLACES             # "Southern Copper" is reported whole, not as "Copper"
+        free = unused - COMMON - SINGLE_PLACES - ind_words  # "Southern Copper" is reported whole, not as "Copper"
         free -= {w for phrase in claimed for w in phrase.split()}    # "Hong Kong", "Western European": places
         asked = re.sub(r"(?<![A-Za-z])U\.?S\.?(?![A-Za-z])", " ", question)
         for run in re.findall(r"[A-Z][\w&.\-]*(?:\s+[A-Z][\w&.\-]*)*", asked):
@@ -339,6 +387,26 @@ class Resolver:
                 if name not in r.unknown:
                     r.unknown.append(name)
         return r
+
+    @staticmethod
+    def _indicators(text: str, r: Resolution) -> set:
+        """Macro indicators named, longest phrase first, each phrase taking its words; returns the words used, so a
+        capitalised "GDP" is an indicator, never an unknown company."""
+        used, rest = set(), text
+        for phrase, key in sorted(((p, k) for k, ps in INDICATOR_WORDS.items() for p in ps), key=lambda x: -len(x[0])):
+            if f" {phrase} " in rest:
+                if key not in r.indicators:
+                    r.indicators.append(key)
+                used.update(phrase.split())
+                rest = rest.replace(f" {phrase} ", " ")
+        for key, stems in GREEK_INDICATOR_STEMS.items():
+            for s in stems:
+                hit = [w for w in rest.split() if w.startswith(s)] if " " not in s else ([s] if f" {s}" in rest else [])
+                if hit:
+                    if key not in r.indicators:
+                        r.indicators.append(key)
+                    used.update(w for h in hit for w in h.split())
+        return used
 
     @staticmethod
     def _groups(text: str, r: Resolution) -> str:

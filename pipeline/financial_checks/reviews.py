@@ -11,6 +11,9 @@ REVIEWED = paths.REVIEWED_WARNINGS
 VOLATILE = {"cash", "operating_cash_flow", "capex", "dividends_paid", "operating_income"}
 SECTOR_TOP_LINES = {"InsuranceRevenue", "RentalIncomeFromInvestmentProperty", "RentalIncome", "OperatingLeaseLeaseIncome",
                     "FeeAndCommissionIncome", "RevenueAndOperatingIncome", "RevenueFromInterest"}
+# the report's own cash-and-equivalents line (IFRS and US GAAP); with restricted cash where that is the tagged total
+BANK_CASH_TAGS = {"CashAndCashEquivalents", "CashAndCashEquivalentsAtCarryingValue",
+                  "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"}
 
 
 def explain(issues: pd.DataFrame, w: pd.DataFrame, y: pd.DataFrame, reviewed: pd.DataFrame | None = None) -> pd.DataFrame:
@@ -73,6 +76,12 @@ def explain(issues: pd.DataFrame, w: pd.DataFrame, y: pd.DataFrame, reviewed: pd
                 e = "within the usual EPS bases (preferred dividends, hybrid coupons, share weighting)"
         elif r.check == "vs_yahoo" and row is not None and (near(row.value_reported, yv) or near(row.value_latest, yv)):
             e = "Yahoo uses the other report's figure (original or restated)"
+        elif (r.check == "vs_yahoo" and r.metric == "cash" and row is not None and bool(row.get("is_bank"))
+              and str(row.get("concept", "")).split(":")[-1] in BANK_CASH_TAGS and ydiff is not None and pd.notna(ydiff)
+              and ydiff < 0):
+            # banks only, our figure the report's own cash and cash equivalents, and below Yahoo's, never above:
+            # Yahoo's line adds deposits with other banks and central banks (OTP, RBC, TD, Itau: 7-60% of Yahoo's)
+            e = "a bank's cash and cash equivalents as its report defines them; Yahoo's cash line adds deposits with banks"
         elif r.check == "vs_yahoo" and r.metric == "revenue" and row is not None and str(row.get("concept", "")).split(":")[-1] in SECTOR_TOP_LINES:
             e = "revenue is the sector's top line (D40: insurance revenue, rental income, fee income); Yahoo's total is defined differently"
         out.at[i, "explanation"] = e

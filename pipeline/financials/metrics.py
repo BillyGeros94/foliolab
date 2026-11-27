@@ -6,9 +6,9 @@ import pandas as pd
 
 from pipeline.financials.common import (BALANCE, DISCONTINUED, NCI_INCOME, PART_SUMS, PART_SUM_CONCEPTS,
                                         RECONCILE_CONCEPTS, REVENUE_PARTS, currency_of, log, unit_kind)
-from pipeline.financials.tags import (_choose, _part_as_printed, eps_unit_slips, part_sum, pick,
-                                      relabel_foreign_unit, reporting_currency, revenue_not_a_fragment,
-                                      statements_years_only)
+from pipeline.financials.tags import (_choose, _part_as_printed, eps_unit_slips, filing_currencies, part_sum,
+                                      per_share_label_copies, pick, relabel_foreign_unit, reporting_currency,
+                                      revenue_not_a_fragment, statements_years_only)
 from pipeline.financials.balance import assets_equal_to_equity, net_income_after_minorities, reconcile_balance
 
 
@@ -27,6 +27,7 @@ def company_metrics(facts: pd.DataFrame, fiscal_ends: list, mmap: pd.DataFrame, 
     facts = facts[facts.concept.isin(needed) & facts.end.isin(fiscal_ends)]      # filter once: much faster
     facts = statements_years_only(facts, fiscal_ends)
     facts = eps_unit_slips(facts)
+    facts = per_share_label_copies(facts)
     by_end = dict(tuple(facts.groupby("end")))
     # candidates for every metric at once (one merge per company instead of one per metric and year)
     kinds = {u: unit_kind(u) for u in facts.unit.unique()}
@@ -42,6 +43,7 @@ def company_metrics(facts: pd.DataFrame, fiscal_ends: list, mmap: pd.DataFrame, 
         facts_end = by_end.get(end, facts.iloc[0:0])
         got = {}
         cur, used = reporting_currency(facts_end, end)
+        by_filing = filing_currencies(facts_end)
         for d in defs.itertuples():
             if d.applies_to == "banks" and not is_bank:
                 continue
@@ -60,7 +62,7 @@ def company_metrics(facts: pd.DataFrame, fiscal_ends: list, mmap: pd.DataFrame, 
             if r and d.metric == "revenue":
                 r = revenue_not_a_fragment(r, c, end)
             if r:
-                relabel_foreign_unit(r, cur, used)
+                relabel_foreign_unit(r, cur, used, by_filing)
                 got[d.metric] = r
         # derived values, only when the reported one is missing
         same = lambda a, b: a and b and a["unit"] == b["unit"]
@@ -100,7 +102,7 @@ def company_metrics(facts: pd.DataFrame, fiscal_ends: list, mmap: pd.DataFrame, 
                     items = [_part_as_printed(p, end) for p in items]
                 row = part_sum(items)
                 if ukind == "currency_per_share":
-                    relabel_foreign_unit(row, cur, used)
+                    relabel_foreign_unit(row, cur, used, by_filing)
                     if cur and currency_of(row["unit"]) != cur:
                         continue                       # EPS printed only in another currency (Astarta: EUR, statements in UAH)
                 got[metric] = row

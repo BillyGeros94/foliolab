@@ -66,10 +66,13 @@ def check_sign(w: pd.DataFrame) -> list[dict]:
         corr = w[(w.company_id == idx[0]) & (w.fiscal_year_end == idx[1]) & (w.metric == "net_income")]
         if "correction" in corr and corr.correction.fillna("").str.contains("sign confirmed").any():
             continue                             # the filing's own owners + minorities = total proves the signs
-        out.append(issue("sign", "warning" if backed else "error", idx[0], idx[1], "net_income",
+        # a reviewed value fix that sets this very figure (FEMSA 2020, no EPS tagged): still a warning, so it needs its review too
+        fixed = "correction" in corr and corr.correction.fillna("").str.contains("value_fix: the filing's own fact").any()
+        out.append(issue("sign", "warning" if backed or fixed else "error", idx[0], idx[1], "net_income",
                          f"net income {ni:,.0f} vs including minorities {nic:,.0f} ({k})"
                          + (": EPS agrees with net income (minorities larger than the parent's result, or a wrong "
-                            "including-minorities tag)" if backed else ": one tag has the wrong sign")))
+                            "including-minorities tag)" if backed else ": a reviewed value fix confirms net income" if fixed
+                            else ": one tag has the wrong sign")))
     return out
 
 
@@ -193,6 +196,44 @@ IN_LINE = "the one in line with the company's other years"
 
 
 NOT_SCALED = {"eps_basic", "eps_diluted", "shares_weighted_basic"}    # splits change these by whole ratios
+
+
+RESTATED_ALONE = 0.20          # revenue moved this much by a later report
+OTHER_LINES = ("operating_income", "profit_before_tax", "net_income", "total_assets", "operating_cash_flow")
+
+
+def check_revenue_restated(w: pd.DataFrame) -> list[dict]:
+    """A later report changes a year's revenue by over 20% and no other line of that year (battery 2026-11-24: Lumo's
+    2024 revenue x1.3 in the new report was published, nothing else objected). A real restatement (gross to net,
+    a business sold) puts the year on the next year's basis, so the restated figure lies closer to the next year's
+    revenue than the first one did: then it is no finding. Otherwise a warning, for a person."""
+    out = []
+    if "value_reported" not in w.columns:
+        return out
+    x = w.assign(e=w.fiscal_year_end.astype(str).str[:10])
+    rev = x[x.metric == "revenue"].sort_values(["company_id", "e"])
+    rev = rev.assign(next=rev.groupby("company_id").value.shift(-1))
+    r = rev[rev.value_reported.notna() & (rev.value_reported != 0) & rev.value.notna()]
+    ratio = (r.value / r.value_reported).abs()
+    r = r[(ratio - 1).abs() > RESTATED_ALONE]
+    ratio = ratio[r.index]
+    slip = pd.Series(False, index=r.index)
+    for k in (10, 100, 1000, 1e6):                 # a power of ten is restated_scale's, not this check's
+        slip |= ((ratio / k - 1).abs() < 0.02) | ((ratio * k - 1).abs() < 0.02)
+    r = r[~slip]
+    if r.empty:
+        return out
+    o = x[x.metric.isin(OTHER_LINES) & x.value_reported.notna()]
+    o = o.assign(moved=(o.value - o.value_reported).abs() > 0.01 * o.value_reported.abs())
+    agg = o.groupby(["company_id", "e"]).agg(n=("metric", "size"), moved=("moved", "sum"))
+    r = r.join(agg, on=["company_id", "e"])
+    for q in r[(r.n >= 2) & (r.moved == 0)].itertuples():
+        if pd.notna(q.next) and abs(q.next / q.value - 1) < abs(q.next / q.value_reported - 1):
+            continue                               # the restatement fits the next year: a new basis, not a slip
+        out.append(issue("revenue_restated", "warning", q.company_id, q.fiscal_year_end, "revenue",
+                         f"a later report has {q.value:,.0f} for the first report's {q.value_reported:,.0f} and no other line of the year moved"
+                         + ("" if pd.isna(q.next) else f"; the next year's {q.next:,.0f} fits the first figure better")))
+    return out
 
 
 def check_restated_scale(w: pd.DataFrame) -> list[dict]:
@@ -364,6 +405,11 @@ PAID_FROM_EARLIER = "covered by the year before's total assets"
 SHELL_CONFIRMED = "cash burnt on a tiny asset base that Yahoo confirms"
 
 
+# Currencies of hundreds or thousands of units to the euro, where 100 trillion is an ordinary large company (Ecopetrol:
+# COP 118 trillion of assets, about EUR 25bn; D85 brought Colombian, Chilean and Kazakh SEC filers)
+MANY_UNITS_PER_EUR = {"JPY", "KRW", "HUF", "ISK", "IDR", "COP", "CLP", "KZT"}
+
+
 def check_plausibility(w: pd.DataFrame) -> list[dict]:
     out = []
     for r in w.itertuples():
@@ -376,6 +422,6 @@ def check_plausibility(w: pd.DataFrame) -> list[dict]:
                              f"negative cash {r.value:,.0f} (net of bank overdrafts, as IAS 7 allows)"))
         if r.metric == "revenue" and r.value < 0:          # can be genuine: a contract reversal (Nanobiotix 2024)
             out.append(issue("plausibility", "warning", r.company_id, r.fiscal_year_end, r.metric, f"negative revenue {r.value:,.0f}"))
-        if abs(r.value) >= 1e14 and r.unit not in ("JPY", "KRW", "HUF", "ISK", "IDR"):
+        if abs(r.value) >= 1e14 and r.unit not in MANY_UNITS_PER_EUR:
             out.append(issue("plausibility", "error", r.company_id, r.fiscal_year_end, r.metric, f"implausibly large {r.value:,.0f} {r.unit}"))
     return out

@@ -62,14 +62,18 @@ header[data-testid="stHeader"] button, header[data-testid="stHeader"] a { pointe
 [data-testid="stLayoutWrapper"]:has(> .st-key-topbar) { position: sticky; top: 0; z-index: 1000; background: var(--bg); }
 .st-key-topbar { border-bottom: 1px solid var(--line); padding: .6rem 0; }
 .st-key-newchat button p { color: var(--bg) !important; }
-.st-key-totop { display: none; }
+.st-key-totop, .st-key-tonew { display: none; }
 .st-key-method button { border: 0 !important; background: transparent !important; min-height: 2.15rem; padding: 0 .4rem; }
 .st-key-method button p { font-size: .85rem; color: var(--muted); }
 .st-key-method button:hover p { color: var(--ink); }
 .st-key-method button [data-testid="stIconMaterial"] { display: none; }
-[data-testid="stPopoverBody"] { max-width: 440px; border: 1px solid var(--line); border-radius: 12px; }
-[data-testid="stPopoverBody"] p { font-size: .86rem; line-height: 1.55; color: var(--ink2);
+/* the Method panel is drawn outside the app, where the page's theme cannot be read (light-dark() would always pick
+   the light colour): its colours come from the panel's own text colour, which Streamlit sets for the theme */
+[data-testid="stPopoverBody"] { max-width: 440px; border: 1px solid color-mix(in srgb, currentColor 12%%, transparent);
+  border-radius: 12px; }
+[data-testid="stPopoverBody"] p { font-size: .86rem; line-height: 1.55; color: color-mix(in srgb, currentColor 82%%, transparent);
   font-family: 'Inter', system-ui, sans-serif; }
+[data-testid="stPopoverBody"] .note { color: color-mix(in srgb, currentColor 60%%, transparent); }
 .st-key-currency [data-baseweb="select"] > div { background: transparent; border: 1px solid var(--line);
   border-radius: 999px; min-height: 2.15rem; font-size: .85rem; }
 .st-key-newchat button { border-radius: 999px; min-height: 2.15rem; font-size: .85rem; }
@@ -296,7 +300,8 @@ def methodology():
         "Share prices from Yahoo Finance.\n\n"
         "**Numbers.** Every figure is the company's own reported figure; a language model only chooses how to "
         "answer and writes the commentary, which may quote only numbers present in the data.\n\n"
-        "**Currencies.** ECB reference rates: income and cash flows at the fiscal-year average, balance sheets "
+        "**Currencies.** ECB reference rates; for currencies the ECB does not publish, the IMF's rates (and the "
+        "Federal Reserve's for the Taiwan dollar). Income and cash flows at the fiscal-year average, balance sheets "
         "at the year-end rate, prices at the day's rate. Reported values are always shown beside.\n\n"
         "**Limits.** No forecasts, no investment advice; German, Swiss and Irish companies only where they file "
         "with the SEC.")
@@ -324,6 +329,19 @@ def main():
                 st.markdown(m["text"])
             else:
                 show_reply(m["reply"], i, last=i == len(msgs) - 1, animate=i == animate)
+    if animate is not None and animate >= 1:
+        # a new answer: bring its question to the top of the view (below the pinned bar), so the answer is read from
+        # its start; the page otherwise stays where it was and the answer appears out of sight below (2026-11-22).
+        # Only on the run that drew the new answer: scrolling afterwards is never touched.
+        with st.container(key="tonew"):
+            import streamlit.components.v1 as components
+            components.html(
+                "<script>const d = window.parent.document, i = %d;"
+                "const go = () => { const c = d.querySelector('[data-testid=stAppScrollToBottomContainer]'),"
+                " m = d.querySelectorAll('[data-testid=stChatMessage]')[i]; if (!c || !m) return;"
+                " const bar = d.querySelector('.st-key-topbar'), off = bar ? bar.getBoundingClientRect().height + 16 : 80;"
+                " c.scrollTo({top: m.getBoundingClientRect().top - c.getBoundingClientRect().top + c.scrollTop - off}); };"
+                "[60, 400].forEach(ms => setTimeout(go, ms));</script>" % (animate - 1), height=0)
     question = st.chat_input(f"Ask {BRAND} about a company, a country or a sector") or st.session_state.pop("pending", None)
     if not question:
         return

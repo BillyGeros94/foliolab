@@ -367,6 +367,32 @@ def test_net_income_from_profit_minus_minorities_of_the_same_filing():
     assert got["net_income"]["value"] == 600.0 and not got["net_income"]["derived"]
 
 
+def test_net_income_minus_redeemable_or_continuing_minorities():
+    """D85 filers tag the minorities' share under second-choice tags; the total tag still wins when both are there."""
+    from pipeline.build_financials import net_income_after_minorities
+    dur = lambda tax, c, v: {"taxonomy": tax, "concept": c, "period_type": "duration", "start": date(2024, 1, 1), "end": E24,
+                             "unit": "USD", "value": v, "filing_id": "k24", "filed": date(2025, 2, 1), "current_end": E24}
+    ni = lambda tax, v: {"net_income": {"value": v, "value_reported": v, "value_latest": v, "unit": "USD",
+                                        "concept": f"{tax}:ProfitLoss", "derived": False, "filing_id": "k24",
+                                        "filing_id_latest": "k24", "correction": ""}}
+    # Hamilton 2024: redeemable minorities only
+    got = ni("us-gaap", 613.2)
+    net_income_after_minorities(got, pd.DataFrame([dur("us-gaap", "ProfitLoss", 613.2), dur(
+        "us-gaap", "NetIncomeLossAttributableToRedeemableNoncontrollingInterest", 212.7)]), E24)
+    assert abs(got["net_income"]["value"] - 400.5) < 1e-6 and got["net_income"]["derived"]
+    # FEMSA 2024: the continuing-operations share
+    got = ni("ifrs-full", 40236.0)
+    net_income_after_minorities(got, pd.DataFrame([dur("ifrs-full", "ProfitLoss", 40236.0), dur(
+        "ifrs-full", "ProfitLossFromContinuingOperationsAttributableToNoncontrollingInterests", 13501.0)]), E24)
+    assert got["net_income"]["value"] == 26735.0
+    # both: the total minorities' share is taken
+    got = ni("us-gaap", 1000.0)
+    net_income_after_minorities(got, pd.DataFrame([
+        dur("us-gaap", "NetIncomeLossAttributableToNoncontrollingInterest", 300.0),
+        dur("us-gaap", "NetIncomeLossAttributableToRedeemableNoncontrollingInterest", 100.0)]), E24)
+    assert got["net_income"]["value"] == 700.0
+
+
 def test_eps_off_by_1000_when_shares_come_from_the_other_filing():
     from pipeline.build_financials import correct_share_scale
     mk = lambda m, rep, lat: {"fiscal_year_end": E24, "metric": m, "value": rep if rep is not None else lat,
@@ -400,6 +426,24 @@ def test_report_currency_preferred_and_slipped_eps_unit_relabelled():
     assert eur["unit"] == "EUR/shares"
 
 
+def test_eps_in_the_currency_of_the_later_report_it_comes_from_keeps_its_label():
+    from pipeline.financials.tags import filing_currencies, relabel_foreign_unit
+    # Vipshop 2014: its own FY2014 report is in USD; the EPS exists only in the FY2016 report, in CNY
+    f = pd.DataFrame({"unit": ["USD", "USD", "CNY", "CNY"], "filing_id": ["fy14", "fy14", "fy16", "fy16"]})
+    by_filing = filing_currencies(f)
+    eps = {"unit": "CNY/shares", "filing_id": "fy16", "correction": ""}
+    relabel_foreign_unit(eps, "USD", {"USD"}, by_filing)
+    assert eps["unit"] == "CNY/shares" and eps["correction"] == ""
+    slip = {"unit": "AED/shares", "filing_id": "fy14", "correction": ""}   # a label no amount of its filing uses
+    relabel_foreign_unit(slip, "USD", {"USD"}, by_filing)
+    assert slip["unit"] == "USD/shares"
+    # Lanakam 2021: a EUR report with one stray 'EGP' amount; that stray fact must not vouch for an EGP EPS
+    g = pd.DataFrame({"unit": ["EUR", "EUR", "EUR", "EGP"], "filing_id": ["fy21"] * 4})
+    egp = {"unit": "EGP/shares", "filing_id": "fy21", "correction": ""}
+    relabel_foreign_unit(egp, "EUR", {"EUR"}, filing_currencies(g))
+    assert egp["unit"] == "EUR/shares"
+
+
 def test_sign_confirmed_by_the_filing_is_not_flipped():
     from pipeline.build_financials import correct_net_income_sign, net_income_after_minorities
     dur = lambda c, v: {"taxonomy": "ifrs-full", "concept": c, "period_type": "duration", "start": date(2024, 1, 1), "end": E24,
@@ -427,6 +471,9 @@ def test_revenue_fragment_replaced_by_the_filing_total_but_net_totals_kept():
     # Mastercard: net revenue 16.9bn below gross 25.0bn (0.68): a real net total, kept
     c = pd.DataFrame([dur("Revenues", 16.88e9, 1), dur("RevenueFromContractWithCustomerExcludingAssessedTax", 24.98e9, 2)])
     assert revenue_not_a_fragment(_choose(c, E24), c, E24)["value"] == 16.88e9
+    # a reviewed override (priority 0) is never overruled: Nomura FY2025 net revenue 1.89tn, gross revenues 4.74tn
+    c = pd.DataFrame([dur("NetRevenueSummaryOfBusinessResults", 1.892e12, 0), dur("Revenues", 4.737e12, 5)])
+    assert revenue_not_a_fragment(_choose(c, E24), c, E24)["value"] == 1.892e12
 
 
 def test_company_map_override_on_top():
@@ -591,6 +638,39 @@ def test_parent_equity_is_total_equity_minus_minorities_when_the_tag_is_another_
                            {"concept": "Equity", "filing_id": "F1", "end": "2023-03-31", "value": 1000.0},
                            {"concept": "EquityAttributableToOwnersOfParent", "filing_id": "F1", "end": "2023-03-31", "value": 400.0}])
     assert correct_parent_equity(holding, facts2)[0]["value_reported"] == 400.0
+
+
+def _equity_year(owners_concept, owners, total, ni, ni_incl, end="2024-12-31"):
+    r = lambda metric, v, concept: {"fiscal_year_end": end, "metric": metric, "value": v, "value_reported": v, "value_latest": v,
+                                    "filing_id": "F1", "filing_id_latest": "F1", "correction": None, "concept": concept}
+    return [r("equity_parent", owners, owners_concept), r("total_equity", total, "ifrs-full:Equity"),
+            r("net_income", ni, "x"), r("net_income_incl_minorities", ni_incl, "y")]
+
+
+def test_own_owners_line_is_kept_when_profit_shows_minorities_under_another_tag():
+    from pipeline.build_financials import correct_parent_equity
+    # Brookfield Renewable 2024: owners 3.6bn of 36.5bn; no standard minorities line; profit split shows minorities (D91)
+    rows = _equity_year("ifrs-full:EquityAttributableToOwnersOfParent", 3.604e9, 36.456e9, 85e6, 3e6)
+    facts = pd.DataFrame([{"concept": "Equity", "filing_id": "F1", "end": "2024-12-31", "value": 36.456e9},
+                          {"concept": "EquityAttributableToOwnersOfParent", "filing_id": "F1", "end": "2024-12-31", "value": 3.604e9}])
+    assert correct_parent_equity(rows, facts)[0]["value_reported"] == 3.604e9
+
+
+def test_owners_equity_from_total_equity_subtracts_or_drops_the_minorities():
+    from pipeline.build_financials import owners_equity_from_total
+    eq = lambda n=None: pd.DataFrame([{"concept": "Equity", "filing_id": "F1", "end": "2024-12-31", "value": 1000.0}]
+                                     + ([{"concept": "NoncontrollingInterests", "filing_id": "F1", "end": "2024-12-31", "value": n}]
+                                        if n is not None else []))
+    # minorities' equity tagged: subtracted
+    out = owners_equity_from_total(_equity_year("ifrs-full:Equity", 1000.0, 1000.0, 90.0, 100.0), eq(80.0))
+    ep = [r for r in out if r["metric"] == "equity_parent"][0]
+    assert ep["value_reported"] == 920.0 and ep["derived"] and "D91" in ep["correction"]
+    # minorities in profit, none tagged in the balance sheet: dropped (Brookfield Corp)
+    out = owners_equity_from_total(_equity_year("ifrs-full:Equity", 1000.0, 1000.0, 37.0, 100.0), eq())
+    assert not [r for r in out if r["metric"] == "equity_parent"]
+    # no minorities in profit and none tagged: total equity is the owners'
+    out = owners_equity_from_total(_equity_year("ifrs-full:Equity", 1000.0, 1000.0, 100.0, 100.0), eq())
+    assert [r for r in out if r["metric"] == "equity_parent"][0]["value_reported"] == 1000.0
 
 
 def test_eps_checked_against_the_shares_of_that_year():
@@ -841,6 +921,25 @@ def test_eps_with_a_plain_currency_unit_is_per_share():
     f = pd.DataFrame({"concept": ["BasicEarningsLossPerShare", "Revenue"], "unit": ["EUR", "EUR"]})
     out = eps_unit_slips(f)
     assert unit_kind(out.unit[0]) == "currency_per_share" and out.unit[1] == "EUR"
+
+
+def test_a_per_share_figure_copied_under_a_second_currency_is_dropped():
+    from pipeline.financials.tags import per_share_label_copies
+    # Volaris: the FY2022 report (in USD) tags 2020 EPS -0.191 as USD and again as MXN; the FY2021 report (in MXN)
+    # gives -4.203 MXN and a real translation, 0.211 USD
+    row = lambda fid, concept, unit, v: {"filing_id": fid, "concept": concept, "unit": unit, "start": "2020-01-01",
+                                         "end": "2020-12-31", "value": v}
+    f = pd.DataFrame([row("fy22", "ProfitLoss", "USD", -191.7e6), row("fy22", "Revenue", "USD", 2.0e9),
+                      row("fy22", "BasicEarningsLossPerShare", "USD/shares", -0.191),
+                      row("fy22", "BasicEarningsLossPerShare", "MXN/shares", -0.191),
+                      row("fy21", "ProfitLoss", "MXN", -4.29e9),
+                      row("fy21", "BasicEarningsLossPerShare", "MXN/shares", -4.203),
+                      row("fy21", "BasicEarningsLossPerShare", "USD/shares", -0.211)])
+    out = per_share_label_copies(f)
+    eps = out[out.concept == "BasicEarningsLossPerShare"]
+    assert sorted(zip(eps.filing_id, eps.unit, eps.value)) == [("fy21", "MXN/shares", -4.203), ("fy21", "USD/shares", -0.211),
+                                                              ("fy22", "USD/shares", -0.191)]
+    assert len(out) == len(f) - 1
 
 
 def test_owners_equity_derived_only_without_minorities_in_profit():
@@ -1142,3 +1241,33 @@ def test_fiscal_year_name_early_january_is_the_year_before():
     assert fiscal_year_of(date(2024, 1, 7)) == 2023
     assert fiscal_year_of(date(2024, 1, 28)) == 2024         # Nvidia: fiscal 2024 ended on 28 January 2024
     assert fiscal_year_of(date(2010, 12, 31)) == 2010
+
+
+def test_a_summary_of_business_results_is_not_reconciled_as_a_balance_sheet():
+    """D93: ORIX and Nomura (US GAAP) are read from the tagged summary: total assets and owners' equity only. The
+    reconciliation must not make owners' equity the total equity nor derive liabilities from it."""
+    from pipeline.build_financials import reconcile_balance
+    s = lambda c, v: {**_sec(c, v), "taxonomy": "jpsum", "unit": "JPY"}
+    f = pd.DataFrame([s("TotalAssets", 16.9e12), s("EquityAttributableToOwnersOfParent", 4.3e12)])
+    got = {"total_assets": {"value": 16.9e12, "unit": "JPY", "concept": "jpsum:TotalAssets", "filing_id": "f1", "correction": ""},
+           "equity_parent": {"value": 4.3e12, "unit": "JPY", "concept": "jpsum:EquityAttributableToOwnersOfParent",
+                             "filing_id": "f1", "correction": ""}}
+    reconcile_balance(got, f, E24)
+    assert set(got) == {"total_assets", "equity_parent"}
+
+
+def test_sec_years_are_shown_under_their_own_reports_standard():
+    from pipeline.financials.sources import sec_one_standard_per_year
+    d21, d22, d23 = date(2021, 12, 31), date(2022, 12, 31), date(2023, 12, 31)
+    row = lambda a, tax, cur, end, v: {"accn": a, "taxonomy": tax, "concept": "X", "current_end": cur, "end": end, "value": v}
+    f = pd.DataFrame([row("a", "ifrs-full", d22, d22, 3847.0), row("a", "ifrs-full", d22, d21, 2565.0),      # the IFRS report of 2022
+                      row("b", "us-gaap", d23, d23, 3178.0), row("b", "us-gaap", d23, d22, 3862.0),           # the first under US GAAP
+                      row("b", "us-gaap", d23, d21, 2621.0)])
+    got = sec_one_standard_per_year(f)
+    assert sorted(got[got.end == d22].value) == [3847.0]                                # its own report's, not the restated
+    assert sorted(got[got.end == d21].value) == [2565.0, 2621.0]                        # no report of its own: nothing left out
+    assert list(got[got.end == d23].value) == [3178.0]
+    both = pd.concat([f, pd.DataFrame([row("c", "us-gaap", d22, d22, 3862.0)])], ignore_index=True)
+    assert sorted(sec_one_standard_per_year(both)[lambda x: x.end == d22].value) == [3847.0, 3862.0, 3862.0]   # reports under both
+    one = f[f.taxonomy == "us-gaap"]
+    assert len(sec_one_standard_per_year(one)) == len(one)

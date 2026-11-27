@@ -1064,7 +1064,7 @@ def coverage(con, vals, p, mode):
         table = pd.DataFrame({"Company": df.name, "Country": df.country, "Sector": df.sector.fillna("-"),
                               "Ticker": df.ticker.fillna("-"),
                               "Years": [f"{a}-{b}" if pd.notna(a) else "-" for a, b in zip(df.first_year, df.last_year)],
-                              "Filings": df.source.map({"sec": "SEC", "esef": "European (ESEF)"})})
+                              "Filings": df.source.map({"sec": "SEC", "esef": "European (ESEF)", "dart": "Korea (OpenDART)", "edinet": "Japan (EDINET)"})})
         notes = [f"The first {MAX_LIST} of {total} shown."] if total > MAX_LIST else []
         counts = df.sector.fillna("No sector").value_counts()
         chart = charts.bars(list(counts.items()), f"{group[0].upper() + group[1:]} by sector", "Companies", mode=mode) if len(df) > 8 else None
@@ -1089,8 +1089,151 @@ def coverage(con, vals, p, mode):
                   sql=[sql], text=text)
 
 
+# ---------------------------------------------------------------- 15-16. macro (D97, D92)
+
+def macro_value(v, unit: str) -> str:
+    """An indicator as its source publishes it: 5.2 = 5.2% (never a fraction), amounts scaled, people counted."""
+    if v is None or pd.isna(v):
+        return "-"
+    if unit == "%":
+        return f"{v:.1f}%"
+    if unit in ("USD", "intl $"):
+        div, s = charts.scale([v])
+        return f"{'USD' if unit == 'USD' else 'intl $'} {v / div:,.1f} {s}".strip()
+    if unit == "people":
+        div, s = charts.scale([v])
+        return f"{v / div:,.1f} {s} people".replace("  ", " ")
+    return f"{v:,.2f} {unit}"
+
+
+def _macro_rows(con, indicator, areas, frm=None, to=None) -> pd.DataFrame:
+    yr = (f" AND year >= {int(frm)}" if frm else "") + (f" AND year <= {int(to)}" if to else "")
+    return con.execute(f"""SELECT m.area, a.name AS area_name, m.year, m.value, m.source, m.code, m.release
+                           FROM macro m JOIN macro_areas a USING (area)
+                           WHERE m.indicator = {q(indicator)} AND m.area IN ({ids(areas)}){yr}
+                           ORDER BY m.year, m.area""").df()
+
+
+def _macro_sources(df: pd.DataFrame) -> pd.DataFrame:
+    """The series behind a macro answer, one row per source and code, with its release and the source's page."""
+    out = []
+    for (src, code), g in df.groupby(["source", "code"]):
+        url = (f"https://data.worldbank.org/indicator/{code}" if src == "World Bank WDI"
+               else f"https://www.imf.org/external/datamapper/{code}")
+        out.append({"company": ", ".join(sorted(g.area_name.unique())), "report": f"{src} {code}",
+                    "period_end": None, "filed": g.release.max(), "url": url})
+    return pd.DataFrame(out, columns=["company", "report", "period_end", "filed", "url"])
+
+
+def _macro_notes(df: pd.DataFrame) -> list:
+    notes = [f"Source: {s} ({c}), release {pd.Timestamp(r).date()}." for (s, c), r in
+             df.groupby(["source", "code"]).release.max().items()]
+    notes.append("Past years only, as the source publishes them; no forecasts.")
+    return notes
+
+
+def macro_trend(con, vals, p, mode):
+    ind, areas = p["indicator"], p["areas"]
+    name, unit = vals.indicators[ind]
+    df = _macro_rows(con, ind, areas, p["from_year"], p["to_year"])
+    if df.empty:
+        return no_data("macro_trend", p, name, f"No {name.lower()} for {', '.join(vals.areas.get(a, a) for a in areas)}"
+                       + (" in those years." if p["from_year"] or p["to_year"] else "."))
+    to = p["to_year"] or int(df.year.max())
+    frm = p["from_year"] or max(int(df.year.min()), to - 9)
+    df = df[(df.year >= frm) & (df.year <= to)]
+    title = f"{name}, {_span(df.year.unique())}"
+    notes = _macro_notes(df)
+    for a in areas:
+        if a not in set(df.area):
+            notes.append(f"{vals.areas.get(a, a)}: no {name.lower()} in the data for these years.")
+    present = [a for a in areas if a in set(df.area)]
+    v = {(r.area, int(r.year)): r.value for r in df.itertuples()}
+    years = sorted(df.year.unique())
+    table = pd.DataFrame({"Area": [vals.areas[a] for a in present for y in years if (a, y) in v],
+                          "Year": [str(y) for a in present for y in years if (a, y) in v],
+                          name: [macro_value(v[(a, y)], unit) for a in present for y in years if (a, y) in v]})
+    if frm == to:
+        chart = charts.bars([(vals.areas[a], v.get((a, to))) for a in present], title, name, mode=mode)
+    else:
+        chart = charts.line({vals.areas[a]: [(str(y), v.get((a, y))) for y in years] for a in present}, title, name, mode=mode)
+    ly = max(years)
+    text = f"{name} in {ly}: " + ", ".join(f"{vals.areas[a]} {macro_value(v[(a, ly)], unit)}" for a in present if (a, ly) in v) + "."
+    sql = f"SELECT area, year, value, source, code, release FROM macro WHERE indicator = {q(ind)} AND area IN ({ids(areas)})"
+    return Answer("macro_trend", p | {"from_year": frm, "to_year": to}, title, table=table,
+                  rows=[(f"{a}|{y}", v[(a, y)]) for a in present for y in years if (a, y) in v], chart=chart,
+                  sources=_macro_sources(df), notes=notes, sql=[sql], text=text)
+
+
+def company_vs_macro(con, vals, p, mode):
+    cid, measure, ind = p["company"], p["measure"], p["indicator"]
+    nm = names(con, [cid])
+    home = con.execute(f"SELECT country FROM companies WHERE company_id = {q(cid)}").fetchone()
+    area = p["area"] or (home[0] if home and home[0] in vals.areas else None)
+    if area is None:
+        return no_data("company_vs_macro", p, nm.get(cid, cid), f"No macro figures for {nm.get(cid, cid)}'s country; "
+                       "name a country or an area (EU, euro area, World).")
+    iname, unit = vals.indicators[ind]
+    lab = label(vals, measure)
+    is_ratio = measure in RATIOS
+    if is_ratio:
+        last = con.execute(f"""SELECT max(a.fiscal_year) FROM figures a JOIN figures b USING (company_id, fiscal_year)
+                               WHERE a.company_id = {q(cid)} AND a.metric = {q(RATIOS[measure].num)}
+                                 AND b.metric = {q(RATIOS[measure].den)}""").fetchone()[0]
+    else:
+        last = latest_year(con, [cid], measure)
+    if last is None:
+        return no_data("company_vs_macro", p, f"{nm[cid]}: {lab}", f"{nm[cid]} reports no {lab.lower()} in the data.")
+    to = p["to_year"] or last
+    frm = p["from_year"] or to - 9
+    if is_ratio:
+        rs, csql = _ratio_rows(con, [cid], measure, frm, to)
+        comp = {y: v for (_, y), v in rs.items()}
+        pairs = [(cid, f) for f in con.execute(csql).df().filing_id]
+        cur = None
+    else:
+        csql = f"""SELECT fiscal_year, value, currency, filing_id, fiscal_year_end FROM figures
+                   WHERE company_id = {q(cid)} AND metric = {q(measure)} AND fiscal_year BETWEEN {frm} AND {to} ORDER BY 1"""
+        cdf = con.execute(csql).df()
+        comp = dict(zip(cdf.fiscal_year.astype(int), cdf.value))
+        pairs = list(zip([cid] * len(cdf), cdf.filing_id))
+        cur = cdf.currency.mode().iloc[0] if not cdf.empty else None
+    if not comp:
+        return no_data("company_vs_macro", p, f"{nm[cid]}: {lab}", f"{nm[cid]} reports no {lab.lower()} for {frm}-{to}.")
+    frm, to = max(frm, min(comp)), min(to, max(comp))          # the company's own years: the economy is the context
+    comp = {y: v for y, v in comp.items() if frm <= y <= to}
+    mdf = _macro_rows(con, ind, [area], frm, to)
+    mac = dict(zip(mdf.year.astype(int), mdf.value))
+    years = list(range(frm, to + 1))
+    title = f"{nm[cid]}: {lab} and {vals.areas[area]}: {iname}, {_span(years)}"
+    notes = _macro_notes(mdf) if not mdf.empty else [f"No {iname} for {vals.areas[area]} in these years."]
+    ends = con.execute(f"SELECT DISTINCT month(fiscal_year_end) FROM figures WHERE company_id = {q(cid)} "
+                       f"AND fiscal_year BETWEEN {frm} AND {to}").fetchall()
+    if any(m[0] != 12 for m in ends):
+        notes.append(f"{nm[cid]}'s fiscal years do not end in December: each is set beside the calendar year it ends in.")
+    notes.append("Side by side only: the data shows the two together, not that one caused the other.")
+    if not is_ratio:
+        notes.append(f"{lab} in {cur}, as reported.")
+    fmt_c = (lambda v: ratio_text(v, measure)) if is_ratio else (lambda v: money(v, cur, unit_kind(vals, measure)))
+    table = pd.DataFrame({"Year": [str(y) for y in years], f"{nm[cid]}: {lab}": [fmt_c(comp.get(y)) for y in years],
+                          f"{vals.areas[area]}: {iname}": [macro_value(mac.get(y), unit) for y in years]})
+    chart = charts.two_panels([str(y) for y in years], [comp.get(y) for y in years], f"{nm[cid]}: {lab}",
+                              [mac.get(y) for y in years], f"{vals.areas[area]}: {iname}", title,
+                              top_percent=is_ratio and RATIOS[measure].percent, top_bars=not is_ratio,
+                              bottom_suffix="%" if unit == "%" else "", mode=mode)
+    ly = max(comp)
+    text = (f"{nm[cid]}'s {lab.lower()} in fiscal {ly}: {fmt_c(comp[ly])}"
+            + (f"; {vals.areas[area]}, {iname} in {ly}: {macro_value(mac[ly], unit)}." if ly in mac else
+               f"; {vals.areas[area]}: no {iname} published for {ly} yet."))
+    srcs = pd.concat([sources(con, pairs), _macro_sources(mdf)], ignore_index=True) if not mdf.empty else sources(con, pairs)
+    return Answer("company_vs_macro", p | {"area": area, "from_year": frm, "to_year": to}, title, table=table,
+                  rows=[(f"{cid}|{y}", comp[y]) for y in sorted(comp)] + [(f"{area}|{y}", mac[y]) for y in sorted(mac)],
+                  chart=chart, sources=srcs, notes=notes, sql=[csql], text=text)
+
+
 FUNCS = {"company_snapshot": company_snapshot, "metric_trend": metric_trend, "compare_companies": compare_companies,
          "ranking": ranking, "screen": screen, "group_trend": group_trend, "peer_benchmark": peer_benchmark,
          "ratio_trend": ratio_trend, "growth_compare": growth_compare, "peer_scatter": peer_scatter,
-         "price_history": price_history, "valuation": valuation, "filing_source": filing_source, "coverage": coverage}
+         "price_history": price_history, "valuation": valuation, "filing_source": filing_source, "coverage": coverage,
+         "macro_trend": macro_trend, "company_vs_macro": company_vs_macro}
 assert set(FUNCS) == set(TEMPLATES)

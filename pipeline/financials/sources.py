@@ -100,7 +100,24 @@ def sec_company(ciks: list[str], concepts: set) -> tuple[pd.DataFrame, list]:
     f = f.assign(period_type=f.start.isna().map({True: "instant", False: "duration"}), filing_id=f.accn)
     cur = sec_year_ends(f, f[f.concept.isin(BALANCE) & (f.period_type == "instant")].groupby("accn").end.max())
     f["current_end"] = f.accn.map(cur)
-    return f, sorted(set(cur.dropna()))
+    return sec_one_standard_per_year(f), sorted(set(cur.dropna()))
+
+
+def sec_one_standard_per_year(f: pd.DataFrame) -> pd.DataFrame:
+    """A year is shown under the accounting standard of its own report (D98, as D93 for Japan): a filer that moves between
+    IFRS and US GAAP restates the years before in its first report under the new standard, but not every line, and one
+    year would mix the two (CRH 2021: US GAAP profit 2,630m beside the IFRS report's revenue). A comparative is left out
+    when its year has a report of its own under the other standard; a year without one, or with reports under both,
+    keeps every figure. A report's standard is the taxonomy most of its facts use."""
+    if f.taxonomy.nunique() < 2:
+        return f
+    n = f.groupby(["accn", "taxonomy"]).size().unstack(fill_value=0).reindex(columns=["us-gaap", "ifrs-full"], fill_value=0)
+    std = (n["ifrs-full"] > n["us-gaap"]).map({True: "IFRS", False: "US GAAP"})
+    own = f[f.current_end.notna()].drop_duplicates("accn")
+    own = own.assign(std=own.accn.map(std)).groupby("current_end")["std"].agg(lambda s: s.iloc[0] if s.nunique() == 1 else None)
+    mine = f.end.map(own)
+    other = (f.end != f.current_end) & mine.notna() & (mine != f.accn.map(std))
+    return f[~other].reset_index(drop=True)
 
 
 def sec_year_ends(f: pd.DataFrame, cur: pd.Series) -> pd.Series:

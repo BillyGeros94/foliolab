@@ -106,6 +106,24 @@ def test_countries_regions_sectors_and_their_typos(r):
     assert r.resolve("Tell us about Apple").countries == []   # "us" the word is not the US
 
 
+@pytest.mark.parametrize("q, countries, regions", [
+    ("Largest companies in North America", [], ["North America"]),     # the continent, not also the US ("america")
+    ("Largest north american banks", [], ["North America"]),
+    ("American banks", ["US"], []),
+    ("South African miners", ["ZA"], []),                                # the country, not also the continent
+    ("African companies", [], ["Africa"]),
+    ("Companies in South America", [], ["South America"]),
+    ("Chilean and Peruvian miners", ["CL", "PE"], []),
+    ("Revenue of Canadian banks", ["CA"], []),
+    ("Νοτιοαφρικανικές εταιρείες", ["ZA"], []),
+    ("Τράπεζες της Νότιας Αμερικής", [], ["South America"]),
+    ("Βορειοαμερικανικές τράπεζες", [], ["North America"]),
+])
+def test_continents_and_countries_take_their_own_words(r, q, countries, regions):
+    x = r.resolve(q)
+    assert (x.countries, x.regions) == (countries, regions)
+
+
 def test_not_covered_and_unknown_names(r):
     x = r.resolve("Largest firms in Austrlia")              # never Austria
     assert x.countries == [] and x.unknown == ["Austrlia"]
@@ -149,3 +167,16 @@ def test_greek_resolution(r):
     assert ids(r, "Ελληνικά Πετρέλαια έσοδα") == ["LEI:EL"]                     # never Petrolia
     x = r.resolve("Ποιες είναι οι μεγαλύτερες ελληνικές τράπεζες;")
     assert x.companies == [] and x.countries == ["GR"] and x.banks
+
+
+def test_macro_indicators_in_english_and_greek(r):
+    # phase 5b step 1 (D97): the indicator named goes to the router; "GDP" is never an unknown company
+    x = r.resolve("Greek GDP growth since 2015")
+    assert x.indicators == ["gdp_growth"] and x.countries == ["GR"] and x.unknown == []
+    assert r.resolve("GDP of Germany").indicators == ["gdp_usd"]
+    assert r.resolve("public debt of Greece against the EU").indicators == ["government_debt_pct_gdp"]
+    assert r.resolve("Ο πληθωρισμός στην Ελλάδα").indicators == ["inflation"]
+    assert r.resolve("Η ανεργία στην Ισπανία").indicators == ["unemployment"]
+    assert r.resolve("Το ΑΕΠ της Ελλάδας").indicators == ["gdp_usd"]
+    assert r.resolve("revenue growth of Greek companies").indicators == []           # a company figure, not the economy
+    assert r.resolve("net interest income of Greek banks").indicators == []

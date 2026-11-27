@@ -54,3 +54,35 @@ def test_viewer_links_and_publication_dates_from_the_cached_filing_lists(tmp_pat
     d = esef_index_links(tmp_path).set_index("fxo_id")
     assert d.loc["L1-2024"].tolist() == ["/L1/2024/reports/ixbrlviewer.html", "2025-02-24 00:00:00"]
     assert d.loc["L1-2023"].isna().all()
+
+
+def test_extra_rates_through_the_ecbs_dollar_and_never_over_an_ecb_currency(tmp_path):
+    """D88: the IMF gives US dollars per unit (flipped), the Fed TWD per USD; both become units per EUR through the ECB's
+    USD rate of the day. A month's days carry its average, its last day the end-of-month rate."""
+    from datetime import date
+
+    import pandas as pd
+
+    from pipeline.build_db import extra_fx_long
+    imf = tmp_path / "imf.xml"
+    imf.write_text(
+        '<x><Series COUNTRY="PER" INDICATOR="USD_XDC" TYPE_OF_TRANSFORMATION="PA_RT" FREQUENCY="M">'
+        '<Obs TIME_PERIOD="2024-M01" OBS_VALUE="0.25"/></Series>'
+        '<Series COUNTRY="PER" INDICATOR="USD_XDC" TYPE_OF_TRANSFORMATION="EOP_RT" FREQUENCY="M">'
+        '<Obs TIME_PERIOD="2024-M01" OBS_VALUE="0.2"/></Series>'
+        '<Series COUNTRY="CHL" INDICATOR="USD_XDC" TYPE_OF_TRANSFORMATION="EOP_RT" FREQUENCY="M">'
+        '<Obs TIME_PERIOD="2024-M01" OBS_VALUE="0.001"/></Series></x>', encoding="utf-8")
+    fred = tmp_path / "fred.csv"
+    fred.write_text("observation_date,DEXTAUS\n2024-01-02,31.0\n2024-01-03,.\n", encoding="utf-8")
+    ecb = pd.DataFrame({"date": [date(2024, 1, 2), date(2024, 1, 31)], "currency": ["USD", "USD"], "per_eur": [1.1, 1.08]})
+    # CLP also published by the ECB in this fixture: it must not come from the IMF
+    ecb = pd.concat([ecb, pd.DataFrame({"date": [date(2024, 1, 2)], "currency": ["CLP"], "per_eur": [990.0]})])
+    x = extra_fx_long(ecb, imf, fred)
+    pen = x[x.currency == "PEN"].set_index("date").per_eur
+    assert abs(pen[date(2024, 1, 10)] - 4.0 * 1.1) < 1e-9          # the month's average (1 / 0.25), ECB USD of 2 Jan
+    assert date(2024, 1, 15) not in pen.index                       # no ECB dollar rate within 10 days: left out
+    assert abs(pen[date(2024, 1, 31)] - 5.0 * 1.08) < 1e-9         # the end-of-month rate on the last day
+    assert date(2024, 1, 1) not in pen.index                        # no ECB dollar rate yet that day: nothing guessed
+    twd = x[x.currency == "TWD"]
+    assert twd.per_eur.tolist() == [31.0 * 1.1] and set(twd.source) == {"Fed H.10 (FRED)"}
+    assert "CLP" not in set(x.currency) and set(x[x.currency == "PEN"].source) == {"IMF"}

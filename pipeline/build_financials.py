@@ -27,6 +27,8 @@ from pipeline import logs, paths
 from pipeline.build_db import ESEF_MANIFEST, SEC_UNIVERSE, YAHOO, companies_frames
 from pipeline.esef_dims import own_statements
 from pipeline.safe_write import write_csv, write_parquet
+from pipeline.financials.dart_source import DART_MAP, dart_company
+from pipeline.financials.edinet_source import EDINET_MAP, edinet_company
 from pipeline.sec_forms import ANNUAL_FORMS
 
 # the parts of the build, by topic; re-exported so `from pipeline.build_financials import X` works for all of them
@@ -56,8 +58,9 @@ from pipeline.financials.corrections import (BALANCE_SHEET, NCI_CONCEPTS, PARENT
                                              _slip, choose_value, correct_net_income_sign,
                                              correct_parent_equity, correct_report_scale,
                                              equity_sign_from_assets, ignore_misdated_comparatives,
-                                             keep_balance_sheet_whole, owners_equity_without_minorities,
-                                             scale_factor, validate_derived_revenue)
+                                             keep_balance_sheet_whole, owners_equity_from_total,
+                                             owners_equity_without_minorities, scale_factor,
+                                             validate_derived_revenue)
 from pipeline.financials.tagmap import (MAP_OVERRIDES, SECTOR_REVENUE, _OVERRIDES, _SECTOR_REVENUE,
                                         company_map, is_bank, sector_group, sector_map,
                                         validate_sector_revenue)
@@ -122,6 +125,7 @@ def correct_company(metrics: list[dict], cid: str, facts: pd.DataFrame, ticker: 
     # 2. one figure per year: reviewed fixes, then reported vs latest (D23), then the statements kept whole
     metrics = apply_value_fixes(metrics, cid, facts)                  # reviewed one-off fixes (D33)
     metrics = correct_parent_equity(metrics, facts)                   # owners' equity = total equity - minorities
+    metrics = owners_equity_from_total(metrics, facts)                # never total equity when there are minorities (D91)
     metrics = choose_value(metrics)                                   # the latest figure published for the year
     metrics = keep_balance_sheet_whole(metrics)                       # one year's balance sheet from one report
     metrics = equity_sign_from_assets(metrics)                        # equity sign that fits total assets
@@ -210,6 +214,40 @@ def main(argv: list[str] | None = None) -> int:
         metrics, lost = correct_company(company_metrics(facts, ends, cmap, defs, bank), cid, facts, t, groups.get(cid))
         dropped += [{"company_id": cid, "yf_ticker": t, **x} for x in lost]
         rows += [{"company_id": cid, "source": "sec", "is_bank": bank, **r} for r in metrics]
+    dart_ids = ids[ids.id_type == "DART"]
+    if len(dart_ids) and paths.DART_MANIFEST.exists():      # D90: Korea, OpenDART in the ESEF layout
+        dm = pd.read_csv(paths.DART_MANIFEST, dtype=str)
+        kmap = pd.concat([mmap, pd.read_csv(DART_MAP)], ignore_index=True)
+        for cid, g in dart_ids.groupby("company_id"):
+            if only and cid not in only:
+                continue
+            facts, ends = dart_company(dm[dm.corp_code.isin(g.id_value)])
+            if facts.empty:
+                continue
+            t = tick[cid]
+            bank = is_bank(facts, t)
+            cmap = sector_map(company_map(kmap, cid), groups.get(cid))
+            metrics, lost = correct_company(company_metrics(facts, ends, cmap, defs, bank), cid, facts, t, groups.get(cid))
+            dropped += [{"company_id": cid, "yf_ticker": t, **x} for x in lost]
+            rows += [{"company_id": cid, "source": "dart", "is_bank": bank, **r} for r in metrics]
+        log.info("DART done: %d companies", dart_ids.company_id.nunique())
+    jp_ids = ids[ids.id_type == "EDINET"]
+    if len(jp_ids) and paths.EDINET_MANIFEST.exists():   # D93: Japan, EDINET in the ESEF layout
+        em = pd.read_csv(paths.EDINET_MANIFEST, dtype=str)
+        jmap = pd.concat([mmap, pd.read_csv(EDINET_MAP)], ignore_index=True)
+        for cid, g in jp_ids.groupby("company_id"):
+            if only and cid not in only:
+                continue
+            facts, ends = edinet_company(em[em.edinet_code.isin(g.id_value)])
+            if facts.empty:
+                continue
+            t = tick[cid]
+            bank = is_bank(facts, t)
+            cmap = sector_map(company_map(jmap, cid), groups.get(cid))
+            metrics, lost = correct_company(company_metrics(facts, ends, cmap, defs, bank), cid, facts, t, groups.get(cid))
+            dropped += [{"company_id": cid, "yf_ticker": t, **x} for x in lost]
+            rows += [{"company_id": cid, "source": "edinet", "is_bank": bank, **r} for r in metrics]
+        log.info("EDINET done: %d companies", jp_ids.company_id.nunique())
     out = pd.DataFrame(rows)
     dropped = pd.DataFrame(dropped, columns=["company_id", "yf_ticker", "fiscal_year_end", "concept", "value", "yahoo"])
     if args.merge:

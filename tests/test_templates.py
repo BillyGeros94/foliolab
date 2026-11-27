@@ -75,6 +75,18 @@ def db():
         ("B", "BET.AT", date(2023, 12, 1), date(2023, 12, 29), 3.0, "EUR", 3.0, 1.0, 1.0),
         ("C", "GAM", date(2023, 12, 1), date(2023, 12, 29), 2.0, "USD", 1.6, 1.0, 1.0)])
     build_company_years(con)
+    # macro (D97): Greece and the US from the World Bank, the euro area too; US unemployment missing for 2021
+    con.execute("CREATE TABLE macro (area VARCHAR, indicator VARCHAR, year INTEGER, value DOUBLE, source VARCHAR, code VARCHAR, release DATE)")
+    con.executemany("INSERT INTO macro VALUES (?,?,?,?,?,?,?)",
+                    [(a, "gdp_growth", y, g, "World Bank WDI", "NY.GDP.MKTP.KD.ZG", date(2026, 7, 1))
+                     for a, gs in (("GR", (-9.0, 8.4, 5.7, 2.3)), ("US", (-2.2, 6.1, 2.5, 2.9)), ("XC", (-6.1, 5.9, 3.5, 0.4)))
+                     for y, g in zip((2020, 2021, 2022, 2023), gs)]
+                    + [("US", "unemployment", y, u, "World Bank WDI", "SL.UEM.TOTL.ZS", date(2026, 7, 1))
+                       for y, u in ((2020, 8.1), (2022, 3.6), (2023, 3.6))])
+    con.execute("CREATE TABLE macro_indicators AS SELECT * FROM (VALUES ('gdp_growth', 'GDP growth (annual %)', '%'), "
+                "('unemployment', 'Unemployment (% of labour force)', '%')) t(indicator, name, unit)")
+    con.execute("CREATE TABLE macro_areas AS SELECT * FROM (VALUES ('GR', 'GRC', 'Greece', false), "
+                "('US', 'USA', 'United States', false), ('XC', 'EMU', 'Euro area', true)) t(area, iso3, name, is_aggregate)")
     return con, Values.load(con)
 
 
@@ -236,7 +248,9 @@ def test_statements_several_years(db):
 
 
 def test_routing_by_the_companies_named():
-    assert set(candidates(0)) == {"ranking", "screen", "group_trend", "growth_compare", "peer_scatter", "coverage"}
+    assert set(candidates(0)) == {"ranking", "screen", "group_trend", "growth_compare", "peer_scatter", "coverage",
+                                  "macro_trend"}
+    assert "company_vs_macro" in candidates(1) and "company_vs_macro" not in candidates(2)
     assert "ranking" not in candidates(2) and "company_snapshot" not in candidates(0)
     assert set(candidates(2)) == {"compare_companies", "ratio_trend", "growth_compare", "price_history", "valuation"}
     assert set().union(*(candidates(n) for n in range(7))) == set(TEMPLATES)   # every template reachable
@@ -255,3 +269,74 @@ def test_growth_of_one_company_shows_every_year(db):
     assert list(a.table.columns) == ["Fiscal year", "Reported", "Growth"]
     assert list(a.table["Fiscal year"]) == ["2021", "2022", "2023"] and a.table["Growth"][0] == "-"   # no base for 2021
     assert all(g.endswith("%") for g in a.table["Growth"][1:])
+
+
+def test_macro_trend_as_the_source_publishes_it(db):
+    a = go(db, "macro_trend", indicator="gdp_growth", areas=["GR", "XC"])
+    rows = dict(a.rows)
+    assert rows["GR|2021"] == 8.4 and rows["XC|2023"] == 0.4                     # 8.4 = 8.4%, never a fraction
+    assert a.params["from_year"] == 2020 and a.params["to_year"] == 2023
+    assert "Greece 2.3%" in a.text and "Euro area 0.4%" in a.text
+    assert any("World Bank WDI (NY.GDP.MKTP.KD.ZG), release 2026-07-01" in n for n in a.notes)
+    assert any("no forecasts" in n for n in a.notes)
+    assert list(a.sources.url) == ["https://data.worldbank.org/indicator/NY.GDP.MKTP.KD.ZG"]
+
+
+def test_macro_trend_one_year_bars_and_a_gap_said(db):
+    a = go(db, "macro_trend", indicator="unemployment", areas="US", from_year=2021, to_year=2021)
+    assert a.kind == "no_data"
+    b = go(db, "macro_trend", indicator="unemployment", areas=["US", "GR"])
+    assert [k for k, _ in b.rows] == ["US|2020", "US|2022", "US|2023"]           # 2021 missing: not filled in
+    assert any(n.startswith("Greece: no unemployment") for n in b.notes)
+
+
+def test_macro_params_refused(db):
+    con, vals = db
+    with pytest.raises(ParamError, match="unknown indicator"):
+        validate("macro_trend", {"indicator": "gdp_forecast", "areas": ["GR"]}, vals)
+    with pytest.raises(ParamError, match="no macro figures"):
+        validate("macro_trend", {"indicator": "gdp_growth", "areas": ["ZZ"]}, vals)
+    with pytest.raises(ParamError, match="outside the years with macro figures"):
+        validate("macro_trend", {"indicator": "gdp_growth", "areas": ["GR"], "to_year": 2031}, vals)
+    with pytest.raises(ParamError, match="a reported metric or a ratio"):
+        validate("company_vs_macro", {"company": "A", "measure": "pe", "indicator": "gdp_growth"}, vals)
+
+
+def test_company_vs_macro_two_panels_home_country_by_default(db):
+    a = go(db, "company_vs_macro", company="A", measure="revenue", indicator="gdp_growth")
+    assert a.params["area"] == "US"                                              # Alpha is a US company
+    rows = dict(a.rows)
+    assert rows["A|2023"] == 400.0 and rows["US|2023"] == 2.9                    # reported USD beside the source's %
+    assert len(a.chart.data) == 2 and a.chart.layout.yaxis2 is not None          # two panels, one axis each
+    assert any("not that one caused the other" in n for n in a.notes)
+    assert "Alpha's revenue in fiscal 2023: USD 400.0" in a.text and "2.9%" in a.text
+    assert set(a.sources.report) >= {"10-K", "World Bank WDI NY.GDP.MKTP.KD.ZG"}
+
+
+def test_company_vs_macro_a_ratio_and_another_area(db):
+    a = go(db, "company_vs_macro", company="A", measure="net_margin", indicator="gdp_growth", area="XC")
+    rows = dict(a.rows)
+    assert rows["A|2023"] == pytest.approx(0.1) and rows["XC|2022"] == 3.5
+    assert a.chart.data[0].type == "scatter"                                     # a ratio: a line, not bars
+
+
+def test_macro_observations(db):
+    from agent.insights import facts
+    con, vals = db
+    a = go(db, "macro_trend", indicator="gdp_growth", areas=["GR", "XC"])
+    f = facts(a, vals, {}, con)
+    assert "Greece: -9.0% in 2020, 2.3% in 2023 (+11.3 percentage points); the average over these years was 1.9%." in f
+    assert "Highest in 2023: Greece; lowest: Euro area." in f
+    b = go(db, "company_vs_macro", company="A", measure="revenue", indicator="gdp_growth")
+    g = facts(b, vals, {"A": "Alpha"}, con)
+    assert any(s.startswith("Alpha's revenue grew +58.7% a year on average from 2020 to 2023") for s in g)
+    assert "In 2 of 3 years the two moved in the same direction." in g      # US GDP growth fell in 2022 while revenue rose
+
+
+def test_profit_bridge_in_the_observations(db):
+    from agent.insights import facts
+    con, vals = db
+    a = go(db, "metric_trend", company="A", metric="net_income", from_year=2020, to_year=2023)
+    f = facts(a, vals, {"A": "Alpha"}, con)
+    # Alpha: revenue 300 -> 400, net income 30 -> 40, the margin 10% both years: all of it from sales
+    assert "From 2022 to 2023, net income changed +33.3%: +33.3% from sales (+33.3%) and +0.0% from the margin (10.0% -> 10.0%)." in f

@@ -126,6 +126,22 @@ class Inputs:
         for leis, ciks in self.ids.values():
             leis.sort(); ciks.sort()
         self.memo = Memo()
+        dm = pd.read_csv(paths.DART_MANIFEST, dtype=str) if paths.DART_MANIFEST.exists() else None
+        self.dart_reports = _rows_by(dm.sort_values(["corp_code", "period_end"]) if dm is not None else None, "corp_code")
+        self.dart: dict = {}
+        for c, t, v in zip(ids.company_id, ids.id_type, ids.id_value):
+            if t == "DART":
+                self.dart.setdefault(c, []).append(v)
+        from pipeline.financials.dart_source import DART_MAP
+        self.dart_map = DART_MAP.read_text(encoding="utf-8") if DART_MAP.exists() else ""
+        em = pd.read_csv(paths.EDINET_MANIFEST, dtype=str) if paths.EDINET_MANIFEST.exists() else None
+        self.edinet_reports = _rows_by(em.sort_values(["edinet_code", "period_end"]) if em is not None else None, "edinet_code")
+        self.edinet: dict = {}
+        for c, t, v in zip(ids.company_id, ids.id_type, ids.id_value):
+            if t == "EDINET":
+                self.edinet.setdefault(c, []).append(v)
+        from pipeline.financials.edinet_source import EDINET_MAP
+        self.edinet_map = EDINET_MAP.read_text(encoding="utf-8") if EDINET_MAP.exists() else ""
 
 
 def yahoo_part(inp: "Inputs", ticker: str | None) -> str:
@@ -196,6 +212,30 @@ def esef_part(inp: Inputs, leis: list[str]) -> str:
               [inp.printed.get(lei, []) for lei in leis])
 
 
+def dart_part(inp: Inputs, corps: list[str]) -> str:
+    """D90: its reports' manifest rows, each fact file's size and modified time, and the Korean map rows."""
+    rows = [r for c in sorted(corps) for r in inp.dart_reports.get(c, [])]
+    files = []
+    for r in rows[1:]:
+        p = Path(r[-1]) if r and r[-1].endswith(".parquet") else None
+        if p is not None:
+            st = p.stat() if p.exists() else None
+            files.append((str(p), st.st_size, st.st_mtime_ns) if st else (str(p), "missing"))
+    return _h(rows, files, inp.dart_map)
+
+
+def edinet_part(inp: Inputs, codes: list[str]) -> str:
+    """D93: its reports' manifest rows, each fact file's size and modified time, and the Japanese map rows."""
+    rows = [r for c in sorted(codes) for r in inp.edinet_reports.get(c, [])]
+    files = []
+    for r in rows[1:]:
+        p = Path(r[-1]) if r and r[-1].endswith(".parquet") else None
+        if p is not None:
+            st = p.stat() if p.exists() else None
+            files.append((str(p), st.st_size, st.st_mtime_ns) if st else (str(p), "missing"))
+    return _h(rows, files, inp.edinet_map)
+
+
 def company_fingerprint(inp: Inputs, cid: str, ticker: str | None, group: str | None,
                         last_end: DateLike | None) -> str:
     """One hash of everything this company's figures are built from (see module docstring)."""
@@ -204,7 +244,9 @@ def company_fingerprint(inp: Inputs, cid: str, ticker: str | None, group: str | 
               esef_part(inp, leis) if leis else "",
               sec_part(inp, ciks) if ciks else "",
               yahoo_part(inp, ticker), shares_part(inp, ticker, last_end),
-              inp.fixes.get(cid, []), inp.overrides.get(cid, []))
+              inp.fixes.get(cid, []), inp.overrides.get(cid, []),
+              *([dart_part(inp, inp.dart[cid])] if cid in inp.dart else []),   # other companies' hashes unchanged
+              *([edinet_part(inp, inp.edinet[cid])] if cid in inp.edinet else []))
 
 
 def fingerprints(companies: pd.DataFrame, ids: pd.DataFrame, financials: pd.DataFrame | None,

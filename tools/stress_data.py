@@ -65,7 +65,28 @@ CASES = [
     ("S_assets_div1000", "sec", None, "total assets /1000"),
     ("S_amended", "sec", None, "a later 10-K/A with net income 1.25x"),
     ("S_ni_conflict", "sec", None, "net income twice in the 10-K, the second 1.5x"),
+    # Korea (D90): OpenDART facts in the ESEF layout, planted in the extracted file (the update does not re-extract)
+    ("K_revenue_x1000_yahoo", "dart", True, "revenue x1000"),
+    ("K_report_x1000_noyahoo", "dart", False, "every money figure in the report x1000"),
+    ("K_report_x1000_yahoo", "dart", True, "every money figure in the report x1000"),
+    ("K_eps_x100", "dart", None, "EPS x100"),
+    ("K_ni_sign", "dart", None, "net income sign flipped"),
+    ("K_assets_div1000", "dart", None, "total assets /1000"),
+    ("K_ni_conflict", "dart", None, "net income twice in the report, the second 1.5x"),
+    # Japan (D93): EDINET facts, the same
+    ("J_revenue_x1000_yahoo", "edinet", True, "revenue x1000"),
+    ("J_report_x1000_yahoo", "edinet", True, "every money figure in the report x1000"),
+    ("J_eps_x100", "edinet", None, "EPS x100"),
+    ("J_ni_sign", "edinet", None, "net income sign flipped"),
+    ("J_assets_div1000", "edinet", None, "total assets /1000"),
+    ("J_ni_conflict", "edinet", None, "net income twice in the report, the second 1.5x"),
+    # a report that restates only some lines of the year before (D99); 10%, inside every other check's tolerance
+    ("E_mixed_year", "esef", None, "last year's owners' profit in the new report 1.1x, the total and the minorities not in it"),
+    ("S_mixed_year", "sec", None, "last year's owners' profit in the new 10-K 1.1x, the total and the minorities not in it"),
 ]
+OWNERS_PROFIT = {"esef": ("ifrs-full:ProfitLossAttributableToOwnersOfParent", "ifrs-full:ProfitLoss"), "sec": ("us-gaap:NetIncomeLoss", "us-gaap:ProfitLoss")}
+EDINET_MANIFEST = Path("data/processed/edinet_manifest.csv")
+DART_MANIFEST = Path("data/processed/dart_manifest.csv")
 
 
 def sandbox_imports():
@@ -84,10 +105,12 @@ def newest(fin: pd.DataFrame) -> pd.DataFrame:
 def eligible(fin: pd.DataFrame, source: str) -> pd.DataFrame:
     """Companies whose newest year is 2025 and whose core figures all come from that year's own report."""
     n = newest(fin)
-    n = n[(n.source == source) & ~n.is_bank & (n.end.str[:4] == "2025")]
-    c = n[n.metric.isin(CORE) & ~n.derived & (n.value_source == "own_report")]
+    years = ("2025", "2026") if source == "edinet" else ("2025",)            # most Japanese years end in March
+    n = n[(n.source == source) & ~n.is_bank & n.end.str[:4].isin(years)]
+    core = [m for m in CORE if not (source in ("dart", "edinet") and m == "shares_weighted_basic")]   # neither gives share counts
+    c = n[n.metric.isin(core) & ~n.derived & (n.value_source == "own_report")]
     ok = c.groupby("company_id").agg(k=("metric", "nunique"), filings=("filing_id", "nunique"))
-    ok = ok[(ok.k == len(CORE)) & (ok.filings == 1)].index
+    ok = ok[(ok.k == len(core)) & (ok.filings == 1)].index
     return n[n.company_id.isin(ok)]
 
 
@@ -102,6 +125,12 @@ def yahoo_has(ticker, end: str, read_yahoo) -> bool:
 def fact_file(row) -> Path:
     if row.source == "sec":
         return SEC / f"{row.company_id.split(':')[1]}.parquet"
+    if row.source == "edinet":
+        m = pd.read_csv(EDINET_MANIFEST, dtype=str)
+        return Path(m[m.doc_id == row.filing_id.removeprefix("EDINET-")].file.iloc[0])
+    if row.source == "dart":
+        m = pd.read_csv(DART_MANIFEST, dtype=str)
+        return Path(m[m.rcept_no == row.filing_id.removeprefix("DART-")].file.iloc[0])
     m = pd.read_csv(MANIFEST, dtype=str)
     return Path(m[m.fxo_id == row.filing_id].file.iloc[0])
 
@@ -138,7 +167,8 @@ def plant_one(case: str, src: str, df: pd.DataFrame, rows: pd.DataFrame, end: st
     in_report = (df.accn == filing) if src == "sec" else pd.Series(True, index=df.index)
     if case.endswith(("revenue_x1000_yahoo", "revenue_x1000_noyahoo")):
         df.loc[m("revenue"), "value"] = scale("revenue", 1000)
-    elif case in ("E_report_x1000_yahoo", "E_report_x1000_noyahoo", "S_report_x1000_noyahoo"):
+    elif case in ("E_report_x1000_yahoo", "E_report_x1000_noyahoo", "S_report_x1000_noyahoo", "K_report_x1000_noyahoo",
+                  "K_report_x1000_yahoo", "J_report_x1000_yahoo"):
         mm = money(df, src) & in_report
         df.loc[mm, "value"] = df.loc[mm, "value"].astype(float) * 1000
     elif case.endswith("assets_div1000"):
@@ -186,6 +216,14 @@ def plant_one(case: str, src: str, df: pd.DataFrame, rows: pd.DataFrame, end: st
     elif case == "E_prior_restated":
         mp = mask(df, src, con["revenue"], prior, filing)
         df.loc[mp, "value"] = df.loc[mp, "value"].astype(float) * 1.3
+    elif case.endswith("_mixed_year"):
+        owners, total = OWNERS_PROFIT[src]
+        mp = mask(df, src, owners, prior, filing)
+        df.loc[mp, "value"] = df.loc[mp, "value"].astype(float) * 1.1
+        gone = (df.end.astype(str).str[:10] == prior) & df.concept.str.contains("oncontrolling|inorit", regex=True)
+        if src == "sec":
+            gone &= df.accn == filing
+        df = df[~(gone | mask(df, src, total, prior, filing))]
     elif case == "S_amended":
         a = df[df.accn == filing].copy()
         a["accn"] = filing[:-6] + "999999"
@@ -239,6 +277,12 @@ def plant() -> int:
                 ids = [c for c in ids if yahoo_has(tick.get(c), end_of[c], read_yahoo) == need_y]
             if case == "E_prior_restated":
                 ids = [c for c in ids if ((fin.company_id == c) & (fin.metric == "revenue")).sum() >= 3]
+            if case.endswith("_mixed_year"):
+                owners, total = OWNERS_PROFIT[src]
+                t = fin[fin.value_source.eq("own_report") & ~fin.derived].assign(e=fin.fiscal_year_end.astype(str).str[:10])
+                t = t[t.e.str[:4] == "2024"]                     # the year before the planted report's
+                has = lambda m, c: set(t[(t.metric == m) & (t.concept == c)].company_id)
+                ids = [c for c in ids if c in has("net_income", owners) & has("net_income_incl_minorities", total)]
             if not ids:
                 plan.append({"case": case, "skipped": "no eligible company"})
                 continue
@@ -271,15 +315,22 @@ def env() -> dict:
 
 
 def run() -> int:
+    codes = {}
     for cmd in (["-m", "pipeline.review_esef_reports"], ["-m", "pipeline.update", "--no-fetch"]):
         r = subprocess.run([sys.executable, *cmd], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", env=env())
         print(f"{' '.join(cmd)}: exit {r.returncode}")
+        codes[" ".join(cmd)] = r.returncode
+    (WORK / "run.json").write_text(json.dumps(codes))
     print(SUMMARY.read_text(encoding="utf-8"))
-    return 0
+    return 1 if any(codes.values()) else 0
 
 
 def grade() -> int:
+    codes = json.loads((WORK / "run.json").read_text()) if (WORK / "run.json").exists() else {}
+    if not codes or any(codes.values()):       # a failed update puts everything back: 'unchanged' would prove nothing (2026-11-24)
+        print(f"VOID: the update did not finish ({codes or 'never run'}); nothing can be graded")
+        return 2
     plan = pd.read_csv(WORK / "plan.csv", dtype=str)
     before = pd.read_parquet(WORK / "financials_before.parquet")
     after = pd.read_parquet(FIN)

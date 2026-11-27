@@ -8,6 +8,7 @@ the table, so the commentary is as exact as the answer. No causes from outside t
 
 import duckdb
 
+from agent import analytics
 from agent.templates import money, measure_text
 from pipeline.measures import RATIOS
 
@@ -93,6 +94,8 @@ def _metric_trend(a, vals, names, con):
             return [f"Against {y - 1} ({fmt(prev[0])}), that is {pct(pts[0][1] / prev[0] - 1)}."]
         return []
     out = _trend_facts(pts, fmt, lab)
+    if p["metric"] in ("net_income", "operating_income") and con is not None and len(pts) >= 2:
+        out.append(_bridge(con, p["company"], p["metric"], lab, int(pts[-2][0]), int(pts[-1][0])))
     if p.get("overlay_ratio"):
         col = RATIOS[p["overlay_ratio"]].label
         if col in a.table:
@@ -108,6 +111,41 @@ def _metric_trend(a, vals, names, con):
                 if len(years) == len(nums):
                     out.append(_direction([(years[i], nums[i] - nums[i - 1]) for i in range(1, len(nums))], col))
     return out
+
+
+def _reported(con, cid, metrics, years) -> dict:
+    """The company's own reported figures (one currency: ratios and splits need no conversion)."""
+    rows = con.execute(f"""SELECT metric, fiscal_year, value FROM figures WHERE company_id = ? AND fiscal_year IN
+                           ({", ".join(str(int(y)) for y in years)}) AND metric IN ({", ".join("?" for _ in metrics)})""",
+                       [cid, *metrics]).fetchall()
+    return {(m, int(y)): v for m, y, v in rows}
+
+
+def _bridge(con, cid, metric, lab, y0, y1) -> str:
+    """What moved profit from y0 to y1: the part from sales (at the old margin) and the part from the margin (D95)."""
+    f = _reported(con, cid, ["revenue", metric], [y0, y1])
+    b = analytics.profit_bridge(f.get(("revenue", y0)), f.get(("revenue", y1)), f.get((metric, y0)), f.get((metric, y1)))
+    base = f.get((metric, y0))
+    if not b or not b["change"] or not base:
+        return ""
+    k = abs(base)                                  # each part as a share of last year's profit: the two add up
+    return (f"From {y0} to {y1}, {lab.lower()} changed {b['change'] / k:+.1%}: {b['from_sales'] / k:+.1%} from sales "
+            f"({f[('revenue', y1)] / f[('revenue', y0)] - 1:+.1%}) and {b['from_margin'] / k:+.1%} from the margin "
+            f"({b['margin_before']:.1%} -> {b['margin_after']:.1%}).")
+
+
+def _dupont_fact(con, cid, name, y0, y1) -> str:
+    """Return on equity from y0 to y1 split into margin, asset turnover and leverage: which part moved it."""
+    f = _reported(con, cid, ["net_income", "revenue", "total_assets", "total_equity"], [y0, y1])
+    d0, d1 = (analytics.dupont(*(f.get((m, y)) for m in ("net_income", "revenue", "total_assets", "total_equity"))) for y in (y0, y1))
+    drv = analytics.dupont_drivers(d0, d1)
+    if not drv:
+        return ""
+    words = {"net_margin": "net margin", "asset_turnover": "asset turnover", "leverage": "leverage"}
+    k, share = drv[0]
+    return (f"{name}'s return on equity went from {d0['roe']:.1%} ({y0}) to {d1['roe']:.1%} ({y1}); the {words[k]} did most "
+            f"of it ({d0[k]:.2f} -> {d1[k]:.2f}" + (f", net margin {d0['net_margin']:.1%} -> {d1['net_margin']:.1%}" if k != "net_margin" else "")
+            + ").")
 
 
 def _compare(a, vals, names, con):
@@ -172,6 +210,10 @@ def _ratio(a, vals, names, con):
     if len(last) >= 2:
         hi, lo = max(last, key=last.get), min(last, key=last.get)
         out.append(f"Highest: {names.get(hi)} ({fmt(last[hi])}); lowest: {names.get(lo)} ({fmt(last[lo])}).")
+    if a.params["ratio"] == "roe" and con is not None:
+        for c, s in by.items():
+            if len(s) >= 2:
+                out.append(_dupont_fact(con, c, names.get(c, c), int(s[0][0]), int(s[-1][0])))
     return out
 
 
@@ -247,9 +289,82 @@ def _snapshot(a, vals, names, con):
         out.append(f"Net margin: {d['net_income'] / d['revenue']:.1%}.")
     if d.get("total_equity") and d.get("total_assets"):
         out.append(f"Equity is {d['total_equity'] / d['total_assets']:.1%} of total assets.")
+    fcf = analytics.free_cash_flow(d.get("operating_cash_flow"), d.get("capex"))
+    if fcf is not None:
+        m = analytics.fcf_margin(d.get("operating_cash_flow"), d.get("capex"), d.get("revenue"))
+        out.append(f"Free cash flow (operating cash flow less capex): {money(fcf, 'EUR')}"
+                   + (f", {m:.1%} of revenue." if m is not None else "."))
+    du = None
+    if con is not None and a.params.get("year"):       # a ratio from the reported currency, as ratio_trend's ROE
+        y, cid = int(a.params["year"]), a.params["company"]
+        f = _reported(con, cid, ["net_income", "revenue", "total_assets", "total_equity"], [y])
+        du = analytics.dupont(*(f.get((m, y)) for m in ("net_income", "revenue", "total_assets", "total_equity")))
+    if du:
+        out.append(f"Return on equity {du['roe']:.1%} = net margin {du['net_margin']:.1%} x asset turnover "
+                   f"{du['asset_turnover']:.2f} x leverage {du['leverage']:.2f}.")
+    return out
+
+
+def _pp_source(d: float) -> str:
+    """A change of an indicator published in percent (5.2 = 5.2%): in percentage points."""
+    return f"{d:+.1f} percentage points"
+
+
+def _macro(a, vals, names, con):
+    """An economy's indicator: the change over the years shown, the latest year against the period's average, and
+    which area is highest and lowest in the latest year. Rates change in percentage points, amounts in percent."""
+    name, unit = vals.indicators[a.params["indicator"]]
+    by = {}
+    for k, v in _series(a.rows):
+        area, y = k.split("|")
+        by.setdefault(area, []).append((y, v))
+    out = []
+    for area, s in by.items():
+        an = vals.areas.get(area, area)
+        if len(s) < 2:
+            continue
+        (y0, v0), (y1, v1) = s[0], s[-1]
+        avg = sum(v for _, v in s) / len(s)
+        if unit == "%":
+            out.append(f"{an}: {v0:.1f}% in {y0}, {v1:.1f}% in {y1} ({_pp_source(v1 - v0)}); the average over these "
+                       f"years was {avg:.1f}%.")
+            lo, hi = min(s, key=lambda p: p[1]), max(s, key=lambda p: p[1])
+            if len(s) >= 4 and lo[0] not in (y0, y1):
+                out.append(f"{an}'s lowest year was {lo[0]} ({lo[1]:.1f}%), its highest {hi[0]} ({hi[1]:.1f}%).")
+        else:
+            g = analytics.cagr(v0, v1, int(y1) - int(y0))
+            out.append(f"{an}: {pct(v1 / v0 - 1)} from {y0} to {y1}" + (f", {pct(g)} a year on average." if g is not None
+                                                                         and int(y1) - int(y0) > 1 else ".")
+                       if v0 > 0 and v1 > 0 else "")
+    last = {area: s[-1] for area, s in by.items()}
+    if len(last) >= 2 and len({y for y, _ in last.values()}) == 1:
+        hi, lo = max(last, key=lambda k: last[k][1]), min(last, key=lambda k: last[k][1])
+        out.append(f"Highest in {last[hi][0]}: {vals.areas.get(hi, hi)}; lowest: {vals.areas.get(lo, lo)}.")
+    return out
+
+
+def _company_macro(a, vals, names, con):
+    """The company's change beside the economy's: average growth, and in how many years the two moved the same way
+    (a count, never a cause: the answer's note says so)."""
+    cid, area = a.params["company"], a.params["area"]
+    comp = [(k.split("|")[1], v) for k, v in _series(a.rows) if k.startswith(cid + "|")]
+    mac = dict((k.split("|")[1], v) for k, v in _series(a.rows) if k.startswith(area + "|"))
+    out = []
+    if len(comp) >= 2 and a.params["measure"] not in RATIOS:
+        (y0, v0), (y1, v1) = comp[0], comp[-1]
+        g = analytics.cagr(v0, v1, int(y1) - int(y0))
+        if g is not None:
+            out.append(f"{names.get(cid)}'s {a.params['measure'].replace('_', ' ')} grew {pct(g)} a year on average "
+                       f"from {y0} to {y1}.")
+    both = [(y, v) for y, v in comp if y in mac]
+    steps = [(both[i][1] - both[i - 1][1], mac[both[i][0]] - mac[both[i - 1][0]]) for i in range(1, len(both))]
+    if len(steps) >= 3:
+        same = sum((c > 0) == (m > 0) for c, m in steps if c and m)
+        out.append(f"In {same} of {len(steps)} years the two moved in the same direction.")
     return out
 
 
 _FACTS = {"metric_trend": _metric_trend, "compare_companies": _compare, "ranking": _ranking, "ratio_trend": _ratio,
           "growth_compare": _growth, "group_trend": _group, "peer_benchmark": _benchmark, "price_history": _prices,
-          "valuation": _valuation, "company_snapshot": _snapshot}
+          "valuation": _valuation, "company_snapshot": _snapshot, "macro_trend": _macro,
+          "company_vs_macro": _company_macro}

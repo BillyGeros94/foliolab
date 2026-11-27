@@ -11,7 +11,7 @@ Tables
   financials_issues    every finding of pipeline/check_financials.py
   financials_withheld  figures left out of `financials` because they fail an error check (D34),
                        with the finding
-  fx_rates             ECB reference rates, units per EUR
+  fx_rates             units per EUR: ECB reference rates; IMF and the Fed for currencies the ECB lacks (D88)
   prices_daily         daily prices in major currency units with a quality_flag ('' = usable, D21)
   shares_outstanding   share counts from Yahoo (2015+)
   data_issues          every finding of pipeline/checks.py
@@ -36,6 +36,8 @@ import duckdb
 import pandas as pd
 
 from pipeline import logs, paths
+from pipeline import macro_tables
+from pipeline.asia_reports import FORM as ASIA_FORM, LINK as ASIA_LINK, add_reports
 from pipeline.companies import ticker_from_stem
 from pipeline.yahoo_files import read_yahoo
 
@@ -75,6 +77,43 @@ def yahoo_info(ticker: str) -> dict:
 REVIEWED_LINKS = paths.REVIEWED_LINKS
 
 
+def add_reports_still_used(con, manifest: pd.DataFrame) -> int:
+    """A company held back keeps its published figures (D53), also when their report no longer counts: reviewed as not
+    annual, or replaced by an amendment. Its row goes back into filings, so every published figure keeps its source
+    (2026-11-24: without it one such report stopped the whole update). Returns the reports added."""
+    used = con.execute("""WITH u AS (SELECT company_id, source, filing_id, max(fiscal_year_end) AS e, max(filed) AS filed FROM financials GROUP BY ALL
+                                 UNION SELECT company_id, source, filing_id_latest, max(fiscal_year_end), NULL FROM financials WHERE filing_id_latest IS NOT NULL GROUP BY ALL)
+        SELECT company_id, source, filing_id, max(e)::DATE AS e, max(filed) AS filed FROM u
+        WHERE NOT EXISTS (SELECT 1 FROM filings g WHERE g.company_id = u.company_id AND g.filing_id = u.filing_id) GROUP BY 1, 2, 3""").df()
+    esef = manifest.drop_duplicates("fxo_id", keep="last").set_index("fxo_id")
+    n = 0
+    for r in used.itertuples():
+        if r.source == "esef" and r.filing_id in esef.index:
+            x = esef.loc[r.filing_id]
+            row = [r.company_id, "esef", r.filing_id, x.lei, "annual report (ESEF)", x.period_end, x.date_added, x.json_url, x.annual_check]
+        elif r.source in ASIA_LINK and "-" in str(r.filing_id):
+            report = r.filing_id.split("-", 1)[1]
+            row = [r.company_id, r.source, r.filing_id, r.company_id.split(":")[1], ASIA_FORM[r.source], r.e, r.filed, ASIA_LINK[r.source].format(report), "replaced"]
+        else:
+            continue                          # not a report we know: figures_without_report stops the build
+        con.execute("INSERT INTO filings (company_id, source, filing_id, filer_id, form, period_end, filed, url, annual_check) VALUES "
+                    "(?, ?, ?, ?, ?, CAST(? AS DATE), CAST(? AS TIMESTAMP), ?, ?)", [None if v is pd.NaT or v != v else v for v in row])
+        n += 1
+    return n
+
+
+def figures_without_report(con) -> dict:
+    """source -> figures whose report (the year's own or the later one shown) has no row in filings."""
+    if not con.execute("SELECT count(*) FROM information_schema.tables WHERE table_name = 'financials'").fetchone()[0]:
+        return {}
+    return dict(con.execute("""WITH g AS (SELECT DISTINCT company_id, filing_id FROM filings)
+        SELECT f.source, count(*) FROM financials f
+        WHERE NOT EXISTS (SELECT 1 FROM g WHERE g.company_id = f.company_id AND g.filing_id = f.filing_id)
+           OR (f.filing_id_latest IS NOT NULL AND NOT EXISTS (SELECT 1 FROM g WHERE g.company_id = f.company_id
+                                                              AND g.filing_id = f.filing_id_latest))
+        GROUP BY 1""").fetchall())
+
+
 def link_basis(status: str | None, matched_by: str | None, reviewed: bool) -> str:
     """How a ticker is known to be the company (D43). Prices are used only when the link is
     confirmed: by the figures (Yahoo's statements agree with the filings), by identifiers (the
@@ -84,7 +123,7 @@ def link_basis(status: str | None, matched_by: str | None, reviewed: bool) -> st
         return "figures"
     if reviewed:
         return "reviewed"
-    if status != "mismatch" and matched_by in ("isin", "override", "sec"):
+    if status != "mismatch" and matched_by in ("isin", "override", "sec", "dart", "edinet"):     # dart, edinet: the ticker is the exchange code
         return "identifiers"
     return "unconfirmed"
 
@@ -113,6 +152,10 @@ def companies_frames() -> tuple[pd.DataFrame, pd.DataFrame]:
 
     sec = pd.read_csv(SEC_UNIVERSE, dtype=str)
     sec = sec[sec.excluded.isna()]
+    if paths.KR_SEC_OVERLAP.exists():               # D90: a Korean company has one source, OpenDART
+        sec = sec[~sec.cik.isin(set(pd.read_csv(paths.KR_SEC_OVERLAP, dtype=str).cik))]
+    if paths.JP_SEC_OVERLAP.exists():               # D93: a Japanese company has one source, EDINET
+        sec = sec[~sec.cik.isin(set(pd.read_csv(paths.JP_SEC_OVERLAP, dtype=str).cik))]
     for ticker, g in sec.groupby("yf_ticker"):
         cur = g[g.predecessor_of.isna()].iloc[0]
         info = yahoo_info(ticker)
@@ -127,6 +170,28 @@ def companies_frames() -> tuple[pd.DataFrame, pd.DataFrame]:
         for r in g.itertuples():
             ids.append({"company_id": cid, "id_type": "CIK", "id_value": r.cik, "first_period": None, "last_period": None,
                         "name_as_filed": r.name})
+    if paths.KR_UNIVERSE.exists():                  # D90: the KOSPI 200, figures from OpenDART
+        for r in pd.read_csv(paths.KR_UNIVERSE, dtype=str).itertuples():
+            info = yahoo_info(r.yf_ticker)
+            status = links.status.get(r.yf_ticker) if len(links) else None
+            comp.append({"company_id": r.company_id, "name": english_name(info.get("longName"), r.name),
+                         "country": "KR", "universe_group": r.group, "financials_source": "dart", "yf_ticker": r.yf_ticker,
+                         "trading_currency": info.get("currency") or "KRW", "financial_currency_yahoo": info.get("financialCurrency"),
+                         "sector": info.get("sector"), "industry": info.get("industry"), "market_cap_eur_at_universe_build": None,
+                         "link_status": status, "link_basis": link_basis(status, "dart", r.yf_ticker in reviewed)})
+            ids.append({"company_id": r.company_id, "id_type": "DART", "id_value": r.corp_code, "first_period": None,
+                        "last_period": None, "name_as_filed": r.name_local})
+    if paths.JP_UNIVERSE.exists():                  # D93: Nikkei 225 + TOPIX 100, figures from EDINET
+        for r in pd.read_csv(paths.JP_UNIVERSE, dtype=str).itertuples():
+            info = yahoo_info(r.yf_ticker)
+            status = links.status.get(r.yf_ticker) if len(links) else None
+            comp.append({"company_id": r.company_id, "name": english_name(info.get("longName"), r.name),
+                         "country": "JP", "universe_group": r.group, "financials_source": "edinet", "yf_ticker": r.yf_ticker,
+                         "trading_currency": info.get("currency") or "JPY", "financial_currency_yahoo": info.get("financialCurrency"),
+                         "sector": info.get("sector"), "industry": info.get("industry"), "market_cap_eur_at_universe_build": None,
+                         "link_status": status, "link_basis": link_basis(status, "edinet", r.yf_ticker in reviewed)})
+            ids.append({"company_id": r.company_id, "id_type": "EDINET", "id_value": r.edinet_code, "first_period": None,
+                        "last_period": None, "name_as_filed": r.name_local})
     comp, ids = pd.DataFrame(comp), pd.DataFrame(ids)
     # reviewed exclusions (D32): obscure small companies whose figures cannot be made right
     if EXCLUDED.exists():
@@ -172,6 +237,56 @@ def fx_long() -> pd.DataFrame:
     long = long.dropna(subset=["per_eur"])
     long["date"] = pd.to_datetime(long.Date).dt.date
     return long[["date", "currency", "per_eur"]]
+
+
+def extra_fx_long(ecb: pd.DataFrame, imf_xml: Path | None = None, fred_csv: Path | None = None) -> pd.DataFrame:
+    """Units per EUR for currencies the ECB does not publish (D88), through the ECB's own USD rate of the same day (the
+    last ECB day up to it). IMF (monthly, US dollars per unit): every calendar day of a month carries the month's
+    average, its last day the end-of-month rate, so a fiscal year's average is the average and a year-end figure gets
+    the official month-end rate. The Fed's Taiwan dollar (daily, TWD per USD). A currency the ECB publishes is never
+    taken from these: the ECB's rates stay the only ones for it."""
+    import re
+    from pipeline.fetch_fx_extra import IMF_COUNTRIES
+    imf_xml, fred_csv = imf_xml or paths.FX_IMF, fred_csv or paths.FX_FRED_TWD
+    usd = ecb[ecb.currency == "USD"][["date", "per_eur"]].rename(columns={"per_eur": "usd_per_eur"})
+    usd["date"] = pd.to_datetime(usd.date).astype("datetime64[ns]")
+    usd = usd.sort_values("date")
+    parts = []
+    if Path(imf_xml).exists():
+        text = Path(imf_xml).read_text(encoding="utf-8")
+        rows = []
+        for attrs, body in re.findall(r"<Series ([^>]*)>(.*?)</Series>", text, flags=re.S):
+            a = dict(re.findall(r'(\w+)="([^"]*)"', attrs))
+            cur, kind = IMF_COUNTRIES.get(a.get("COUNTRY")), a.get("TYPE_OF_TRANSFORMATION")
+            if not cur or kind not in ("EOP_RT", "PA_RT"):
+                continue
+            for per, val in re.findall(r'<Obs TIME_PERIOD="(\d{4}-M\d{2})" OBS_VALUE="([^"]+)"', body):
+                if float(val) > 0:
+                    rows.append((cur, kind, pd.Period(per.replace("-M", "-"), "M"), 1 / float(val)))   # units per USD
+        m = pd.DataFrame(rows, columns=["currency", "kind", "month", "per_usd"])
+        if len(m):
+            m = m.pivot_table(index=["currency", "month"], columns="kind", values="per_usd").reset_index()
+            for r in m.itertuples():
+                days = pd.date_range(r.month.start_time, r.month.end_time.normalize(), freq="D")
+                pa = getattr(r, "PA_RT", float("nan"))
+                eop = getattr(r, "EOP_RT", float("nan"))
+                vals = [pa] * (len(days) - 1) + [eop if pd.notna(eop) else pa]
+                parts.append(pd.DataFrame({"date": days, "currency": r.currency, "per_usd": vals, "source": "IMF"}))
+    if Path(fred_csv).exists():
+        t = pd.read_csv(fred_csv)
+        t.columns = ["date", "per_usd"]
+        t["per_usd"] = pd.to_numeric(t.per_usd, errors="coerce")
+        t = t.dropna()
+        parts.append(t.assign(date=pd.to_datetime(t.date), currency="TWD", source="Fed H.10 (FRED)"))
+    if not parts:
+        return pd.DataFrame(columns=["date", "currency", "per_eur", "source"])
+    x = pd.concat(parts, ignore_index=True).dropna(subset=["per_usd"])
+    x["date"] = pd.to_datetime(x.date).astype("datetime64[ns]")      # one resolution for merge_asof
+    x = x[~x.currency.isin(set(ecb.currency))].sort_values("date")
+    x = pd.merge_asof(x, usd, on="date", direction="backward", tolerance=pd.Timedelta(days=10)).dropna(subset=["usd_per_eur"])
+    x["per_eur"] = x.per_usd * x.usd_per_eur
+    x["date"] = x.date.dt.date
+    return x[["date", "currency", "per_eur", "source"]].reset_index(drop=True)
 
 
 def esef_index_links(index_dir: Path | None = None) -> pd.DataFrame:
@@ -247,9 +362,16 @@ def main() -> int:
                NULL, NULL, NULL, NULL, NULL
         FROM facts WHERE source = 'sec' GROUP BY company_id, filing_id""")
     log.info("SEC facts loaded")
+    for src, manifest in (("dart", paths.DART_MANIFEST), ("edinet", paths.EDINET_MANIFEST)):      # D90, D93
+        if manifest.exists():
+            n = add_reports(con, src, pd.read_csv(manifest, dtype=str), identifiers)
+            log.info("%s: %d reports and their facts loaded", src, n)
 
     # Reference and market data
-    con.register("fx", fx_long()); con.execute("CREATE TABLE fx_rates AS SELECT * FROM fx")
+    ecb = fx_long().assign(source="ECB")
+    extra = extra_fx_long(ecb)                    # D88: IMF and the Fed, only for currencies the ECB lacks
+    log.info("fx: %d ECB rates; %d more for %s", len(ecb), len(extra), sorted(extra.currency.unique()))
+    con.register("fx", pd.concat([ecb, extra], ignore_index=True)); con.execute("CREATE TABLE fx_rates AS SELECT * FROM fx")
     con.execute(f"""CREATE TABLE prices_daily AS
         SELECT c.company_id, p.yf_ticker, CAST(p.date AS DATE) AS date, p.open, p.high, p.low, p.close, p.adj_close,
                p.volume, p.dividend, p.split_ratio, p.currency, p.quality_flag
@@ -284,6 +406,18 @@ def main() -> int:
                 if con.execute(f"SELECT count(*) FROM information_schema.tables WHERE table_name = '{t}'").fetchone()[0]:
                     con.execute(f"DELETE FROM {t} WHERE company_id IN (SELECT unnest(?))", [empty])
             log.info("D45: %d companies without any year of figures left out until their first annual report: %s", len(empty), empty)
+    log.info("macro: %d figures", macro_tables.load(con))      # D57, D97
+    broken = macro_tables.problems(con)
+    if broken:
+        con.close()
+        raise SystemExit(f"macro tables: {broken}")
+    kept_reports = add_reports_still_used(con, pd.read_csv(ESEF_MANIFEST, dtype=str))
+    if kept_reports:
+        log.info("reports kept in filings because published figures rest on them: %d", kept_reports)
+    sourceless = figures_without_report(con)
+    if sourceless:                       # every figure comes with its source (Korea had none, 2026-11-23)
+        con.close()
+        raise SystemExit(f"figures without their report in filings: {sourceless}")
     for path, table in [(ISSUES, "data_issues"), (LINKS, "link_verification"), (FIN_ISSUES, "financials_issues")]:
         if path.exists():
             con.execute(f"CREATE TABLE {table} AS SELECT * FROM read_csv_auto('{path.as_posix()}', all_varchar=true)")
@@ -291,13 +425,14 @@ def main() -> int:
     con.execute("""CREATE VIEW coverage AS
         SELECT company_id, source, min(year(period_end)) AS first_year, max(year(period_end)) AS last_year,
                count(DISTINCT year(period_end)) AS years
-        FROM filings WHERE form IN ('annual report (ESEF)', '10-K', '10-K/A', '20-F', '20-F/A', '40-F')
+        FROM filings WHERE form IN ('annual report (ESEF)', '10-K', '10-K/A', '20-F', '20-F/A', '40-F',
+                       'annual report (OpenDART)', 'annual report (EDINET)')
         GROUP BY company_id, source""")
     con.execute("""CREATE VIEW prices_usable AS
         SELECT p.* FROM prices_daily p JOIN companies c USING (company_id)
         WHERE p.quality_flag = '' AND c.link_basis <> 'unconfirmed'""")
     counts = {t: con.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
-              for t in ["companies", "company_identifiers", "filings", "facts", "financials", "fx_rates", "prices_daily"]
+              for t in ["companies", "company_identifiers", "filings", "facts", "financials", "fx_rates", "prices_daily", "macro"]
               if con.execute(f"SELECT count(*) FROM information_schema.tables WHERE table_name = '{t}'").fetchone()[0]}
     con.execute("CREATE TABLE build_info AS SELECT ? AS built_at_utc, ? AS row_counts",
                 [datetime.now(timezone.utc).isoformat(timespec="seconds"), json.dumps(counts)])

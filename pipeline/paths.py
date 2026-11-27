@@ -19,6 +19,8 @@ ESEF_INDEX = Path("data/raw/esef_index")                          # filings.xbrl
 RAW_PRICES = Path("data/raw/prices")                              # also <ticker>_shares.parquet
 YAHOO_INFO = Path("data/raw/yahoo")                               # <ticker>.json
 FX_ZIP = Path("data/raw/ecb/eurofxref-hist.zip")
+FX_IMF = Path("data/raw/fx/imf_er.xml")                            # D88: IMF monthly rates, currencies the ECB lacks
+FX_FRED_TWD = Path("data/raw/fx/fred_dextaus.csv")                 # D88: the Fed's daily Taiwan dollar rate
 
 # ---- data/processed: built from the downloads ----------------------------------------------------
 ESEF_FACTS = Path("data/processed/esef_facts")                    # <LEI>/<period_end>.parquet
@@ -83,3 +85,24 @@ EXCLUDED_COMPANIES = Path("reference/excluded_companies.csv")
 MARKET_CLOSURES = Path("reference/market_closures.csv")
 UNIVERSE_OVERRIDES = Path("reference/universe_overrides.csv")
 SEC_COVERED_BY_ESEF = Path("reference/sec_covered_by_esef.csv")
+DART_RAW = Path("data/raw/dart")                                   # D90: OpenDART answers, as received
+DART_FACTS = Path("data/processed/dart_facts")                     # <corp_code>/<period_end>.parquet, ESEF layout
+DART_MANIFEST = Path("data/processed/dart_manifest.csv")           # one row per report: dates, receipt, file
+KR_UNIVERSE = Path("data/reference/kr_universe.csv")               # D90: KOSPI 200 x DART, on the stock code
+KR_SEC_OVERLAP = Path("reference/kr_sec_overlap.csv")              # reviewed: Korean SEC filers -> stock code
+EDINET_RAW = Path("data/raw/edinet")                               # phase 4: EDINET answers, as received
+JAPAN_INDEX = Path("reference/japan_index.csv")                    # Nikkei 225 + TOPIX 100, reviewed (D81)
+JAPAN_INDEX_RAW = Path("data/raw/japan_index")                     # the index providers' pages, as received
+EDINET_FACTS = Path("data/processed/edinet_facts")                 # <edinet_code>/<period_end>.parquet, ESEF layout
+EDINET_MANIFEST = Path("data/processed/edinet_manifest.csv")       # one row per company and year: the report used
+JP_UNIVERSE = Path("data/reference/jp_universe.csv")               # D93: Nikkei 225 + TOPIX 100 x EDINET, on the code
+MACRO_INDICATORS = Path("reference/macro_indicators.csv")          # D57: the reviewed list, with plausible ranges
+MACRO_RAW = Path("data/raw/worldbank")                            # the World Bank's answers, as received
+MACRO_RAW_IMF = Path("data/raw/imf_weo")                          # the IMF's answers, as received
+MACRO = Path("data/processed/macro.parquet")                      # country and region statistics, long
+MACRO_COUNTRIES = Path("data/processed/macro_countries.csv")      # codes and names; 'NA' is Namibia: keep_default_na=False
+MACRO_FINDINGS = Path("data/checks/macro_findings.csv")           # figures outside their plausible range
+JP_SEC_OVERLAP = Path("reference/jp_sec_overlap.csv")              # reviewed: Japanese SEC filers -> securities code
+KOSPI200 = Path("reference/kospi200.csv")                          # D90: the KOSPI 200 list, reviewed yearly
+KOSPI200_RAW = Path("data/raw/naver")                              # D90: Naver Finance's member list, as received
+SEC_REVIEWED_COUNTRIES = Path("reference/sec_reviewed_countries.csv")    # D58: large businesses filing from elsewhere

@@ -25,7 +25,11 @@ def revenue_not_a_fragment(r: dict, cands: pd.DataFrame, end: DateLike) -> dict:
     $28bn next to SalesRevenueNet $84bn in the same 10-K; Eaton $0; General Mills $2bn of $19bn.
     When another mapped revenue tag of the SAME filing is more than twice as large, the top tag
     is a fragment and the next tag is used (D32). Under 2x it is left: a net total below a gross
-    figure is normal (Mastercard net of rebates 0.68, Williams and Vistra after hedging 0.6-0.7)."""
+    figure is normal (Mastercard net of rebates 0.68, Williams and Vistra after hedging 0.6-0.7).
+    A reviewed per-company override (priority 0) is never overruled: Nomura's net revenue is 0.33-0.38 of its
+    gross revenues in FY2024-26, and net revenue is its headline (D93)."""
+    if r.get("priority") == 0:
+        return r
     own = cands[(cands.filing_id == r.get("filing_id")) & (cands.concept != r["concept"].split(":")[-1])]
     if own.empty or own.value.max() <= 2 * abs(r["value"] or 0.0):        # Eaton tags 'Revenues' 0
         return r
@@ -52,14 +56,28 @@ def reporting_currency(facts_end: pd.DataFrame, end: DateLike | None = None) -> 
     return (u.value_counts().idxmax() if len(u) else None), set(u)
 
 
-def relabel_foreign_unit(r: dict, cur: str | None, used: set) -> None:
+def filing_currencies(facts_end: pd.DataFrame) -> dict:
+    """filing_id -> its own currency: the one most of its monetary facts use. Not every currency it
+    mentions: one stray mis-tagged amount (Lanakam 2021, a EUR report with an 'EGP' fact) would
+    otherwise vouch for an EPS carrying the same wrong label."""
+    if facts_end.empty or "filing_id" not in facts_end:
+        return {}
+    m = facts_end[facts_end.unit.map(unit_kind) == "currency"]
+    return {f: u.map(currency_of).value_counts().idxmax() for f, u in m.groupby("filing_id").unit}
+
+
+def relabel_foreign_unit(r: dict, cur: str | None, used: set, by_filing: dict | None = None) -> None:
     """A per-share figure in a currency that NO monetary fact of the filing uses is a unit label
     slip: ESEF filers often tag EPS 'AED' (the first currency in the list). Relabelled to the
-    report's currency; a real second currency (a convenience translation) is never relabelled."""
+    report's currency; a real second currency (a convenience translation) is never relabelled,
+    nor is a figure in the currency of the later report it comes from (Vipshop's 2014 EPS, CNY 7.42,
+    only in its FY2016 report, the first in yuan, while the FY2014 report was in dollars)."""
     u = clean_unit(r.get("unit", ""))
     if not cur or "/" not in u or unit_kind(u) != "currency_per_share":
         return
     c = currency_of(u)
+    if by_filing and c == by_filing.get(r.get("filing_id")):
+        return
     if c != cur and c not in used:
         r["unit"] = cur + u[len(c):]
         r["correction"] = (r.get("correction") + "; " if r.get("correction") else "") + f"unit_relabelled: tagged {c}, the report's currency is {cur}"
@@ -124,6 +142,28 @@ def eps_unit_slips(facts: pd.DataFrame) -> pd.DataFrame:
     facts = facts.copy()
     facts.loc[eps, "unit"] = facts.loc[eps, "unit"].astype(str) + "/shares"
     return facts
+
+
+def per_share_label_copies(facts: pd.DataFrame) -> pd.DataFrame:
+    """A report that tags one per-share figure twice, under its own currency and under another, with
+    the same number: the copy under the other currency is a label slip, not a translation, and is
+    dropped. Volaris's FY2022 report, its first in dollars, tags 2020 EPS -0.191 as USD and as MXN
+    (the MXN figure is -4.203); kept, the MXN copy became the 'latest' peso EPS. A filing's own
+    currency is the one most of its monetary facts use."""
+    if facts.empty or "filing_id" not in facts:
+        return facts
+    kind = facts.unit.map(unit_kind)
+    ps = facts[kind == "currency_per_share"]
+    if ps.empty:
+        return facts
+    money = facts[kind == "currency"]
+    own = money.groupby("filing_id").unit.agg(lambda u: u.map(currency_of).value_counts().idxmax())
+    cur = ps.unit.map(currency_of)
+    keys = [ps.filing_id.astype(str), ps.concept, ps.start.astype(str), ps.end.astype(str), ps.value]
+    copies = cur.groupby(keys).transform("nunique") > 1
+    home = ps.filing_id.map(own)
+    drop = ps.index[copies & home.notna() & (cur != home)]
+    return facts.drop(drop) if len(drop) else facts
 
 
 def statements_years_only(facts: pd.DataFrame, fiscal_ends: list) -> pd.DataFrame:

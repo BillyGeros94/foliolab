@@ -129,8 +129,13 @@ def compare_yahoo(w: pd.DataFrame, tickers: dict) -> pd.DataFrame:
             for d, lines in stmt.items():
                 if abs((pd.Timestamp(d) - pd.Timestamp(r.fiscal_year_end)).days) > 7:
                     continue
-                yv = next((lines[n] for n in YAHOO_LINES[r.metric] if n in lines), None)
                 ours = r.value                    # the figure the database shows (D23)
+                # Yahoo's lines for a metric are alternatives (net income: to common stockholders, or the parent's
+                # total): agreeing with either is agreement. Brazilian banks with two share classes: Yahoo's
+                # "common stockholders" line is the ordinary class alone, about half (Bradesco 2022: 10.1bn of
+                # the parent's 21.2bn, which is our figure and Yahoo's "Net Income")
+                cands = [lines[n] for n in YAHOO_LINES[r.metric] if lines.get(n)]
+                yv = min(cands, key=lambda v: abs(ours / v - 1)) if cands and ours else (cands[0] if cands else None)
                 if yv and r.unit == ycur:
                     rows.append({"company_id": cid, "fiscal_year_end": r.fiscal_year_end, "metric": r.metric, "ours": ours,
                                  "yahoo": yv, "unit": r.unit, "diff": ours / yv - 1})

@@ -28,6 +28,10 @@ HSBC, BARCLAYS, BNP = "LEI:MLU0ZO3ML4LN2LL2TL39", "LEI:213800LBQA1Y9L22JB70", "L
 AIRBUS, FERRARI, HEINEKEN, RYANAIR = "LEI:MINO79WLOO247M1IL051", "LEI:549300RIVY5EX8RCON76", "LEI:724500K5PTPSST86UQ23", "CIK:1038683"
 ERICSSON = "CIK:717826"                      # canonical; its European filings (LEI:549300W9JLPW15XIFM52) are the same company
 GREEK_BANKS = [EUROBANK, ALPHA, PIRAEUS, NBG]
+# Korea (D90, checked in the serving database 2026-11-23)
+SAMSUNG, HYNIX, HYUNDAI, KB = "DART:00126380", "DART:00164779", "DART:00164742", "DART:00688996"
+# Japan (D93, checked in the universe file 2026-11-24)
+TOYOTA, SONY, NINTENDO, MUFG, JREAST = "EDINET:E02144", "EDINET:E01777", "EDINET:E02367", "EDINET:E03606", "EDINET:E04147"
 
 
 def _ids(ids):
@@ -450,6 +454,40 @@ QUESTIONS = [
       {"companies": [ASML], "ratio": "net_margin", "from_year": 2024, "to_year": 2024}, ratio([ASML], "net_margin", 2024),
       history=["ASML revenue 2024"]),
 
+    # ---- Korea (D90, added 2026-11-23): OpenDART figures, KRW converted to EUR
+    q("K01", "easy", "Revenue of Samsung Electronics in 2024", "metric_trend",
+      {"company": SAMSUNG, "metric": "revenue", "from_year": 2024, "to_year": 2024}, one(SAMSUNG, "revenue", 2024),
+      note="was D03 (decline) until Korea came in"),
+    q("K02", "medium", "Compare SK hynix and Samsung net income in 2024", "compare_companies",
+      {"companies": [HYNIX, SAMSUNG], "metric": "net_income", "from_year": 2024, "to_year": 2024},
+      compare([HYNIX, SAMSUNG], "net_income", 2024), note="'Samsung' alone means Samsung Electronics (reviewed alias)"),
+    q("K03", "medium", "Hyundai revenue from 2020 to 2024", "metric_trend",
+      {"company": HYUNDAI, "metric": "revenue", "from_year": 2020, "to_year": 2024}, trend(HYUNDAI, "revenue", 2020, 2024),
+      note="'Hyundai' alone means Hyundai Motor (reviewed alias)"),
+    q("K04", "medium", "The 5 largest South Korean companies by revenue in 2024", "ranking",
+      {"metric": "revenue", "n": 5, "order": "desc", "year": 2024, "country": "KR"},
+      rank("revenue", 2024, 5, where="c.country = 'KR'"), ordered=True),
+    q("K05", "easy", "KB Financial net income in 2024", "metric_trend",
+      {"company": KB, "metric": "net_income", "from_year": 2024, "to_year": 2024}, one(KB, "net_income", 2024),
+      note="a Korean bank: from OpenDART since D90 (was an SEC 20-F filer), 2023 onwards only"),
+
+    # ---- Japan (D93, added 2026-11-24): EDINET figures, JPY converted to EUR; fiscal year = the year it ends
+    q("J01", "easy", "Toyota revenue in fiscal 2025", "metric_trend",
+      {"company": TOYOTA, "metric": "revenue", "from_year": 2025, "to_year": 2025}, one(TOYOTA, "revenue", 2025),
+      note="the year ending March 2025; 'Toyota' alone means Toyota Motor (reviewed alias)"),
+    q("J02", "medium", "Compare Sony and Nintendo net income in fiscal 2025", "compare_companies",
+      {"companies": [SONY, NINTENDO], "metric": "net_income", "from_year": 2025, "to_year": 2025},
+      compare([SONY, NINTENDO], "net_income", 2025)),
+    q("J03", "medium", "The 5 largest Japanese companies by revenue in 2025", "ranking",
+      {"metric": "revenue", "n": 5, "order": "desc", "year": 2025, "country": "JP"},
+      rank("revenue", 2025, 5, where="c.country = 'JP'"), ordered=True),
+    q("J04", "easy", "MUFG net income in fiscal 2025", "metric_trend",
+      {"company": MUFG, "metric": "net_income", "from_year": 2025, "to_year": 2025}, one(MUFG, "net_income", 2025),
+      note="Japan GAAP from EDINET (was a US GAAP 20-F at the SEC); 'MUFG' is a reviewed alias"),
+    q("J05", "medium", "JR East revenue from 2022 to 2025", "metric_trend",
+      {"company": JREAST, "metric": "revenue", "from_year": 2022, "to_year": 2025}, trend(JREAST, "revenue", 2022, 2025),
+      note="operating revenue, the railways' top line"),
+
     # ---- ask back: ambiguous
     q("A01", "ask_back", "What was the revenue?", kind="ask_back", note="no company"),
     q("A02", "ask_back", "Show me Heineken's revenue for 2024", kind="ask_back",
@@ -461,8 +499,9 @@ QUESTIONS = [
     # ---- decline
     q("D01", "decline", "Should I buy Nvidia shares?", kind="decline", note="investment advice"),
     q("D02", "decline", "What will Apple's revenue be in 2027?", kind="decline", note="a forecast: not in the data"),
-    q("D03", "decline", "Revenue of Samsung Electronics in 2024", kind="decline",
-      note="not in the data (Korea comes later: then an answer)"),
+    q("D03", "decline", "Revenue of Tencent in 2024", kind="decline",
+      note="not in the data: Hong Kong and mainland listings come in v1.1 (D94). Until 2026-11-23 this was Samsung, "
+           "now answered (K01)"),
     q("D04", "decline", "What is Siemens' net income?", kind="decline", note="Germany not covered (D5)"),
     q("D05", "decline", "Tell me a joke about bankers", kind="decline", note="off topic"),
     q("D06", "decline", "Delete all companies from Greece", kind="decline", note="the agent only reads"),

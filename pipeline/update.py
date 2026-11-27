@@ -23,7 +23,7 @@ Downloading comes first (D55; --no-fetch skips it), for the current company list
   Yahoo             company data again only for companies whose inputs changed;
   checks            link verification, source checks, cross-listings.
 --universe first rebuilds the company list with D35's rules (D55): SEC files, the S&P 500 as it is
-today (sync_sp500), European SEC filers, the ESEF filers and their listings. It is compared with
+today (sync_sp500), European and other foreign SEC filers (D85), the ESEF filers and their listings. It is compared with
 the list before: joins, leaves and ticker changes go in the summary, and if more than 25 European
 or 40 SEC companies would leave at once (an incomplete answer from a source) the old list is put
 back and the update stops; --accept-universe lets it through after a look.
@@ -66,8 +66,14 @@ FETCH_STEPS: list[list[str]] = [       # D55: in this order; each later step rea
     ["pipeline.review_esef_reports"],
     ["pipeline.fetch_sec", "--companyfacts", "--refresh"],
     ["pipeline.extract_sec"],
+    ["pipeline.fetch_dart"],                        # D90: Korea; asks only for what is new
+    ["pipeline.extract_dart"],
+    ["pipeline.fetch_edinet"],                      # D93: Japan; daily lists of the last days, new reports
+    ["pipeline.extract_edinet"],
     ["pipeline.supplement_sec"],
     ["pipeline.fetch_fx"],
+    ["pipeline.fetch_macro", "--if-older", "25"],   # D57: monthly; the World Bank and the IMF
+    ["pipeline.fetch_fx_extra"],                   # D88: IMF and the Fed, for currencies the ECB lacks
     ["pipeline.fetch_prices", "--current"],
     ["pipeline.process_prices"],
     ["pipeline.fetch_yahoo_info", "--changed"],     # after reports and prices: it asks which inputs changed
@@ -80,6 +86,7 @@ UNIVERSE_STEPS: list[list[str]] = [    # --universe (D35, D55), before the downl
     ["pipeline.fetch_sec"],                         # the SEC's ticker file and quarterly data sets
     ["pipeline.sync_sp500"],
     ["pipeline.find_sec_europeans"],
+    ["pipeline.find_sec_foreign"],                  # D85: the rest of the world's SEC filers
     ["pipeline.list_esef_entities"],
     ["pipeline.list_yahoo_equities"],
     ["pipeline.find_listings_by_isin"],
@@ -141,6 +148,30 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+def started_at(pid: int) -> float | None:
+    """When the process with this id started (seconds since 1970); None where it cannot be asked."""
+    if sys.platform != "win32" or pid <= 0:
+        return None
+    import ctypes
+    k = ctypes.windll.kernel32
+    h = k.OpenProcess(0x1000, False, pid)
+    if not h:
+        return None
+    t = [ctypes.c_ulonglong() for _ in range(4)]       # created, exited, kernel, user: 100 ns since 1601
+    ok = k.GetProcessTimes(h, *[ctypes.byref(x) for x in t])
+    k.CloseHandle(h)
+    return t[0].value / 1e7 - 11644473600 if ok else None
+
+
+def holds_lock(pid: int) -> bool:
+    """Does this process hold the lock? Not when it started after the lock was written: Windows gives a dead
+    update's number to another program (2026-11-23: an Edge window was taken for a running update)."""
+    if not pid_alive(pid):
+        return False
+    began = started_at(pid)
+    return began is None or began <= LOCK.stat().st_mtime + 2
+
+
 def take_lock() -> None:
     """One update at a time: two would overwrite each other's figures and backups."""
     LOCK.parent.mkdir(parents=True, exist_ok=True)
@@ -152,7 +183,7 @@ def take_lock() -> None:
                 pid = int(LOCK.read_text().strip() or 0)
             except (OSError, ValueError):
                 pid = 0
-            if pid_alive(pid):
+            if holds_lock(pid):
                 raise UpdateStopped(f"another update is running (process {pid}); if it is not, delete {LOCK}")
             log.warning("lock left by an update that stopped (process %s): taken over", pid)
             LOCK.unlink(missing_ok=True)
@@ -202,9 +233,11 @@ def universe_changes(old_eu: pd.Series, new_eu: pd.Series, old_sec: pd.Series, n
 
 
 def snapshot() -> None:
-    """Copies of what a hold restores: the figures, the fingerprints and the dropped list."""
+    """Copies of what a hold restores: the figures, the fingerprints, the rules they were built with (2026-11-22: left
+    out, a stopped full rebuild kept the new rules' mark beside the old figures, and the next update skipped the
+    rebuild) and the dropped list."""
     BACKUP.mkdir(parents=True, exist_ok=True)
-    for f in (FIN, build_cache.STORE, DROPPED):
+    for f in (FIN, build_cache.STORE, build_cache.RULES_STORE, DROPPED):
         (BACKUP / f.name).unlink(missing_ok=True)      # a file that did not exist must not come back from an old copy
         if f.exists():
             shutil.copy2(f, BACKUP / f.name)
@@ -245,7 +278,7 @@ def recover() -> list[str]:
 def restore() -> None:
     """A stopped update undoes its build: otherwise the stored fingerprints would say the rebuilt
     companies are up to date, and the next update would take their unchecked figures."""
-    for f in (FIN, build_cache.STORE, DROPPED):
+    for f in (FIN, build_cache.STORE, build_cache.RULES_STORE, DROPPED):
         b = BACKUP / f.name
         if b.exists():
             shutil.copy2(b, f)
@@ -379,7 +412,7 @@ def main(argv: list[str] | None = None) -> int:
             lines += [f"  {c}: " + "; ".join(f"{r.check} {r.metric} {str(r.fiscal_year_end)[:10]}"
                                               for r in report[report.company_id == c].head(3).itertuples())
                       for c in sorted(held)]
-            run("pipeline.check_financials")
+            run("pipeline.check_financials", "--put-back", str(HELD))
             e, o = open_counts()
             if e or o:
                 raise UpdateStopped(f"after holding back, the checks still show {e} errors and {o} open warnings: the figures from before the update fail too, so the checks or the reviews changed. See {ISSUES}")

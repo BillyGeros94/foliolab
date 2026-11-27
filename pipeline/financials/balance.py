@@ -80,6 +80,9 @@ def _balance_row(template: dict, fid: str, value: float, concept: str, derived: 
             "conflicting_values_in_filing": False, "correction": note}
 
 
+SUMMARY_ONLY = ("jpsum:",)          # taxonomies of key-figure summaries, never a full balance sheet
+
+
 def reconcile_balance(got: dict, facts_end: pd.DataFrame, end: DateLike) -> None:
     """Make liabilities, temporary equity and equity agree with total assets, using only the
     filing that gave total assets (D28). Filers tag the same balance sheet in different ways:
@@ -90,6 +93,11 @@ def reconcile_balance(got: dict, facts_end: pd.DataFrame, end: DateLike) -> None
     a = got["total_assets"]
     fid, A = a["filing_id"], a["value"]
     if not A:
+        return
+    if str(a.get("concept", "")).startswith(SUMMARY_ONLY):
+        # a summary of business results is not a balance sheet (D93: Japan's US GAAP filers, ORIX and Nomura): it
+        # gives total assets and owners' equity but no liabilities or minorities; owners' equity as total equity and
+        # liabilities derived from it would be wrong whenever there are minorities (D91 in reverse)
         return
     f = facts_end[(facts_end.filing_id == fid) & (facts_end.period_type == "instant") & (facts_end.end == end)]
     f = f[f.unit.map(clean_unit) == a["unit"]]

@@ -13,7 +13,7 @@ import json
 from datetime import date
 from functools import lru_cache
 
-from agent.catalog import MAX_COMPANIES, MAX_CONDITIONS, MAX_N, TEMPLATES, Values
+from agent.catalog import MACRO_AGGREGATES, MAX_AREAS, MAX_COMPANIES, MAX_CONDITIONS, MAX_N, TEMPLATES, Values
 from agent.geography import GROUP_MEMBERS
 from pipeline.measures import MARKET, RATIOS
 
@@ -26,6 +26,8 @@ KINDS = {   # parameter kind -> the short form shown to the model
     "currency": "ISO currency", "n": f"1-{MAX_N}", "order": "desc|asc", "bool": "true", "date": "YYYY-MM-DD",
     "frequency": "monthly|daily", "stat": "total|median|average", "by": "list|country|sector",
     "conditions": f"[1-{MAX_CONDITIONS} conditions]",
+    "metric_or_ratio": "metric or ratio", "indicator": "indicator", "area": "area", "areas": f"[areas, 1-{MAX_AREAS}]",
+    "macro_year": "year",
 }
 
 RULES = """You route questions about listed companies' financial data. Our code runs the chosen template and gives the
@@ -56,7 +58,8 @@ numbers: never answer from memory, never compute. Reply with one JSON object:
 - A question that states a claim ("Apple's revenue fell in 2024, right?", "Shell is bigger than BP?") = the template
   that fetches the figures to check it (for a change over a year, include the year before); never decline it.
 - Growth with no metric named ("grew faster") = revenue. "Most valuable", "biggest by market cap" = market_value,
-  for any group, the world included (our data are listed companies in Europe and North America).
+  for any group, the world included (our data: listed companies in Europe and the US, Japan and Korea, companies from
+  the rest of the world listed in the US, and the World Bank's and IMF's figures for every economy, past years only).
 - Today is {today}. Fiscal years are named by the calendar year they end in; "last year" = {last_year}.
   A currency only when asked. A follow-up keeps "previous_turn" and changes only what it names.
 - Units in conditions: "%" for percentages (20 = 20%), "x" for multiples, or "", "k", "m", "bn", "tn" for EUR
@@ -64,7 +67,8 @@ numbers: never answer from memory, never compute. Reply with one JSON object:
 
 
 @lru_cache(maxsize=8)
-def _values_text(metrics: tuple, sectors: tuple, regions: tuple, countries: tuple, years: tuple, need_market: bool) -> str:
+def _values_text(metrics: tuple, sectors: tuple, regions: tuple, countries: tuple, years: tuple, need_market: bool,
+                 indicators: tuple = (), macro_years: tuple = (None, None)) -> str:
     out = ["Values:", "- metrics: " + ", ".join(metrics),
            "- ratios: " + ", ".join(RATIOS)]
     if need_market:
@@ -72,6 +76,11 @@ def _values_text(metrics: tuple, sectors: tuple, regions: tuple, countries: tupl
     out += ["- sectors: " + ", ".join(sectors), "- regions: " + ", ".join(regions),
             "- groups (of countries): " + ", ".join(GROUP_MEMBERS),
             "- countries (ISO codes): " + " ".join(countries), f"- years: {years[0]}-{years[1]}"]
+    if indicators:          # only when a macro template is a candidate: the other prompts stay as short as before
+        out += ["- indicators: " + ", ".join(indicators),
+                "- areas: any country's ISO code (not only those with companies), or "
+                + ", ".join(f"{k} ({v})" for k, v in MACRO_AGGREGATES.items()),
+                f"- macro years: {macro_years[0]}-{macro_years[1]}"]
     return "\n".join(out)
 
 
@@ -85,8 +94,10 @@ def system_prompt(vals: Values, cands: tuple) -> str:
                    f"Params (*=needed): {params}")
     metrics = tuple(f"{m}" + ("(banks)" if v[3] == "banks" else "") for m, v in vals.metrics.items() if m != "temporary_equity")
     need_market = any(k == "measure" for n in cands for k, _ in TEMPLATES[n]["params"].values())
+    need_macro = any(k in ("indicator", "areas", "area") for n in cands for k, _ in TEMPLATES[n]["params"].values())
     values = _values_text(metrics, tuple(sorted(vals.sectors)), tuple(sorted(vals.regions)),
-                          tuple(sorted(vals.countries)), tuple(vals.years), need_market)
+                          tuple(sorted(vals.countries)), tuple(vals.years), need_market,
+                          tuple(vals.indicators) if need_macro else (), tuple(vals.macro_years) if need_macro else (None, None))
     today = date.today()
     return (RULES.replace("{last_year}", str(today.year - 1)).replace("{today}", today.isoformat())
             + "\n\nCandidate templates:\n" + "\n".join(tpl)
@@ -105,6 +116,8 @@ def user_message(question: str, res, names: dict, cands: list[str], previous: di
             msg[k] = getattr(res, k)
     if res.banks:
         msg["banks"] = True
+    if getattr(res, "indicators", None):                 # macro indicators named in the question (D97)
+        msg["indicators"] = res.indicators
     if previous:
         msg["previous_turn"] = previous
     return json.dumps(msg, ensure_ascii=False)

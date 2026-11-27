@@ -49,6 +49,7 @@ def test_held_report_gives_the_new_figure():
 # ---- the run itself: every step recorded instead of run, every file in a temporary folder
 
 import os  # noqa: E402
+import time  # noqa: E402
 
 import pytest  # noqa: E402
 
@@ -164,6 +165,7 @@ def test_a_killed_update_is_undone_by_the_next(sandbox):
     (b / "financials.parquet").write_bytes(b"old figures")
     old_fp, new_fp = b"company_id,fingerprint\nA,old\n", b"company_id,fingerprint\nA,new\n"
     (b / "fingerprints.csv").write_bytes(old_fp)
+    (b / "rules.txt").write_text("R1")              # the rules the old figures were built with (in every backup since D89)
     sandbox.files["BUILDING"].write_text("x")
     sandbox.files["FIN"].write_bytes(b"new unchecked figures")
     (sandbox.tmp / "fingerprints.csv").write_bytes(new_fp)
@@ -315,3 +317,33 @@ def test_a_failed_serving_build_is_reported_and_undoes_nothing(sandbox):
     assert "SERVING DATABASE NOT REBUILT" in s and "STOPPED" not in s
     assert sandbox.files["FIN"].read_bytes() == fin_before         # the published figures stay
     assert sandbox.calls[-1] == update.EXTREMES                    # the extremes list still runs
+
+
+def test_a_stopped_build_puts_back_the_rules_mark_too(sandbox):
+    """2026-11-22: a stopped full rebuild put back the figures and fingerprints but left the new rules' mark, so the
+    next update saw no rule change and skipped the full rebuild, leaving old figures under the new mark."""
+    rules = sandbox.tmp / "rules.txt"
+
+    def build():
+        rules.write_text("R2")                                     # the build stores the rules it ran with
+        sandbox.files["FIN"].write_text("new figures")
+    sandbox.actions["pipeline.build_financials"] = build
+    sandbox.actions["pipeline.check_financials"] = stop("check failed")
+    sandbox.files["FIN"].write_text("old figures")
+    assert update.main(["--no-fetch"]) == 1
+    assert rules.read_text() == "R1" and sandbox.files["FIN"].read_text() == "old figures"
+
+
+def test_a_lock_whose_number_was_given_to_a_newer_program_is_taken_over(sandbox):
+    """2026-11-23: a killed update's process number had been given to an Edge window: not a running update."""
+    began = update.started_at(os.getpid())
+    if began is None:
+        return                                                    # not Windows: the start time cannot be asked
+    assert abs(began - time.time()) < 24 * 3600
+    lock = sandbox.files["LOCK"]
+    lock.write_text(str(os.getpid()))
+    assert update.holds_lock(os.getpid())                         # written after this process started: it holds it
+    os.utime(lock, (began - 600, began - 600))                    # written before this process existed
+    assert not update.holds_lock(os.getpid())
+    update.take_lock()
+    assert lock.read_text() == str(os.getpid()) and update.holds_lock(os.getpid())

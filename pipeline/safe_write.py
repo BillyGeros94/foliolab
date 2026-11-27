@@ -49,3 +49,13 @@ def write_text(path: Path, text: str, **kwargs) -> None:
         t.unlink(missing_ok=True)
         raise
     _swap(t, path)
+
+
+def write_bytes(path: Path, data: bytes) -> None:
+    t = _tmp(path)
+    try:
+        t.write_bytes(data)
+    except BaseException:
+        t.unlink(missing_ok=True)
+        raise
+    _swap(t, path)

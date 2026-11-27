@@ -8,7 +8,7 @@ Tables (each table and column carries a description inside the database, read by
   metrics         the 23 standard metrics: label, flow or stock, unit kind, definition
   figures         every figure with its value in the reported currency AND in EUR, the rate and its basis
   prices_monthly  month-end closing price (usable prices only, D43) and its EUR value
-  fx_rates        the ECB's daily rates (units of a currency per EUR), for conversion to other currencies
+  fx_rates        daily rates, units of a currency per EUR: the ECB's; the IMF's and the Fed's for currencies it lacks
   filings         every report the figures come from, with its link
 
 EUR conversion (D60, D65): flows and per-share figures at the average ECB rate over the fiscal year (the
@@ -29,7 +29,7 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 
-from pipeline import logs, paths
+from pipeline import logs, macro_tables, paths
 from pipeline.financials.metrics import EARLY_JANUARY
 from pipeline.measures import (MARKET, PB_RANGE, PE_MIN, PRICE_DAYS, RATIOS, SHARES_AGREE, SHARES_STABLE, YIELD_MAX,
                                ratio_sql)
@@ -61,6 +61,23 @@ COUNTRIES = {  # iso2: (iso3, name, region)
     "US": ("USA", "United States", "North America"),
     "JP": ("JPN", "Japan", "Asia"), "KR": ("KOR", "South Korea", "Asia"), "CN": ("CHN", "China", "Asia"),
     "HK": ("HKG", "Hong Kong", "Asia"),
+    # D85: the SEC filers of the rest of the world; regions are continents (the Caribbean and Central America in
+    # North America, the Middle East in Asia, as the UN's geoscheme)
+    "GI": ("GIB", "Gibraltar", "Europe"),
+    "CA": ("CAN", "Canada", "North America"), "MX": ("MEX", "Mexico", "North America"),
+    "BM": ("BMU", "Bermuda", "North America"), "KY": ("CYM", "Cayman Islands", "North America"),
+    "VG": ("VGB", "British Virgin Islands", "North America"), "BS": ("BHS", "Bahamas", "North America"),
+    "PA": ("PAN", "Panama", "North America"), "CR": ("CRI", "Costa Rica", "North America"),
+    "BR": ("BRA", "Brazil", "South America"), "CL": ("CHL", "Chile", "South America"),
+    "CO": ("COL", "Colombia", "South America"), "PE": ("PER", "Peru", "South America"),
+    "UY": ("URY", "Uruguay", "South America"),
+    "TW": ("TWN", "Taiwan", "Asia"), "MO": ("MAC", "Macao", "Asia"), "SG": ("SGP", "Singapore", "Asia"),
+    "MY": ("MYS", "Malaysia", "Asia"), "ID": ("IDN", "Indonesia", "Asia"), "TH": ("THA", "Thailand", "Asia"),
+    "PH": ("PHL", "Philippines", "Asia"), "KH": ("KHM", "Cambodia", "Asia"), "IN": ("IND", "India", "Asia"),
+    "KZ": ("KAZ", "Kazakhstan", "Asia"), "IL": ("ISR", "Israel", "Asia"), "AE": ("ARE", "United Arab Emirates", "Asia"),
+    "JO": ("JOR", "Jordan", "Asia"),
+    "ZA": ("ZAF", "South Africa", "Africa"),
+    "AU": ("AUS", "Australia", "Oceania"), "MH": ("MHL", "Marshall Islands", "Oceania"),
 }
 
 DOCS = {
@@ -68,9 +85,9 @@ DOCS = {
         "country": "Two-letter ISO 3166-1 code, as in companies.country.",
         "iso3": "Three-letter ISO 3166-1 code (World Bank, IMF).",
         "name": "Country name in English.",
-        "region": "Europe, North America or Asia."}),
+        "region": "The continent: Europe, North America (with Central America and the Caribbean), South America, Asia (with the Middle East), Africa or Oceania."}),
     "companies": ("One row per company in the database.", {
-        "company_id": "The company's ID: 'LEI:<LEI>' (European filings) or 'CIK:<CIK>' (SEC filings).",
+        "company_id": "The company's ID: 'LEI:<LEI>' (European filings), 'CIK:<CIK>' (SEC filings), 'DART:<code>' (Korea) or 'EDINET:<code>' (Japan).",
         "canonical_id": "The ID to use for this company: a company filing in two places (Ericsson: European "
                         "filings and the SEC) or that moved its listing (Metlen) has two IDs with the same figures; "
                         "the one with the longest history is canonical. Rankings use canonical companies only.",
@@ -83,7 +100,7 @@ DOCS = {
         "sector_as_classified": "The sector as its source names it (GICS for S&P 500 companies, else Yahoo).",
         "industry": "Industry (Yahoo).",
         "ticker": "Yahoo Finance ticker of the company's main listing.",
-        "source": "Where the figures come from: 'sec' (SEC filings) or 'esef' (European ESEF reports).",
+        "source": "Where the figures come from: 'sec' (SEC filings), 'esef' (European ESEF reports), 'dart' (Korea, OpenDART) or 'edinet' (Japan, EDINET).",
         "is_bank": "True for banks: they report bank metrics (net interest income, loans, deposits), not revenue.",
         "reporting_currency": "Currency of the company's latest reported figures.",
         "trading_currency": "Currency of the share price.",
@@ -112,7 +129,7 @@ DOCS = {
         "definition": "What the metric means and how definitions differ between companies."}),
     "figures": ("Every reported figure: one company, one fiscal year, one metric.", {
         "company_id": "The company (see companies).",
-        "source": "'sec' or 'esef'.",
+        "source": "'sec' (SEC filings), 'esef' (European ESEF reports), 'dart' (Korea, OpenDART) or 'edinet' (Japan, EDINET).",
         "fiscal_year": "The calendar year in which the fiscal year ends; a 52/53-week year ending on 1-7 January is "
                        "named after the year before, as companies name it (one period per company and year).",
         "fiscal_year_start": "First day of the fiscal year (a year before the end plus a day).",
@@ -120,7 +137,7 @@ DOCS = {
         "metric": "Metric code (see metrics).",
         "value": "The figure in the reported currency (or shares).",
         "currency": "Reported currency (ISO code); empty for share counts.",
-        "value_eur": "The figure in EUR; empty for share counts and where no ECB rate exists.",
+        "value_eur": "The figure in EUR; empty for share counts and where no rate exists (see fx_rates).",
         "eur_rate": "Units of the reported currency per EUR used for value_eur.",
         "eur_rate_basis": "'fy_average' (flows, EPS), 'year_end' (stocks), 'eur' (already EUR), 'not_converted' (shares), 'no_rate'.",
         "restated": "True when a later report changed the figure (filing_id names the report value comes from).",
@@ -165,14 +182,19 @@ DOCS = {
                               "of EPS / figures.split_factor and shares x figures.split_factor: use it for price / "
                               "EPS and market values (1 unless a spin-off or a split Yahoo misses came later; see "
                               "splits)."}),
-    "fx_rates": ("The ECB's daily reference rates since 1999.", {
-        "date": "Rate date (ECB working days).",
+    "fx_rates": ("Daily exchange rates since 1999: the ECB's reference rates, and for the currencies the ECB does not "
+                 "publish (Taiwan dollar, Peruvian sol, Chilean peso, Georgian lari, Kazakh tenge, Ukrainian hryvnia, "
+                 "Egyptian pound, UAE dirham) the IMF's monthly rates or the Fed's daily Taiwan dollar rate, through "
+                 "the ECB's USD rate of the day.", {
+        "date": "Rate date (ECB working days; every day for the IMF's monthly rates, each carrying the month's average "
+                "and its last day the end-of-month rate).",
         "currency": "ISO currency code.",
-        "per_eur": "Units of the currency per 1 EUR (EUR/USD 1.08 means 1 EUR = 1.08 USD)."}),
+        "per_eur": "Units of the currency per 1 EUR (EUR/USD 1.08 means 1 EUR = 1.08 USD).",
+        "source": "ECB, IMF or Fed H.10 (FRED)."}),
     "filings": ("Every report figures come from.", {
         "company_id": "The company (see companies).",
-        "source": "'sec' or 'esef'.",
-        "filing_id": "Report ID: SEC accession number or filings.xbrl.org ID.",
+        "source": "'sec' (SEC filings), 'esef' (European ESEF reports), 'dart' (Korea, OpenDART) or 'edinet' (Japan, EDINET).",
+        "filing_id": "Report ID: SEC accession number, filings.xbrl.org ID, 'DART-<receipt>' or 'EDINET-<document>'.",
         "form": "Report type (10-K, 20-F, ESEF annual report...).",
         "period_end": "End of the period the report covers.",
         "filed": "Date filed: the SEC's filing date; for ESEF the day filings.xbrl.org added the report, which can be "
@@ -205,6 +227,8 @@ DOCS = {
         "dividend_yield": "Dividends paid in the year / market value at its end (above 30% not shown: a special "
                           "payout or a wrong figure)."}),
 }
+
+DOCS |= macro_tables.DOCS
 
 log = logging.getLogger("build_serving")
 
@@ -626,7 +650,10 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
                              FROM splits s WHERE s.company_id = l.company_id AND s.date > l.date), 1.0)
                      AS share_basis_factor
             FROM last l ASOF LEFT JOIN r ON r.currency = l.currency AND r.date <= l.date""")
-        con.execute("CREATE TABLE fx_rates AS SELECT date::DATE AS date, currency, per_eur FROM src.fx_rates")
+        fx_cols = {c for c, in con.execute("SELECT column_name FROM duckdb_columns() WHERE database_name = 'src' "
+                                           "AND table_name = 'fx_rates'").fetchall()}
+        src_label = "source" if "source" in fx_cols else "'ECB' AS source"     # a database built before D88: all ECB
+        con.execute(f"CREATE TABLE fx_rates AS SELECT date::DATE AS date, currency, per_eur, {src_label} FROM src.fx_rates")
         # ESEF: the report itself in filings.xbrl.org's viewer where the filing list gave its link, else its data
         link = ("coalesce(viewer_url, url)" if "viewer_url" in src_cols else "url")
         published = ("CASE WHEN published < filed THEN published END" if "published" in src_cols else "NULL")
@@ -639,6 +666,7 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
                             WHEN {link} LIKE '/%' THEN 'https://filings.xbrl.org' || {link} ELSE {link} END AS url
                        FROM src.filings""")
         build_company_years(con)
+        macro_tables.copy_to_serving(con)
         for table, (text, cols) in DOCS.items():
             con.execute(f"COMMENT ON TABLE {table} IS {_q(text)}")
             for col, c_text in cols.items():

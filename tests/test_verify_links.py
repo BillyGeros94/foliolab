@@ -2,7 +2,7 @@ from datetime import date
 
 import pandas as pd
 
-from pipeline.verify_links import compare, esef_assets, sec_assets, status
+from pipeline.verify_links import compare, esef_assets, japan_assets, record_korea, sec_assets, status
 
 FX = pd.DataFrame({"USD": [1.10], "GBP": [0.85]}, index=pd.to_datetime(["2024-12-31"]))
 
@@ -70,3 +70,30 @@ def test_esef_assets_reads_the_draft_ifrs_prefix():
                          columns=["concept", "period_type", "end", "unit", "value", "dimensions"])
     v, cur, _ = esef_assets(facts, date(2020, 12, 31))
     assert v == 702.0 and cur == "CZK"
+
+
+def test_korea_links_by_stock_code_and_companies_without_a_report(tmp_path):
+    p = tmp_path / "2024-12-31.parquet"
+    facts(("ifrs-full:Assets", "instant", END, "iso4217:KRW", 514.5e12, None)).to_parquet(p, index=False)
+    manifest = pd.DataFrame([{"corp_code": "00126380", "period_end": "2024-12-31", "file": str(p)}])
+    universe = pd.DataFrame([{"company_id": "DART:00126380", "corp_code": "00126380", "yf_ticker": "005930.KS"},
+                             {"company_id": "DART:01234567", "corp_code": "01234567", "yf_ticker": "0220W0.KS"}])
+    seen = []
+    record_korea(lambda src, t, key, f: seen.append((src, t, key, f)), manifest, universe)
+    assert [(s, t, k) for s, t, k, _ in seen] == [("dart", "005930.KS", "DART:00126380"), ("dart", "0220W0.KS", "DART:01234567")]
+    assert seen[0][3].to_dict("records") == [{"end": END, "value": 514.5e12, "currency": "KRW", "how": "Assets"}]
+    assert seen[1][3].empty
+
+
+def test_japan_assets_take_the_statements_first_then_the_summary(tmp_path):
+    rows = []
+    for name, facts in (("jgaap", [("jppfs:Assets", 431.7e12), ("jpsum:TotalAssets", 431.7e12)]),
+                        ("usgaap", [("jpsum:TotalAssets", 16.9e12)]),
+                        ("other_year", [("jppfs:Assets", 1.0)])):
+        p = tmp_path / f"{name}.parquet"
+        end = date(2023, 3, 31) if name == "other_year" else date(2025, 3, 31)
+        pd.DataFrame([{"concept": c, "end": end, "unit": "iso4217:JPY", "value": v, "dimensions": ""} for c, v in facts]).to_parquet(p)
+        rows.append({"period_end": "2025-03-31", "file": str(p)})
+    got = japan_assets(pd.DataFrame(rows))
+    assert list(got.how) == ["jppfs:Assets", "jpsum:TotalAssets"] and list(got.value) == [431.7e12, 16.9e12]
+    assert set(got.currency) == {"JPY"}

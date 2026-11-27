@@ -21,6 +21,12 @@
    newest_flow        the newest year's cash, capex, dividends or operating cash flow 300x from the year before (warning)
    restated_scale     first and later report 100x+ apart by a power of ten (warning)
    and an EPS warning whose first report fits is never explained by a rule
+   revenue_restated  a later report moves a year's revenue by over 20% and no other line; explained when the
+                 restated figure fits the next year better (a new basis) (warning)
+6. one_report    owners' and total profit (or equity) moved apart by a restatement stand in no single report (D99): a later
+                 report restated only some lines of the year (warning, never explained by a rule)
+   profit_gap    owners' and total profit over 5% apart with no minorities in equity, opposite signs or the owners' above the
+                 total, and no report's line for others' share equal to the gap (warning, never explained by a rule)
 
 Every warning gets an explanation (a rule, or reference/reviewed_warnings.csv) or stays open.
 Writes data/checks/financials_issues.csv and data/checks/financials_vs_yahoo.csv.
@@ -38,11 +44,12 @@ from pipeline.financial_checks.common import (BALANCE_METRICS, YAHOO, YAHOO_LINE
 from pipeline.financial_checks.statements import (JUMP_METRICS, NEWEST_METRICS, check_currency, check_currency_blip, check_currency_switch,
                                                   check_newest_flows, check_vs_assets,
                                                   check_identity, check_jumps, check_newest_year, check_plausibility,
-                                                  check_restated_scale, check_scale_breaks, check_sign)
+                                                  check_restated_scale, check_revenue_restated, check_scale_breaks, check_sign)
 from pipeline.financial_checks.eps import (check_eps_diluted, check_eps_implied, check_eps_scale,
                                            consensus_shares)
 from pipeline.financial_checks.yahoo import (_shown_filing, check_currency_vs_yahoo, check_market_value, check_wrong_accounts,
                                              compare_yahoo)
+from pipeline.financial_checks.one_report import check_one_report, check_profit_gap
 from pipeline.financial_checks.reviews import (REVIEWED, SECTOR_TOP_LINES, VOLATILE, explain, row_value,
                                                same_figure, stamp_reviews)
 from pipeline.safe_write import write_csv
@@ -52,8 +59,8 @@ __all__ = [
     'BALANCE_METRICS', 'JUMP_METRICS', 'NEWEST_METRICS', 'REVIEWED', 'SECTOR_TOP_LINES', 'VOLATILE', 'YAHOO', 'YAHOO_LINES',
     '_shown_filing', 'check_currency', 'check_eps_diluted', 'check_eps_implied', 'check_eps_scale',
     'check_identity', 'check_jumps', 'check_plausibility', 'check_scale_breaks', 'check_sign',
-    'check_newest_year', 'check_restated_scale', 'check_currency_switch', 'check_currency_vs_yahoo', 'check_currency_blip', 'check_market_value', 'check_vs_assets', 'check_newest_flows',
-    'check_wrong_accounts', 'compare_yahoo', 'consensus_shares', 'explain', 'issue', 'log', 'row_value',
+    'check_newest_year', 'check_restated_scale', 'check_revenue_restated', 'check_currency_switch', 'check_currency_vs_yahoo', 'check_currency_blip', 'check_market_value', 'check_vs_assets', 'check_newest_flows',
+    'check_one_report', 'check_profit_gap', 'check_wrong_accounts', 'compare_yahoo', 'consensus_shares', 'explain', 'issue', 'log', 'row_value',
     'same_figure', 'stamp_reviews', 'yahoo_line', 'FIN', 'OUT', 'OUT_Y', 'main',
 ]
 
@@ -69,9 +76,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--stamp-reviews", action="store_true",
                     help="fill empty checked_value in reference/reviewed_warnings.csv with the current figure (D52), then check")
+    ap.add_argument("--put-back", metavar="FILE", help="the update's held list: those companies' figures were put back and are older "
+                    "than their reports on disk, so the checks that read the reports leave them out")
     args = ap.parse_args(argv)
+    put_back = set(pd.read_csv(args.put_back, dtype=str).company_id) if args.put_back else set()
     from pipeline.build_db import companies_frames
-    companies, _ = companies_frames()
+    companies, ids = companies_frames()
     w = pd.read_parquet(FIN)
     w = w[w.company_id.isin(companies.company_id)]      # companies in reference/excluded_companies.csv are out
     if args.stamp_reviews:
@@ -82,9 +92,10 @@ def main(argv: list[str] | None = None) -> int:
     issues = (check_identity(w) + check_eps_scale(w, tickers) + check_eps_implied(w, tickers) + check_eps_diluted(w, tickers)
               + check_sign(w) + check_currency(w) + check_jumps(w) + check_scale_breaks(w) + check_plausibility(w)
               + check_wrong_accounts(w, tickers)
-              + check_newest_year(w) + check_restated_scale(w) + check_currency_switch(w, tickers)
+              + check_newest_year(w) + check_restated_scale(w) + check_revenue_restated(w) + check_currency_switch(w, tickers)
               + check_currency_vs_yahoo(w, tickers) + check_currency_blip(w) + check_market_value(w, tickers)
-              + check_vs_assets(w, tickers) + check_newest_flows(w))
+              + check_vs_assets(w, tickers) + check_newest_flows(w) + check_one_report(w, ids, put_back=put_back)
+              + check_profit_gap(w, ids, put_back=put_back))
     y = compare_yahoo(w, tickers)
     y["band"] = pd.cut(y["diff"].abs(), [-1, 0.02, 0.20, float("inf")], labels=["ok", "definition", "error"])
     for r in y[y.band == "error"].itertuples():
