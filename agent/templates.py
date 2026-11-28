@@ -359,7 +359,9 @@ def metric_trend(con, vals, p, mode):
         chart = charts.bars_and_line(years, df.amount.tolist(), f"{lab}{shown_cur}",
                                      [rmap.get(int(y)) for y in years], rlab, title, mode)
     elif len(df) > 1:
-        chart = charts.line({name: list(zip(years, df.amount))}, title, f"{lab}{shown_cur}", mode=mode)
+        pts = list(zip(years, df.amount))
+        chart = charts.line({name: pts}, title, f"{lab}{shown_cur}", mode=mode,
+                            marks=[(name, x, t) for x, t in charts.trend_marks(pts)])
     last = df.iloc[-1]
     text = f"{name}'s {lab.lower()} in fiscal {last.fiscal_year}: {money(last.amount, cur, unit)}"
     if cur != last.currency and unit != "shares" and pd.notna(last.amount):
@@ -1156,7 +1158,10 @@ def macro_trend(con, vals, p, mode):
     if frm == to:
         chart = charts.bars([(vals.areas[a], v.get((a, to))) for a in present], title, name, mode=mode)
     else:
-        chart = charts.line({vals.areas[a]: [(str(y), v.get((a, y))) for y in years] for a in present}, title, name, mode=mode)
+        series = {vals.areas[a]: [(str(y), v.get((a, y))) for y in years] for a in present}
+        marks = [(n, x, t) for n, s in series.items() for x, t in charts.trend_marks(s, words=charts.RATE_WORDS)] \
+            if len(series) == 1 else []
+        chart = charts.line(series, title, name, mode=mode, marks=marks)
     ly = max(years)
     text = f"{name} in {ly}: " + ", ".join(f"{vals.areas[a]} {macro_value(v[(a, ly)], unit)}" for a in present if (a, ly) in v) + "."
     sql = f"SELECT area, year, value, source, code, release FROM macro WHERE indicator = {q(ind)} AND area IN ({ids(areas)})"
@@ -1205,7 +1210,7 @@ def company_vs_macro(con, vals, p, mode):
     mdf = _macro_rows(con, ind, [area], frm, to)
     mac = dict(zip(mdf.year.astype(int), mdf.value))
     years = list(range(frm, to + 1))
-    title = f"{nm[cid]}: {lab} and {vals.areas[area]}: {iname}, {_span(years)}"
+    title = f"{nm[cid]}: {lab} · {vals.areas[area]}: {iname}, {_span(years)}"   # "·": no word to translate
     notes = _macro_notes(mdf) if not mdf.empty else [f"No {iname} for {vals.areas[area]} in these years."]
     ends = con.execute(f"SELECT DISTINCT month(fiscal_year_end) FROM figures WHERE company_id = {q(cid)} "
                        f"AND fiscal_year BETWEEN {frm} AND {to}").fetchall()

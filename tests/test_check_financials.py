@@ -288,3 +288,23 @@ def test_revenue_restated_alone():
     assert check_revenue_restated(years(115.0, 100.0, 104.0)) == []
     assert check_revenue_restated(years(100000.0, 100.0, 104.0)) == []
     assert check_revenue_restated(years(130.0, 100.0, 104.0).drop(columns="value_reported")) == []
+
+
+def test_profit_restated_alone_is_a_mixed_year():
+    """D99's lasting check: a later report moves the profit while revenue, operating income and equity stand."""
+    from pipeline.financial_checks.statements import check_profit_restated
+
+    def year(ni, ni_first, equity=(500.0, 500.0), revenue=(100.0, 100.0)):
+        e = date(2024, 12, 31)
+        return pd.DataFrame([{"company_id": "C", "fiscal_year_end": e, "metric": m, "value": a, "value_reported": b,
+                              "filing_id": "first", "filing_id_latest": "later"}
+                             for m, (a, b) in (("net_income", (ni, ni_first)), ("revenue", revenue),
+                                               ("operating_income", (20.0, 20.0)), ("total_equity", equity))])
+    found = check_profit_restated(year(13.0, 10.0))
+    assert [i["check"] for i in found] == ["profit_restated"] and found[0]["severity"] == "warning"
+    assert check_profit_restated(year(-133.0, 0.0))                      # a first report with no profit at all (SRP Groupe)
+    assert check_profit_restated(year(10.5, 10.0)) == []                 # 5%: corrections of the last digits
+    assert check_profit_restated(year(13.0, 10.0, equity=(503.0, 500.0))) == []    # equity moved too: a real restatement
+    assert check_profit_restated(year(13.0, 10.0, revenue=(90.0, 100.0))) == []
+    assert check_profit_restated(year(10000.0, 10.0)) == []              # a power of ten: restated_scale's finding
+    assert check_profit_restated(year(13.0, 10.0).drop(columns="value_reported")) == []

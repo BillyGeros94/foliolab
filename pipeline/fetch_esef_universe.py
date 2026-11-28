@@ -174,6 +174,28 @@ def is_annual(parquet: Path, period_end: str, lei: str | None = None) -> bool:
     return bool(days.between(350, 380).any())
 
 
+def _replace_failed(row: dict, cols: list[str]) -> bool:
+    """One row per report: a report retried every update (a failed conversion the site may fix) replaces its own
+    earlier 'failed' row, and a success drops it, instead of a new row each run. Every other row is written back
+    value for value (csv in, csv out), so no other company's inputs change. True: the row is written."""
+    fid = str(row.get("fxo_id") or "")
+    with open(MANIFEST, encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    stale = [i for i, r in enumerate(rows) if r.get("fxo_id") == fid and r.get("status") == "failed"]
+    if not fid or not stale:
+        return False
+    keep = [r for i, r in enumerate(rows) if i not in stale]
+    pos = stale[0] if row.get("status") == "failed" else len(keep)     # a retry stays where the report was
+    keep.insert(min(pos, len(keep)), {c: ("" if row.get(c) is None else row.get(c)) for c in cols})
+    tmp = MANIFEST.with_suffix(".tmp")
+    with open(tmp, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(keep)
+    tmp.replace(MANIFEST)                                   # all or nothing: a crash leaves the old file
+    return True
+
+
 def done_filings() -> set:
     """fxo_ids already extracted. (Not lei + period_end: review_esef_reports corrects period ends.)"""
     if not MANIFEST.exists():
@@ -191,6 +213,8 @@ def append(row: dict) -> None:
     if not new:
         with open(MANIFEST, encoding="utf-8") as fh:
             cols = next(csv.reader(fh))
+        if _replace_failed(row, cols):
+            return
     with open(MANIFEST, "a", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
         if new:

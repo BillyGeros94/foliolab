@@ -112,6 +112,24 @@ SECTORS = {
     "Financial Services": ["financial", "financials", "insurance", "insurers", "asset management"],
 }
 BANK_WORDS = ["bank", "banks", "banking", "lenders", "trapeza", "trapezes", "trapezon", "trapezas"]
+# the names Greeks use for Greek-listed companies (reviewed 2026-11-28; the database holds only the filed legal names in
+# Greek letters): short names, acronyms and the genitive a question puts them in. Only companies in the data.
+GREEK_COMMON = {
+    "Πειραιώς": "LEI:M6AD1Y1KW32H8THQ6F76", "Τράπεζα Πειραιώς": "LEI:M6AD1Y1KW32H8THQ6F76",
+    "Τράπεζας Πειραιώς": "LEI:M6AD1Y1KW32H8THQ6F76",
+    "ΟΠΑΠ": "LEI:213800M4NRGFJCI34834", "Allwyn": "LEI:213800M4NRGFJCI34834",            # OPAP is listed as Allwyn AG (2025)
+    "Τράπεζα Κύπρου": "LEI:635400L14KNHZXPUZM19", "Τράπεζας Κύπρου": "LEI:635400L14KNHZXPUZM19",
+    "ΕΥΔΑΠ": "LEI:213800SA1M6NZ4YSQU91",
+    "ΕΛΠΕ": "LEI:213800YUBJMZYR1SNG35", "Ελληνικά Πετρέλαια": "LEI:213800YUBJMZYR1SNG35",
+    "Ελληνικών Πετρελαίων": "LEI:213800YUBJMZYR1SNG35", "Helleniq": "LEI:213800YUBJMZYR1SNG35",
+    "Coca-Cola HBC": "LEI:549300EFP3TNG7JGVE49", "Κόκα Κόλα": "LEI:549300EFP3TNG7JGVE49",
+    "Τιτάν": "LEI:213800H2CDP9I374WH83", "Τιτάνα": "LEI:213800H2CDP9I374WH83",
+    "Αιγαίον": "LEI:213800VI8OH5EJM18L21", "Αεροπορία Αιγαίου": "LEI:213800VI8OH5EJM18L21",
+    "ΓΕΚ ΤΕΡΝΑ": "LEI:2138003TO2MTRHWVP686", "Λάμδα": "LEI:213800C7PQZVF38FYL54",
+    "Σαράντης": "LEI:21380078FJXYHFE8KP46", "Σαράντη": "LEI:21380078FJXYHFE8KP46",
+    "Βιοχάλκο": "LEI:549300U0BOLVY36TGJ31", "ΕλβαλΧάλκορ": "LEI:213800EYWS2GY56AWP42",
+    "Optima": "LEI:2138008NSD1X1XFUK750", "Τζάμπο": "LEI:549300TGIVUUMY40MZ05",
+}
 # macro indicators (D97, phase 5b step 1): English phrases matched whole, longest first ("gdp growth" before "gdp");
 # Greek by the start of the word after transliteration (case endings vary: πληθωρισμός, πληθωρισμού)
 INDICATOR_WORDS = {
@@ -256,6 +274,11 @@ class Resolver:
             words = n.split()
             for k in range(1, len(words)):
                 self.first.setdefault(" ".join(words[:k]), set()).add(cid)
+        for greek, cid in GREEK_COMMON.items():          # the names Greeks use, not the filed legal names
+            if cid in self.names:
+                for key in {norm(greek, legal=False), norm(greek, legal=False).replace(" ", "")}:
+                    if key:
+                        self.exact.setdefault(key, set()).add(cid)
         self.choices = list(self.exact)
         self.firsts = [k for k in self.first if " " in k]
 
@@ -289,10 +312,15 @@ class Resolver:
         # tickers as written: "AAPL", "ITX.MC"
         raw_used = set()
         ticker_found = []
+        qwords = norm(question, legal=False).split()
         for tok in re.findall(r"\b[A-Z][A-Z0-9\-]*(?:\.[A-Z]{1,3})?\b", question):
             if tok in TICKER_STOP or len(tok) < 2 or tok not in self.tickers or tok.lower() in self.exact \
                     or tok.lower() in GROUP_WORDS:                 # "DACH", "G7": groups of countries, not tickers
                 continue
+            low = norm(tok, legal=False)
+            if any(" ".join(qwords[j:i + 1]) in self.exact for i, w in enumerate(qwords) if w == low
+                   for j in range(max(0, i - 3), i)):
+                continue                          # part of a longer name: "Coca-Cola HBC" is not Hofseth's ticker HBC
             ids = self.tickers[tok]
             if len(ids) == 1:
                 cid = next(iter(ids))

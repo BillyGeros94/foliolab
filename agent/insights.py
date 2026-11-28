@@ -129,7 +129,10 @@ def _bridge(con, cid, metric, lab, y0, y1) -> str:
     if not b or not b["change"] or not base:
         return ""
     k = abs(base)                                  # each part as a share of last year's profit: the two add up
-    return (f"From {y0} to {y1}, {lab.lower()} changed {b['change'] / k:+.1%}: {b['from_sales'] / k:+.1%} from sales "
+    cur = con.execute("SELECT currency FROM figures WHERE company_id = ? AND metric = ? AND fiscal_year = ?",
+                      [cid, metric, y1]).fetchone()
+    in_cur = f" in {cur[0]} as reported" if cur and cur[0] else " in the reported currency"   # EUR tiles can differ
+    return (f"From {y0} to {y1}, {lab.lower()} changed {b['change'] / k:+.1%}{in_cur}: {b['from_sales'] / k:+.1%} from sales "
             f"({f[('revenue', y1)] / f[('revenue', y0)] - 1:+.1%}) and {b['from_margin'] / k:+.1%} from the margin "
             f"({b['margin_before']:.1%} -> {b['margin_after']:.1%}).")
 
@@ -162,7 +165,7 @@ def _compare(a, vals, names, con):
     ranked = sorted(last, key=last.get, reverse=True)
     if len(ranked) >= 2 and last[ranked[1]] > 0:
         out.append(f"{names.get(ranked[0])} leads with {fmt(last[ranked[0]])}, {times(last[ranked[0]], last[ranked[1]])} "
-                   f"{names.get(ranked[1])}'s {fmt(last[ranked[1]])}.")
+                   f"{names.get(ranked[1])}'s {fmt(last[ranked[1]])}: a gap of {fmt(last[ranked[0]] - last[ranked[1]])}.")
     for c, s in by.items():
         if len(s) >= 2 and s[0][1] > 0 and s[-1][1] > 0:
             out.append(f"{names.get(c)}: {pct(s[-1][1] / s[0][1] - 1)} from {s[0][0]} to {s[-1][0]}.")

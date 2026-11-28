@@ -18,6 +18,7 @@ The real update with downloads is run by hand in the sandbox:  python -m pipelin
 
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import time
@@ -66,6 +67,31 @@ def summary() -> str:
     return SUMMARY.read_text(encoding="utf-8") if SUMMARY.exists() else ""
 
 
+HELD = Path("data/checks/update_held.csv")
+
+
+def counts(s: str) -> tuple[int, int]:
+    """(companies rebuilt, companies held back) from an update's summary. Held companies are rebuilt by every update
+    (a new review or fix may let them in: D53), so 'nothing new' is rebuilt == held, not rebuilt == 0
+    (2026-11-28: 180 small SEC filers held since D99 made the old expectation fail)."""
+    def num(prefix):
+        line = next((ln for ln in s.splitlines() if ln.startswith(prefix)), "")
+        m = re.search(r"(\d[\d,]*)\s*(?:->|$)", line.split(":", 1)[-1]) if line else None
+        return int(m.group(1).replace(",", "")) if m else 0
+    return num("companies rebuilt"), num("companies held back")
+
+
+def held_ids() -> set:
+    """The companies the last update held back (its report)."""
+    return set(pd.read_csv(HELD, dtype=str).company_id) if HELD.exists() and HELD.stat().st_size else set()
+
+
+def published(s: str) -> int:
+    """Companies rebuilt and published (not held back)."""
+    rebuilt, held = counts(s)
+    return rebuilt - held
+
+
 def touch_companies(n: int) -> list[str]:
     """Make n ESEF companies 'changed' without changing a value: a new modified time on their newest
     fact file (the fingerprint reads size and time). Returns their LEIs."""
@@ -102,12 +128,15 @@ def idle() -> int:
     """The first update may refresh data_issues (the database of 2026-11-17 was built before the
     source checks were rerun); everything else must stay, and the second update must change nothing."""
     before = state()
-    runs = []
+    runs, held = [], []
     for i in (1, 2):
         code, out = update("--no-fetch")
-        if code != 0 or "companies rebuilt: 0" not in summary():
-            return result(False, f"run {i}: exit {code}\n{summary()}")
+        if code != 0 or published(summary()) != 0:
+            return result(False, f"run {i}: exit {code}; published {published(summary())}\n{summary()}")
         runs.append(state())
+        held.append(held_ids())
+    if held[0] != held[1]:
+        return result(False, f"the held companies changed between two idle updates: {sorted(held[0] ^ held[1])[:10]}")
 
     def strip(s):
         return {**s, "db": {k: v for k, v in s["db"].items() if k != "data_issues"}}
@@ -148,7 +177,7 @@ def kill() -> int:
     rebuilt = next((ln for ln in s.splitlines() if ln.startswith("companies rebuilt")), "")
     code2, _ = update("--no-fetch")
     again = summary()
-    ok = code2 == 0 and "companies rebuilt: 0" in again
+    ok = code2 == 0 and published(again) == 0
     from_tool = subprocess.run([sys.executable, "tools/regression.py", "compare"], capture_output=True, text=True, env=env())
     same = "RESULT: identical" in from_tool.stdout
     return result(ok and same, f"recovered after 3 kills ({rebuilt}); next update rebuilt nothing: {ok}; "
@@ -168,7 +197,7 @@ def lock() -> int:
     code, out = update("--no-fetch")
     refused = code == 1 and "UPDATE NOT STARTED: another update is running" in out
     p.wait()
-    first_ok = p.returncode == 0 and "companies rebuilt: 10" in summary()
+    first_ok = p.returncode == 0 and published(summary()) == 10
     return result(refused and first_ok and not Path("data/update.lock").exists(),
                   f"second refused: {refused}; first finished with 10 rebuilt: {first_ok}; lock released\n{out[-300:]}")
 

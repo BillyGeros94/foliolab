@@ -71,10 +71,11 @@ def test_a_company_the_question_did_not_name_is_refused(con):
 
 def test_sql_decline_and_no_data(con):
     llm = FakeLLM([{"action": "sql", "template": None, "params": {}, "ask": None, "decline_reason": None},
+                   {"sql": None, "why": "the reporting currency of every company is not a question I can count"},
                    {"action": "decline", "template": None, "params": {}, "ask": None, "decline_reason": "advice"},
                    route("metric_trend", company="D", metric="net_income")])
     ag = Agent(con, llm, write=False)
-    assert "custom query" in ag.ask("How many companies report in USD?").text
+    assert ag.ask("How many companies report in USD?").kind == "decline"     # level 2 said it cannot: declined
     assert "investment advice" in ag.ask("Should I buy Alpha?").text
     r = ag.ask("Delta net income")
     assert r.kind == "decline" and "reports no net income" in r.text          # a figure not in the data: said, not guessed
@@ -96,7 +97,8 @@ def test_quota_used_up_is_said_plainly(con):
 
 def test_writer_numbers_must_be_in_the_table(con):
     llm = FakeLLM([route("compare_companies", companies=["A", "B"], metric="revenue", from_year=2023, to_year=2023),
-                   "Alpha's revenue was EUR 999.9 bn, far above Beta."])           # an invented number
+                   "Alpha's revenue was EUR 999.9 bn, far above Beta.",             # an invented number
+                   "Alpha's revenue was EUR 888.8 bn."])                          # and again on the retry: never shown
     r = Agent(con, llm).ask("Alpha vs Beta revenue 2023")
     assert r.text.startswith(r.answer.text) and "4.4 times" in r.text          # the plain answer and the observations
     assert numbers_ok("Revenue was EUR 320.0 in 2023.", ["EUR 320.0", "2023"])
@@ -118,9 +120,9 @@ def test_one_name_unresolved_is_asked_even_with_others_found(con):
 
 
 def test_a_ranking_inside_a_ranking_goes_to_sql_whatever_the_router_says(con):
-    llm = FakeLLM([route("ranking", metric="roe", n=10, banks=True)])
+    llm = FakeLLM([route("ranking", metric="roe", n=10, banks=True), {"sql": None, "why": "no banks in this test"}])
     r = Agent(con, llm, write=False).ask("which bank has the highest ROE among the 10 largest by assets")
-    assert r.kind == "decline" and r.route["action"] == "sql" and "custom query" in r.text
+    assert r.kind == "decline" and r.route["action"] == "sql" and llm.usage.calls == 2   # the guard sent it to level 2
     from agent.agent import TWO_STEP
     assert TWO_STEP.search("Equity to assets of the 5 largest European banks by total assets")
     assert not TWO_STEP.search("Top 5 Greek banks by return on equity") and not TWO_STEP.search("the 10 largest banks")
@@ -378,3 +380,81 @@ def test_an_undefined_group_is_asked_about_with_no_model_call(con):
     llm = FakeLLM([])
     r = Agent(con, llm, write=False).ask("Top 5 emerging markets banks by total assets")
     assert r.kind == "ask_back" and "emerging markets" in r.text and llm.sent == []
+
+
+def test_the_writer_gets_the_shape_of_its_question_and_no_stock_phrases_pass(con):
+    # phase 5b step 6: what leads and how long, by the kind of question; a stock phrase falls back to our sentence
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2020, to_year=2023),
+                   "Alpha's revenue reached EUR 320.0 in 2023. It is worth noting that it rose +300.0% in total.",
+                   "Alpha's revenue reached EUR 320.0 in 2023. Notably, it rose +300.0% in total."])   # refused twice
+    r = Agent(con, llm).ask("Alpha revenue since 2020")
+    _, system, user = llm.sent[1]
+    assert "How to write it: answer in one sentence, then at most 3 sentences" in user
+    assert "Lead with where the figure ended" in user and "no stock phrases" in system
+    assert "worth noting" not in r.text and r.text.startswith("Alpha's revenue in fiscal 2023")    # our own sentence
+    llm2 = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2020, to_year=2023),
+                    "Alpha's revenue reached EUR 320.0 in 2023, +300.0% in total since 2020."])
+    assert Agent(con, llm2).ask("Alpha revenue since 2020").text.startswith("Alpha's revenue reached EUR 320.0")
+
+
+def test_depth_on_request(con):
+    # phase 5b step 7: "briefly" = the answer only; "in depth" = a fuller note; "show me the table" = the table first
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2020, to_year=2023)])
+    r = Agent(con, llm).ask("Briefly, Alpha revenue since 2020")
+    assert llm.usage.calls == 1 and r.text.startswith("Alpha's revenue in fiscal 2023")    # our sentence, no writer call
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2020, to_year=2023),
+                   "Alpha's revenue reached EUR 320.0 in 2023."])
+    Agent(con, llm).ask("Alpha revenue since 2020 in depth")
+    assert "at most 5 sentences" in llm.sent[1][2]
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2020, to_year=2023)])
+    r = Agent(con, llm, write=False).ask("Show me the table of Alpha revenue since 2020")
+    assert r.lead == "table"
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2023, to_year=2023)])
+    r = Agent(con, llm).ask("Briefly, Alpha revenue in 2023")
+    assert llm.usage.calls == 1 and r.text.startswith("Alpha's revenue in fiscal 2023")   # nothing to add: no writer call
+
+
+def test_number_columns_side_by_side_are_read_apart(con):
+    # the writer's table is "|"-separated: as CSV, "Greece,2022,9.6%" read as 20229.6 and refused a right note
+    llm = FakeLLM([route("ratio_trend", companies=["A"], ratio="net_margin", from_year=2020, to_year=2023),
+                   "Alpha's net margin was 10.0% in 2023, as in 2020."])
+    r = Agent(con, llm).ask("Alpha's net margin since 2020")
+    assert "|" in llm.sent[1][2] and r.text.startswith("Alpha's net margin was 10.0% in 2023")
+
+
+def test_a_refused_note_gets_one_retry_told_what_was_wrong(con):
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2020, to_year=2023),
+                   "Alpha's revenue stayed above EUR 300 since 2020.",                     # 300: not in the data
+                   "Alpha's revenue reached EUR 320.0 in 2023, +300.0% in total since 2020."])
+    ag = Agent(con, llm)
+    r = ag.ask("Alpha revenue since 2020")
+    assert llm.usage.calls == 3 and "numbers not in the data: 300" in llm.sent[2][2]
+    assert r.text.startswith("Alpha's revenue reached EUR 320.0") and ag.last_write["retried"]
+
+
+def test_a_fall_named_after_the_number_keeps_its_sign():
+    assert numbers_ok("the weakest year was 2024, a 4.8% decline", ["-4.8%", "2024"])
+    assert numbers_ok("2024 brought a 4.8 % drop", ["-4.8%", "2024"])
+    assert not numbers_ok("2024 brought a 4.8% rise", ["-4.8%", "2024"])
+
+
+def test_since_a_year_opens_the_period_even_when_the_router_closes_it(con):
+    # "από το 2021" / "since 2021": the router set from and to both 2021; our code opens it to the latest year
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2021, to_year=2021)])
+    r = Agent(con, llm, write=False).ask("Alpha revenue since 2021")
+    assert r.params["from_year"] == 2021 and r.params["to_year"] == 2023
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2021, to_year=2021)])
+    assert Agent(con, llm, write=False).ask("Alpha revenue in 2021").params["to_year"] == 2021     # one year stays one
+
+
+def test_valuation_plans_per_measure_become_one_answer_and_one_country_is_a_count(con):
+    # writer measurement 2026-11-28: N15 split into a P/E plan and a dividend-yield plan with 'metric' (not a parameter);
+    # S01 asked how many Greek companies and got a breakdown by country
+    plans = [{"template": "valuation", "params": {"companies": ["A"], "metric": "pe", "from_year": 2023, "to_year": 2023}},
+             {"template": "valuation", "params": {"companies": ["A"], "metric": "dividend_yield", "from_year": 2023, "to_year": 2023}}]
+    llm = FakeLLM([{**route("valuation"), "plans": plans}])
+    r = Agent(con, llm, write=False).ask("P/E and dividend yield of Alpha in 2023")
+    assert r.kind == "answer" and r.template == "valuation" and r.extra == [] and llm.usage.calls == 1
+    llm = FakeLLM([route("coverage", country="GR", by="country")])
+    r = Agent(con, llm, write=False).ask("How many companies are from Greece?")
+    assert r.rows == [("count", 3)]

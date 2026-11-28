@@ -47,6 +47,28 @@ def test_append_keeps_columns_aligned_after_review_added_columns(tmp_path, monke
     assert back.loc[1, "lei"] == "L2" and back.loc[1, "status"] == "ok" and back.loc[1, "period_end_meta"] == "2025-03-31"
 
 
+def test_a_retried_report_keeps_one_row(tmp_path, monkeypatch):
+    """Manifest housekeeping: a report retried every update replaces its own 'failed' row; success drops it; every
+    other row comes back value for value (the build's per-company inputs read these rows)."""
+    path = tmp_path / "manifest.csv"
+    monkeypatch.setattr(fu, "MANIFEST", path)
+    fu.append({"lei": "L1", "period_end": "2024-12-31", "fxo_id": "1", "status": "ok", "facts": "120"})
+    fu.append({"lei": "L2", "period_end": "2024-12-31", "fxo_id": "2", "status": "failed", "error": "no numeric facts"})
+    fu.append({"lei": "L3", "period_end": "2024-12-31", "fxo_id": "3", "status": "ok", "facts": "7"})
+    before = pd.read_csv(path, dtype=str)
+    for _ in range(3):                                              # three more updates, the site still broken
+        fu.append({"lei": "L2", "period_end": "2024-12-31", "fxo_id": "2", "status": "failed", "error": "still none"})
+    m = pd.read_csv(path, dtype=str)
+    assert len(m) == 3 and list(m.fxo_id) == ["1", "2", "3"] and m.error.iloc[1] == "still none"
+    pd.testing.assert_frame_equal(m[m.fxo_id != "2"].reset_index(drop=True),
+                                  before[before.fxo_id != "2"].reset_index(drop=True))
+    fu.append({"lei": "L2", "period_end": "2024-12-31", "fxo_id": "2", "status": "ok", "facts": "90"})
+    m = pd.read_csv(path, dtype=str)
+    assert len(m) == 3 and set(m[m.fxo_id == "2"].status) == {"ok"}                  # the site fixed it
+    fu.append({"lei": "L4", "period_end": "2024-12-31", "fxo_id": "4", "status": "failed", "error": "x"})
+    assert len(pd.read_csv(path, dtype=str)) == 4                    # a first failure is still written
+
+
 def test_months_by_frequency():
     filings = [f("2023-03-31"), f("2024-03-31"), f("2024-09-30"), f("2025-03-31"), f("2024-12-31", url=None)]
     assert fu.months_by_frequency(filings) == [3, 9]

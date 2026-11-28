@@ -180,3 +180,24 @@ def test_macro_indicators_in_english_and_greek(r):
     assert r.resolve("Το ΑΕΠ της Ελλάδας").indicators == ["gdp_usd"]
     assert r.resolve("revenue growth of Greek companies").indicators == []           # a company figure, not the economy
     assert r.resolve("net interest income of Greek banks").indicators == []
+
+
+def test_greek_common_names_and_a_ticker_inside_a_longer_name():
+    import duckdb
+    from agent.entities import Resolver
+    con = duckdb.connect()
+    con.execute("CREATE TABLE companies (company_id VARCHAR, name VARCHAR)")
+    con.executemany("INSERT INTO companies VALUES (?, ?)", [
+        ("LEI:M6AD1Y1KW32H8THQ6F76", "Piraeus Bank S.A."), ("LEI:213800YUBJMZYR1SNG35", "HELLENiQ ENERGY Holdings S.A."),
+        ("LEI:549300EFP3TNG7JGVE49", "Coca-Cola HBC AG"), ("LEI:5967007LIEEXZXGGEO44", "Hofseth BioCare ASA"),
+        ("CIK:21344", "Coca-Cola Company (The)")])
+    con.execute("CREATE TABLE aliases (company_id VARCHAR, alias VARCHAR, kind VARCHAR)")
+    con.executemany("INSERT INTO aliases VALUES (?, ?, ?)", [
+        ("LEI:M6AD1Y1KW32H8THQ6F76", "Piraeus Bank S.A.", "name"), ("LEI:213800YUBJMZYR1SNG35", "HELLENiQ ENERGY Holdings S.A.", "name"),
+        ("LEI:549300EFP3TNG7JGVE49", "Coca-Cola HBC AG", "name"), ("LEI:5967007LIEEXZXGGEO44", "Hofseth BioCare ASA", "name"),
+        ("LEI:5967007LIEEXZXGGEO44", "HBC.OL", "ticker"), ("CIK:21344", "Coca-Cola Company (The)", "name")])
+    r = Resolver(con)
+    assert r.resolve("Τα κέρδη της Πειραιώς").companies == ["LEI:M6AD1Y1KW32H8THQ6F76"]
+    assert r.resolve("Τα κέρδη των ΕΛΠΕ").companies == ["LEI:213800YUBJMZYR1SNG35"]
+    assert r.resolve("Coca-Cola HBC revenue").companies == ["LEI:549300EFP3TNG7JGVE49"]     # not Hofseth's ticker HBC
+    assert r.resolve("HBC revenue").companies == ["LEI:5967007LIEEXZXGGEO44"]               # the ticker alone still works

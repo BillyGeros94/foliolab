@@ -3,12 +3,19 @@ answer's template and parameters - no model call, so they cost no quota. Each is
 any other, phrased the way a person would ask it.
 """
 
+import re
+
 from agent.templates import label
 
 MAX = 3
 
 
-def follow_ups(reply, names: dict, vals) -> list[str]:
+def follow_ups(reply, names: dict, vals, lang: str = "en") -> list[str]:
+    """2-3 next questions; lang 'el': in Greek (phase 5b step 8), for the templates a Greek reader meets most."""
+    if lang == "el":
+        greek = _greek(reply, names, vals)
+        if greek:
+            return greek
     a = reply.answer
     if reply.kind != "answer" or a is None:
         return []
@@ -60,7 +67,63 @@ def follow_ups(reply, names: dict, vals) -> list[str]:
         out.append("The same screen for the year before")
     elif t == "coverage" and p.get("country"):
         out.append(f"Top 10 companies in {_place(p['country'])} by revenue")
+    elif t == "custom_query":                       # level 2: the same query a year earlier (one call, no router)
+        ys = sorted({int(y) for y in re.findall(r"(?<!\d)(?:19|20)\d\d(?!\d)", p.get("sql") or "")})
+        if len(ys) == 1:
+            out.append(f"And in {ys[0] - 1}?")
+    elif t == "macro_trend":
+        areas = [vals.areas.get(x, x) for x in p.get("areas") or []]
+        where = " and ".join(areas)
+        for other in _OTHER_INDICATORS.get(p.get("indicator"), [])[:2]:
+            out.append(f"{other} in {where}")
+        if len(p.get("areas") or []) == 1 and p["areas"][0] in vals.countries:
+            out.append(f"Top 10 companies in {_place(p['areas'][0])} by revenue")
+    elif t == "company_vs_macro" and name:
+        code = p.get("area")
+        area = _place(code) if code in vals.countries else vals.areas.get(code, "")
+        out.append(f"{name}'s revenue over the last 10 years")
+        for other in _OTHER_INDICATORS.get(p.get("indicator"), [])[:1]:
+            out.append(f"{name}'s net income against {other.lower()} in {area}")
+        if p.get("area") != "XC":
+            out.append(f"{_OTHER_NAME.get(p.get('indicator'), 'GDP growth')} in {area} and the euro area")
     return [q for q in dict.fromkeys(out) if q][:MAX]
+
+
+# the next indicators to look at, written as the resolver reads them back (agent/entities.py INDICATOR_WORDS)
+_OTHER_INDICATORS = {"gdp_growth": ["Inflation", "Unemployment"], "inflation": ["GDP growth", "Interest rates"],
+                     "unemployment": ["GDP growth", "Inflation"], "gdp_usd": ["GDP growth", "GDP per capita"],
+                     "government_debt_pct_gdp": ["GDP growth", "Interest rates"], "lending_rate": ["Inflation", "GDP growth"]}
+_OTHER_NAME = {"gdp_growth": "GDP growth", "inflation": "Inflation", "unemployment": "Unemployment", "gdp_usd": "GDP",
+               "government_debt_pct_gdp": "Government debt", "lending_rate": "Interest rates"}
+
+
+GREEK_PLACE = {"GR": "την Ελλάδα", "US": "τις ΗΠΑ", "DE": "τη Γερμανία", "FR": "τη Γαλλία", "IT": "την Ιταλία",
+               "ES": "την Ισπανία", "CY": "την Κύπρο", "XC": "την Ευρωζώνη", "EU": "την ΕΕ"}
+
+
+def _greek(reply, names: dict, vals) -> list[str]:
+    """Greek follow-ups, written as a Greek reader asks (the resolver reads them: agent/entities.py Greek stems)."""
+    a = reply.answer
+    if reply.kind != "answer" or a is None:
+        return []
+    p, t = a.params, a.template
+    one = p.get("company") or ((p.get("companies") or [None])[0] if len(p.get("companies") or []) == 1 else None)
+    name = names.get(one, "") if one else ""
+    out = []
+    if t == "metric_trend" and name:
+        out += [f"Καθαρό περιθώριο της {name} διαχρονικά", f"Πώς συγκρίνεται η {name} με τον κλάδο της;"]
+    elif t == "company_snapshot" and name:
+        out += [f"Έσοδα της {name} την τελευταία δεκαετία", f"Μερισματική απόδοση της {name}"]
+    elif t == "ranking" and p.get("country") == "GR":
+        out += ["Καθαρά κέρδη των ελληνικών τραπεζών από το 2021", "Απόδοση ιδίων κεφαλαίων των ελληνικών τραπεζών"]
+    elif t == "macro_trend" and len(p.get("areas") or []) == 1:
+        where = GREEK_PLACE.get(p["areas"][0])
+        if where:
+            out += [f"Ο πληθωρισμός στ{where[1:]}" if p.get("indicator") != "inflation" else f"Η ανεργία στ{where[1:]}",
+                    f"Το ΑΕΠ στ{where[1:]} από το 2015"]
+    elif t == "company_vs_macro" and name:
+        out += [f"Έσοδα της {name} την τελευταία δεκαετία"]
+    return out[:MAX]
 
 
 def _measures():

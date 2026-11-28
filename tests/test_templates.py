@@ -339,4 +339,27 @@ def test_profit_bridge_in_the_observations(db):
     a = go(db, "metric_trend", company="A", metric="net_income", from_year=2020, to_year=2023)
     f = facts(a, vals, {"A": "Alpha"}, con)
     # Alpha: revenue 300 -> 400, net income 30 -> 40, the margin 10% both years: all of it from sales
-    assert "From 2022 to 2023, net income changed +33.3%: +33.3% from sales (+33.3%) and +0.0% from the margin (10.0% -> 10.0%)." in f
+    assert "From 2022 to 2023, net income changed +33.3% in USD as reported: +33.3% from sales (+33.3%) and +0.0% from the margin (10.0% -> 10.0%)." in f
+
+
+def test_charts_mark_the_point_the_text_names():
+    from agent.charts import line, trend_marks
+    assert trend_marks([("2020", 10), ("2021", 30), ("2022", 20)]) == [("2021", "peak")]
+    assert trend_marks([("2020", 10), ("2021", -5), ("2022", 20)]) == [("2021", "to a loss")]
+    assert trend_marks([("2020", 10), ("2021", 20), ("2022", 30)]) == []           # a steady rise: nothing to point at
+    fig = line({"A": [("2020", 10), ("2021", 30), ("2022", 20)]}, "t", "y", marks=[("A", "2021", "peak")])
+    assert [a.text for a in fig.layout.annotations] == ["peak"] and fig.layout.annotations[0].x == 1
+
+
+def test_a_metric_trend_chart_marks_a_swing_to_a_loss(db):
+    a = go(db, "metric_trend", company="B", metric="net_income", from_year=2022, to_year=2023)
+    assert [x.text for x in a.chart.layout.annotations] == ["to a loss"]           # Beta: 4 in 2022, -5 in 2023
+
+
+def test_marks_sit_on_their_category_and_use_neutral_words_for_an_economy(db):
+    from agent.charts import RATE_WORDS, line, trend_marks
+    fig = line({"A": [("2020", 10), ("2021", 30), ("2022", 20)]}, "t", "y", marks=[("A", "2021", "peak")])
+    assert fig.layout.annotations[0].x == 1          # the category's position: the browser reads "2021" as slot 2021
+    assert trend_marks([("2020", 3), ("2021", -2), ("2022", 1)], words=RATE_WORDS) == [("2020", "high"), ("2021", "below zero")]
+    a = go(db, "macro_trend", indicator="gdp_growth", areas=["GR"])
+    assert [x.text for x in a.chart.layout.annotations] == ["high", "back above zero"]   # Greece: -9.0, 8.4, 5.7, 2.3

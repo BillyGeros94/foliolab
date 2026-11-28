@@ -84,9 +84,10 @@ def _ticks(percent: bool, div: float):
 
 
 def line(series: dict, title: str, y_title: str, percent: bool = False, mode: str = "light",
-         x_title: str = "", dates: bool = False, index: bool = False) -> go.Figure:
+         x_title: str = "", dates: bool = False, index: bool = False, marks: list | None = None) -> go.Figure:
     """series: {name: [(x, y), ...]} in the order to colour them; index=True: values as they are (100 = start),
-    never scaled to k or m."""
+    never scaled to k or m. marks: [(series name, x, text)] - the points the commentary names (a peak, a swing to a
+    loss), labelled on the chart so text and chart tell one story (D92)."""
     vals = [y for pts in series.values() for _, y in pts]
     div, suffix = (1.0, "") if percent or index else scale(vals)
     colours = _colours(list(series), mode)
@@ -103,7 +104,39 @@ def line(series: dict, title: str, y_title: str, percent: bool = False, mode: st
     fig.update_yaxes(title_text=f"{y_title} {suffix}".strip(), **_ticks(percent, div))
     fig.update_xaxes(title_text=x_title, type="date" if dates else "category")
     fig.update_layout(hovermode="x unified" if len(series) > 1 else "closest")
+    t = THEMES[mode]
+    # on a category axis the browser reads an annotation's x "2021" as position 2021, not as the category: the axis
+    # then stretches to 2,000 slots and the data collapses into the first. So a mark takes the category's position.
+    cats = list(dict.fromkeys(x for pts in series.values() for x, _ in pts))
+    for name, x, text in marks or []:
+        y = dict(series.get(name, [])).get(x)
+        if y is None or x not in cats:
+            continue
+        fig.add_annotation(x=x if dates else cats.index(x), y=y / div, text=text, showarrow=True, arrowhead=0,
+                           arrowwidth=1, arrowcolor=t["muted"], ax=0, ay=-34, font={"size": 11, "color": t["ink2"]},
+                           bgcolor=t["surface"], borderpad=2)
     return fig
+
+
+PROFIT_WORDS = ("peak", "to a loss", "back to profit")
+RATE_WORDS = ("high", "below zero", "back above zero")     # an economy's rate: no profit, no loss
+
+
+def trend_marks(points: list[tuple[str, float]], fmt=None, words: tuple = PROFIT_WORDS) -> list[tuple[str, str]]:
+    """The points a trend's commentary names, from the data: the peak when it is not the latest year, and the first
+    swing across zero. [(x, label)], at most two, so the chart stays quiet. words: the labels (a company's profit, or
+    RATE_WORDS for an economy's growth or inflation)."""
+    pts = [(x, y) for x, y in points if y is not None]
+    out = []
+    if len(pts) >= 3:
+        peak = max(pts, key=lambda p: p[1])
+        if peak[0] != pts[-1][0] and peak[1] > 0:
+            out.append((peak[0], words[0] + (f" {fmt(peak[1])}" if fmt else "")))
+    for i in range(1, len(pts)):
+        if (pts[i - 1][1] < 0) != (pts[i][1] < 0):
+            out.append((pts[i][0], words[1] if pts[i][1] < 0 else words[2]))
+            break
+    return out[:2]
 
 
 def bars(items: list[tuple[str, float]], title: str, x_title: str, percent: bool = False, mode: str = "light",

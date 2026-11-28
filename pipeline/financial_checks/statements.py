@@ -236,6 +236,44 @@ def check_revenue_restated(w: pd.DataFrame) -> list[dict]:
     return out
 
 
+PROFIT_MOVED = 0.10            # owners' profit moved this much by a later report
+STILL_LINES = ("revenue", "operating_income", "total_equity")
+STILL = 0.005                  # a line repeated as first reported (rounding only)
+
+
+def check_profit_restated(w: pd.DataFrame) -> list[dict]:
+    """The mirror of revenue_restated, the lasting check of D99 (owner, 2026-11-28): a later report changes a year's
+    profit by over 10% while its revenue, operating income and equity stand as first reported. Profit flows into
+    equity, so a real restatement of it (a new standard, an error corrected) moves more than the one line; a profit
+    moved alone is a year shown from two reports that disagree (the IFRS 17 insurers, Delta 2017 and Salesforce
+    FY2017 of D98 were found by hand), or the first report's own slip. A warning for a person, never a rule: a review
+    or a named keep_original fix settles it, so a new report cannot bring a mixed year back unseen."""
+    out = []
+    if "value_reported" not in w.columns:
+        return out
+    x = w[w.metric.isin(("net_income",) + STILL_LINES) & w.value_reported.notna() & w.value.notna()]
+    x = x.assign(e=x.fiscal_year_end.astype(str).str[:10],
+                 mv=(x.value - x.value_reported).abs() / x.value_reported.abs().clip(lower=1))
+    p = x.pivot_table(index=["company_id", "e"], columns="metric", values="mv", aggfunc="first")
+    p = p.reindex(columns=["net_income", *STILL_LINES])
+    still = p[list(STILL_LINES)]
+    hit = p[(p.net_income > PROFIT_MOVED) & (still.fillna(0) <= STILL).all(axis=1) & (still.notna().sum(axis=1) >= 2)]
+    if hit.empty:
+        return out
+    ni = x[x.metric == "net_income"].set_index(["company_id", "e"])
+    for (cid, e) in hit.index:
+        r = ni.loc[(cid, e)]
+        r = r.iloc[0] if isinstance(r, pd.DataFrame) else r
+        if r.value_reported and r.value:
+            ratio = abs(r.value / r.value_reported)
+            if any(abs(ratio / k - 1) < 0.02 or abs(ratio * k - 1) < 0.02 for k in (10, 100, 1000, 1e6)):
+                continue                           # a power of ten: restated_scale's finding, not this one
+        out.append(issue("profit_restated", "warning", cid, r.fiscal_year_end, "net_income",
+                         f"a later report has {r.value:,.0f} for the first report's {r.value_reported:,.0f}, while revenue, "
+                         "operating income and equity stand as first reported: the year mixes two reports"))
+    return out
+
+
 def check_restated_scale(w: pd.DataFrame) -> list[dict]:
     """A figure as first reported and as a later report repeats it, 100x or more apart and exactly a
     power of ten: one of the two reports has the wrong scale (found 2026-11-17: total assets

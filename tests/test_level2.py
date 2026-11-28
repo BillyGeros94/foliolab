@@ -1,0 +1,131 @@
+"""Level 2 (step 8, D79) with a scripted model, no quota: a good reply answers through our checks and builders; a
+refused query or a spec that does not fit is retried once with the problem named, then asked back; a follow-up
+reuses the custom query; a title may not bring numbers of its own."""
+import pytest
+
+from agent import level2
+from agent.agent import Agent
+from agent.sql_guard import SqlError
+from tests.test_agent import FakeLLM, con, route  # noqa: F401 - the fixture and the scripted model
+from tests.test_templates import db  # noqa: F401
+
+SQL_ROUTE = {"action": "sql", "template": None, "params": {}, "ask": None, "decline_reason": None}
+TOP = ("SELECT y.company_id, y.revenue_eur, y.net_margin FROM company_years y JOIN companies c USING (company_id) "
+       "WHERE y.fiscal_year = 2023 AND c.company_id = c.canonical_id AND y.revenue_eur IS NOT NULL "
+       "ORDER BY y.revenue_eur DESC")
+
+
+def spec(sql=TOP, **kw):
+    return {"sql": sql, "title": "Revenue by company, 2023", "label": "company_id", "value": "revenue_eur",
+            "series": None, "units": {"revenue_eur": "eur", "net_margin": "percent"}, "chart": "bar", **kw}
+
+
+def test_a_good_query_becomes_an_answer_built_by_our_code(con):
+    llm = FakeLLM([SQL_ROUTE, spec()])
+    r = Agent(con, llm, write=False).ask("Revenue of every company in 2023, largest first")
+    gold = [(k, float(v)) for k, v, _ in con.execute(TOP).fetchall()]
+    assert r.kind == "answer" and r.template is None and r.rows == gold and llm.usage.calls == 2
+    a = r.answer
+    assert a.template == level2.TEMPLATE and a.chart is not None and not a.sources.empty
+    assert "company" in a.table.columns and "Alpha" in set(a.table["company"])          # names, never IDs
+    assert a.table["net margin"].iloc[0].endswith("%") and "EUR" in a.table["revenue eur"].iloc[0]
+    assert r.params["sql"] == TOP and any("custom query" in n for n in a.notes)
+    assert "Companies named" not in llm.sent[1][2]
+    from agent.suggest import follow_ups
+    from agent.catalog import Values
+    assert "And in 2022?" in follow_ups(r, {}, Values.load(con))                   # the follow-up level 2 answers
+
+
+def test_a_refused_query_is_retried_once_then_asked_back(con):
+    llm = FakeLLM([SQL_ROUTE, spec("DROP TABLE companies"), spec("SELECT * FROM figures")])
+    r = Agent(con, llm, write=False).ask("Revenue of every company in 2023")
+    assert r.kind == "ask_back" and llm.usage.calls == 3
+    assert "could not run" in llm.sent[2][2] and "only one SELECT" in llm.sent[2][2]
+    assert "figures" in r.route["level2"][-1]["problem"]
+    assert con.execute("SELECT count(*) FROM companies").fetchone()[0] > 0               # nothing was dropped
+
+
+def test_a_spec_that_does_not_fit_the_result_is_fixed_on_the_retry(con):
+    llm = FakeLLM([SQL_ROUTE, spec(value="revenue"), spec()])
+    r = Agent(con, llm, write=False).ask("Revenue of every company in 2023")
+    assert r.kind == "answer" and "value column 'revenue' is not in the result" in llm.sent[2][2]
+
+
+def test_the_model_saying_the_data_cannot_answer_is_a_decline(con):
+    llm = FakeLLM([SQL_ROUTE, {"sql": None, "why": "employee numbers are not in the data"}])
+    r = Agent(con, llm, write=False).ask("Which company has the most employees?")
+    assert r.kind == "decline" and "employee numbers" in r.text
+
+
+def test_an_empty_result_is_said_not_guessed(con):
+    llm = FakeLLM([SQL_ROUTE, spec(TOP.replace("2023", "1990"))])
+    r = Agent(con, llm, write=False).ask("Revenue of every company in 1990")
+    assert r.kind == "decline" and "No company" in r.text
+
+
+def test_a_period_follow_up_reuses_the_custom_query_with_one_call(con):
+    later = TOP.replace("2023", "2022")
+    llm = FakeLLM([SQL_ROUTE, spec(), spec(later, title="Revenue by company, 2022")])
+    r = Agent(con, llm, write=False).ask("and in 2022?", ["Revenue of every company in 2023, largest first"])
+    assert r.kind == "answer" and llm.usage.calls == 3 and r.params["sql"] == later    # no router call for the follow-up
+    assert TOP in llm.sent[2][2] and "Change only what the new message asks" in llm.sent[2][2]
+
+
+def test_a_title_with_numbers_of_its_own_gives_way_to_the_question(con):
+    llm = FakeLLM([SQL_ROUTE, spec(title="Top 7 companies by revenue, 2019")])
+    r = Agent(con, llm, write=False).ask("Revenue of every company in 2023")
+    assert r.answer.title == "Revenue of every company in 2023"
+
+
+def test_a_ranking_inside_a_ranking_goes_to_level_2(con):
+    two = ("WITH top AS (SELECT y.company_id, y.net_margin FROM company_years y JOIN companies c USING (company_id) "
+           "WHERE y.fiscal_year = 2023 AND c.company_id = c.canonical_id AND y.revenue_eur IS NOT NULL "
+           "ORDER BY y.revenue_eur DESC LIMIT 2) SELECT company_id, net_margin FROM top WHERE net_margin IS NOT NULL "
+           "ORDER BY net_margin DESC LIMIT 1")
+    llm = FakeLLM([route("ranking", metric="net_margin", n=2),
+                   spec(two, value="net_margin", title="Highest net margin among the 2 largest, 2023", chart="none")])
+    r = Agent(con, llm, write=False).ask("the highest net margin among the 2 largest companies by revenue in 2023")
+    assert r.kind == "answer" and r.route["guard"] and len(r.rows) == 1 and r.answer.chart is None
+
+
+def test_parse_and_spec_checks():
+    with pytest.raises(SqlError):
+        level2.parse("not json at all")
+    s = level2.parse('Here it is: {"sql": "SELECT 1 AS n", "label": "n", "value": "n", "chart": "pie"}')
+    assert s.sql == "SELECT 1 AS n" and s.chart == "none"                   # an unknown chart is no chart
+    assert level2.parse('{"sql": null, "why": "no such data"}') == "no such data"
+    import pandas as pd
+    bad = level2.Spec("x", "", "name", "name", None, {"v": "furlongs"}, "bar")
+    probs = level2.spec_problems(bad, pd.DataFrame({"name": ["a"], "v": [1.0]}))
+    assert any("not a number" in p for p in probs) and any("unknown units" in p for p in probs)
+
+
+def test_a_value_without_a_unit_is_read_from_its_name_and_a_group_result_says_why_no_sources(con):
+    group = ("SELECT CAST(y.fiscal_year AS VARCHAR) AS yr, avg(y.net_margin) AS avg_net_margin, count(*) AS n "
+             "FROM company_years y JOIN companies c USING (company_id) WHERE c.company_id = c.canonical_id "
+             "AND y.net_margin IS NOT NULL GROUP BY 1 ORDER BY 1")
+    llm = FakeLLM([SQL_ROUTE, spec(group, label="yr", value="avg_net_margin", units={}, chart="line")])
+    a = Agent(con, llm, write=False).ask("Average net margin each year").answer
+    assert a.table["avg net margin"].iloc[0].endswith("%") and "," not in a.table["n"].iloc[0]
+    assert any("many companies" in n for n in a.notes)
+    assert level2.guess_unit("revenue_eur") == "eur" and level2.guess_unit("pe") == "multiple"
+    assert level2.guess_unit("loss_share") == "percent" and level2.guess_unit("value") == "number"
+    assert level2._fmt(0.0633861, "number") == "0.06339"
+
+
+def test_schema_names_only_columns_that_exist():
+    """Against the real serving database (the small fixture has fewer metrics): a column the prompt names but the
+    database lacks would send the model into errors on every question that uses it."""
+    import re
+    from pathlib import Path
+
+    import duckdb
+    if not Path("data/serving.duckdb").exists():
+        pytest.skip("no serving database")
+    real = duckdb.connect("data/serving.duckdb", read_only=True)
+    cols = {r[0] for t in ("company_years", "companies", "countries", "metrics")
+            for r in real.execute(f"DESCRIBE {t}").fetchall()}
+    real.close()
+    named = set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", level2.SCHEMA)) - {"canonical_id"}
+    missing = {n for n in named if n not in cols and n not in ("company_years", "unit_kind")}
+    assert not missing, missing

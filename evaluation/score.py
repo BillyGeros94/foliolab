@@ -130,16 +130,31 @@ def failures(results: list[dict]) -> str:
                      f"numbers {r['answer_ok']}" for r in bad)
 
 
-def groq_agent(con: duckdb.DuckDBPyConnection, log: list):
-    """The real agent (step 6): router and templates; the writer off (the numbers are scored, not the prose)."""
+def chart_kind(fig) -> str | None:
+    """What kind of chart an answer drew, for evaluation.variety: 'line' (a plotly scatter drawn with lines),
+    'scatter', 'bar', ... or 'two panels'; None without a chart."""
+    if fig is None:
+        return None
+    if "yaxis2" in fig.layout:
+        return "two panels"
+    kinds = {("line" if "lines" in (t.mode or "") else "scatter") if t.type == "scatter" else t.type for t in fig.data}
+    return "+".join(sorted(kinds))
+
+
+def groq_agent(con: duckdb.DuckDBPyConnection, log: list, write: bool = False):
+    """The real agent (step 6): router and templates; the writer off by default (the numbers are scored, not the prose);
+    write=True also records each note and the writer's verdict, for evaluation.variety (phase 5b step 9)."""
     from agent.agent import Agent
     from agent.llm import Groq
-    ag = Agent(con, Groq(max_wait=120), write=False)     # an evaluation waits out a minute's reset; the app does not
+    ag = Agent(con, Groq(max_wait=120), write=write)     # an evaluation waits out a minute's reset; the app does not
 
     def agent(question: str, history: list[str]) -> dict:
+        ag.last_write = None
         r = ag.ask(question, history)
+        chart = chart_kind(r.answer.chart) if r.answer is not None else None
         log.append({"question": question, "kind": r.kind, "template": r.template, "params": r.params, "route": r.route,
-                    "text": r.text, "calls": r.calls, "tokens": r.tokens, "seconds": round(r.seconds, 2)})
+                    "text": r.text, "calls": r.calls, "tokens": r.tokens, "seconds": round(r.seconds, 2),
+                    "chart": chart, "write": getattr(ag, "last_write", None) if write else None})
         return {"kind": r.kind, "template": r.template, "params": r.params, "rows": r.rows}
     return agent, ag
 
@@ -148,6 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Score an agent on the evaluation set")
     ap.add_argument("--agent", default="stub", choices=["stub", "templates", "groq"], help="which agent")
     ap.add_argument("--only", nargs="*", help="question IDs to run (default: all)")
+    ap.add_argument("--write", action="store_true", help="groq: the writer on, notes saved for evaluation.variety")
     args = ap.parse_args(argv)
     questions = [q for q in QUESTIONS if not args.only or q["id"] in args.only]
     log: list = []
@@ -157,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.agent == "templates":
             agent = template_oracle(con)
         else:
-            agent, ag = groq_agent(con, log)
+            agent, ag = groq_agent(con, log, write=args.write)
     else:
         con = duckdb.connect(str(SERVING), read_only=True)
         agent = stub_agent
@@ -178,6 +194,9 @@ def main(argv: list[str] | None = None) -> int:
             e["id"] = by_q.get(e["question"])
         out.write_text(json.dumps({"results": results, "log": log}, indent=1, default=str), encoding="utf-8")
         print(f"run saved: {out}")
+        if args.write:
+            from evaluation.variety import measure, report as variety_report
+            print("\n" + variety_report(measure(log)))
     return 0
 
 

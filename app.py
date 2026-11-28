@@ -10,6 +10,7 @@ The look: monochrome and type-led (ink on off-white, the inverse in dark), hairl
 labels; colour only inside charts, where it tells series apart.
 """
 
+import html
 import json
 import re
 import time
@@ -100,6 +101,16 @@ header[data-testid="stHeader"] button, header[data-testid="stHeader"] a { pointe
 .stTabs [data-baseweb="tab"] p { font-size: .84rem; }
 .stTabs [data-baseweb="tab-border"] { display: none; }
 .note { color: var(--muted); font-size: .8rem; line-height: 1.45; margin: .15rem 0; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0; margin: .9rem 0 .6rem;
+  border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.tile { padding: .7rem .9rem .75rem 0; border-right: 1px solid var(--line); }
+.tile:last-child { border-right: 0; }
+.tile + .tile { padding-left: .9rem; }
+.tile .v { font-family: 'Inter', system-ui, sans-serif; font-size: 1.35rem; font-weight: 600; letter-spacing: -.02em;
+  color: var(--ink); line-height: 1.25; margin-top: .2rem; font-variant-numeric: tabular-nums; }
+.tile .c { font-size: .78rem; color: var(--ink2); margin-top: .15rem; font-variant-numeric: tabular-nums; }
+@media (max-width: 640px) { .tile { border-right: 0; border-bottom: 1px solid var(--line); padding-left: 0 !important; }
+  .tile:last-child { border-bottom: 0; } }
 .meta { margin: .55rem 0 .15rem; }
 .part { font-weight: 600; font-size: .95rem; letter-spacing: -.01em; margin: 1rem 0 .2rem; }
 [data-testid="stButtonGroup"] button { border-radius: 999px !important; border-color: var(--line) !important;
@@ -249,45 +260,95 @@ def show_reply(reply, i: int, last: bool, animate: bool):
             st.markdown(f'<div class="part">{a.title}</div>', unsafe_allow_html=True)
         show_answer(a, f"{i}_{j}", reply)
     n_src = sum(len(a.sources) for a in reply.answers)
-    src = f" · {n_src} source{'s' if n_src != 1 else ''}" if n_src else ""
-    st.markdown(f'<div class="mono meta">Answered in {reply.seconds:.1f} s{src}</div>', unsafe_allow_html=True)
+    from agent.agent import language as _lang
+    if _lang(getattr(reply, "question", "") or reply.text) == "el":
+        src = f" · {n_src} {'πηγή' if n_src == 1 else 'πηγές'}" if n_src else ""
+        meta = f"Απάντηση σε {reply.seconds:.1f} δευτ.".replace(".", ",", 1) + src
+    else:
+        src = f" · {n_src} source{'s' if n_src != 1 else ''}" if n_src else ""
+        meta = f"Answered in {reply.seconds:.1f} s{src}"
+    st.markdown(f'<div class="mono meta">{meta}</div>', unsafe_allow_html=True)
     if last:
         from agent.suggest import follow_ups
         ag = agent()
-        nxt = follow_ups(reply, ag.names, ag.vals)
+        from agent.agent import language
+        from agent.i18n import ui
+        lang = language(getattr(reply, "question", "") or reply.text)
+        nxt = follow_ups(reply, ag.names, ag.vals, lang)
         if reply.answers:                               # an answer can be interpreted on request (no new query)
-            nxt = ["What does this mean?"] + nxt
+            nxt = [ui("What does this mean?", lang)] + nxt
         if nxt:
             chips(nxt, f"next{i}")
 
 
-def show_answer(a, key: str, reply):
-    """One answer: chart, table and sources, as tabs; the notes underneath, quietly."""
-    names = (["Chart"] if a.chart is not None else []) + (["Table"] if not a.table.empty else []) + \
-        (["Sources"] if not a.sources.empty else [])
-    if not names:
+def show_tiles(tiles):
+    """The answer's key numbers (agent/compose.py): label in small capitals, the number, its change; only the arrow
+    says up or down, the number keeps the ink colour."""
+    if not tiles:
         return
-    tabs = dict(zip(names, st.tabs(names)))
+    arrow = {1: "▲ ", -1: "▼ ", 0: ""}
+    cells = "".join(f'<div class="tile"><div class="mono">{html.escape(t.label)}</div><div class="v">{html.escape(t.value)}</div>'
+                    + (f'<div class="c">{arrow[t.direction]}{html.escape(t.change)}</div>' if t.change else "") + "</div>"
+                    for t in tiles)
+    st.markdown(f'<div class="tiles">{cells}</div>', unsafe_allow_html=True)
+
+
+def show_answer(a, key: str, reply):
+    """One answer, composed for its question (agent/compose.py): the key numbers as tiles, then chart, table and
+    sources as tabs in the order the composer chose; the notes underneath, quietly."""
+    from agent.agent import language
+    from agent.compose import layout
+    from agent.i18n import ui
+    ag = agent()
+    lang = language(getattr(reply, "question", "") or reply.text)
+    lay = layout(a, ag.vals, ag.names, lang)
+    if getattr(reply, "lead", "") == "table" and not a.table.empty:
+        lay.lead = "table"                              # the reader asked for the table first
+    show_tiles(lay.tiles)
+    order = {"chart": ["Chart", "Table"], "table": ["Table", "Chart"], "tiles": ["Table", "Chart"]}[lay.lead]
+    have = {"Chart": a.chart is not None and lay.show_chart, "Table": not a.table.empty}
+    names = [n for n in order if have[n]] + (["Sources"] if not a.sources.empty else [])
+    from agent import i18n
+    if not names:
+        for n in a.notes:
+            st.markdown(f'<div class="note">{i18n.note(n, lang)}</div>', unsafe_allow_html=True)
+        return
+    tabs = dict(zip(names, st.tabs([ui(n, lang) for n in names])))
     if "Chart" in tabs:
         import plotly.io as pio
         with tabs["Chart"]:
             # drawn light; chart_css() in the page's styles gives the dark colours when the theme is dark
-            fig = pio.from_json(chart_json(a.template, json.dumps(a.params, default=str), "light"))
+            from agent.level2 import TEMPLATE as CUSTOM
+            # a custom query (level 2) carries its own chart: it is never run again for a theme
+            fig = a.chart if a.template == CUSTOM else pio.from_json(chart_json(a.template, json.dumps(a.params, default=str), "light"))
+            fig = i18n.figure(fig, lang)                # Greek titles, axes and marks; decimal comma
             fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
                               margin={"t": 56, "b": 16, "l": 16, "r": 24})
             st.plotly_chart(fig, width="stretch", theme=None, key=f"chart{key}", config={"displaylogo": False})
     if "Table" in tabs:
         with tabs["Table"]:
             cfg = {"Link": st.column_config.LinkColumn("Link", display_text="open")} if "Link" in a.table else None
-            st.dataframe(a.table, hide_index=True, width="stretch", column_config=cfg)
+            shown = a.table
+            if lang == "el":                            # Greek headers, and amounts and rates in Greek number form
+                shown = a.table.copy()
+                for c in shown.columns:
+                    if shown[c].dtype == object and c != "Link":
+                        shown[c] = shown[c].map(lambda v: i18n.greek_number(v) if isinstance(v, str) and
+                                                any(ch.isdigit() for ch in v) and not v.isdigit() else v)
+                shown = shown.rename(columns={c: i18n.phrase(c, lang) for c in shown.columns})
+            st.dataframe(shown, hide_index=True, width="stretch", column_config=cfg)
     if "Sources" in tabs:
         with tabs["Sources"]:
+            el = lang == "el"
             st.dataframe(a.sources, hide_index=True, width="stretch",
-                         column_config={"url": st.column_config.LinkColumn("Link", display_text="open the report"),
-                                        "company": "Company", "report": "Report", "period_end": "Period end",
-                                        "filed": "Filed"})
+                         column_config={"url": st.column_config.LinkColumn(
+                                            "Σύνδεσμος" if el else "Link",
+                                            display_text="άνοιγμα της έκθεσης" if el else "open the report"),
+                                        "company": "Εταιρεία" if el else "Company", "report": "Έκθεση" if el else "Report",
+                                        "period_end": "Λήξη περιόδου" if el else "Period end",
+                                        "filed": "Κατάθεση" if el else "Filed"})
     for n in a.notes:
-        st.markdown(f'<div class="note">{n}</div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="note">{i18n.note(n, lang)}</div>', unsafe_allow_html=True)
 
 
 def methodology():

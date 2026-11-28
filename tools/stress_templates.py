@@ -43,6 +43,7 @@ def pools(con, vals):
         "sectors": sorted(vals.sectors),
         "regions": sorted(vals.regions),
         "currencies": ["EUR", "USD", "GBP", "SEK", "JPY", "CHF", "PLN"],
+        "macro_areas": sorted(vals.areas),
     }
 
 
@@ -117,12 +118,23 @@ def rand_params(t, P, rnd, vals):
                 **({"metric": pick(P["metrics"])} if rnd.random() < 0.5 else {})}
     if t == "coverage":
         return {**group, **({"by": pick(["list", "country", "sector"])} if rnd.random() < 0.4 else {})}
+    if t in ("macro_trend", "company_vs_macro"):                     # phase 6: the macro templates (D97, D101)
+        ind = pick(sorted(vals.indicators))
+        my = list(range(vals.macro_years[0], vals.macro_years[1] + 1))
+        if t == "macro_trend":
+            areas = rnd.sample(P["macro_areas"], rnd.randint(1, 4))
+            m1 = pick(my)
+            return {"indicator": ind, "areas": areas, **({"from_year": m1, "to_year": min(my[-1], m1 + rnd.randint(0, 10))}
+                                                        if rnd.random() < 0.6 else {})}
+        return {"company": co, "measure": pick(P["currency_metrics"] + list(RATIOS)), "indicator": ind,
+                **({"area": pick(P["macro_areas"])} if rnd.random() < 0.3 else {}),
+                **({"from_year": y1, "to_year": y2} if rnd.random() < 0.6 else {})}
     raise KeyError(t)
 
 
 EDGE = [   # (template, params, what must happen): 'answer', 'no_data', 'param_error' or 'either'
     ("ranking", {"metric": "revenue", "banks": True, "year": 2024}, "either"),      # banks report no revenue
-    ("ranking", {"metric": "roe", "region": "Asia"}, "no_data"),                    # no Asian companies yet
+    ("ranking", {"metric": "roe", "region": "Asia"}, "answer"),                     # Korea and Japan since 2026-11-23/24
     ("ranking", {"metric": "eps_basic"}, "param_error"),                           # per-share across companies
     ("screen", {"conditions": [{"measure": "net_margin", "op": ">", "value": 0.2}]}, "param_error"),   # no unit
     ("screen", {"conditions": [{"measure": "revenue", "op": ">", "value": 10, "unit": "%"}]}, "param_error"),
@@ -140,6 +152,12 @@ EDGE = [   # (template, params, what must happen): 'answer', 'no_data', 'param_e
     ("ranking", {"metric": "market_value", "n": 50, "show_share": True}, "answer"),
     ("ranking", {"metric": "total_assets", "country": "GR", "banks": True, "n": 4, "show_share": True, "year": 2024}, "answer"),
     ("company_snapshot", {"company": "CIK:320193", "year": 2024, "from_year": 2020}, "param_error"),
+    ("macro_trend", {"indicator": "government_debt_pct_gdp", "areas": ["EU"]}, "no_data"),       # no EU series: never summed
+    ("macro_trend", {"indicator": "gdp_growth", "areas": ["GR"], "to_year": 2031}, "param_error"),  # a forecast year
+    ("macro_trend", {"indicator": "gdp_growth", "areas": ["ZZ"]}, "param_error"),
+    ("macro_trend", {"indicator": "gdp_growth", "areas": ["GR", "XC", "1W"]}, "answer"),
+    ("company_vs_macro", {"company": "LEI:JEUVK5RWVJEN8W0C9M24", "measure": "net_income", "indicator": "gdp_growth"}, "answer"),
+    ("company_vs_macro", {"company": "CIK:320193", "measure": "pe", "indicator": "inflation"}, "param_error"),
 ]
 
 
@@ -214,6 +232,24 @@ def check(con, vals, t, p, a) -> list[str]:
     if t == "valuation":
         if any(v is not None and v < 1 for _, v in a.rows):
             errs.append("a P/E below 1")
+    if t == "macro_trend":                                    # the source's own figures, nothing computed
+        ref = {f"{a_}|{y}": v for a_, y, v in con.execute(
+            f"""SELECT area, year, value FROM macro WHERE indicator = ? AND area IN ({", ".join(repr(x) for x in a.params['areas'])})
+                AND year BETWEEN ? AND ?""", [a.params["indicator"], a.params["from_year"], a.params["to_year"]]).fetchall()}
+        if dict(a.rows) != ref:
+            errs.append("macro figures differ from an independent query")
+    if t == "company_vs_macro":
+        if a.chart is not None and "yaxis2" not in a.chart.layout:
+            errs.append("company against its economy not in two panels")
+        area = a.params["area"]
+        for k, v in a.rows:
+            key, y = k.rsplit("|", 1)
+            if key == area:
+                ref = con.execute("SELECT value FROM macro WHERE indicator = ? AND area = ? AND year = ?",
+                                  [a.params["indicator"], area, int(y)]).fetchone()
+                if not ref or ref[0] != v:
+                    errs.append(f"{k}: macro figure differs from the table")
+                    break
     return errs
 
 

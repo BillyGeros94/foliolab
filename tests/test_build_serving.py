@@ -419,6 +419,31 @@ def test_share_basis_from_the_year_end_only_when_the_figures_say_so():
     assert con.execute("SELECT DISTINCT split_basis FROM figures WHERE metric = 'net_income'").fetchall() == [(None,)]
 
 
+def test_a_reviewed_share_basis_counts_the_events_after_its_date(tmp_path):
+    """D103 (Banca Transilvania FY2022): EPS printed on the basis before a 1-for-10 consolidation that came before the
+    year end. Neither D83 reading counts it; the reviewed basis date does. Other reports keep the rule's factor."""
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE splits (company_id VARCHAR, date DATE, ratio DOUBLE, share_ratio DOUBLE,
+                   kind VARCHAR, basis VARCHAR)""")
+    con.executemany("INSERT INTO splits VALUES ('B', ?, ?, ?, 'split', 'rule')",
+                    [(date(2022, 8, 16), 0.1, 0.1), (date(2023, 7, 20), 1.2, 1.2)])
+    con.execute("""CREATE TABLE figures (company_id VARCHAR, fiscal_year INT, fiscal_year_end DATE, metric VARCHAR,
+                   value DOUBLE, filing_id VARCHAR, filed DATE, split_factor DOUBLE, split_basis VARCHAR)""")
+    con.executemany("INSERT INTO figures VALUES ('B', ?, ?, ?, ?, ?, ?, 1.2, 'filed')",
+                    [(2022, date(2022, 12, 31), "eps_basic", 0.34, "B-2022", date(2023, 5, 9)),
+                     (2022, date(2022, 12, 31), "net_income", 2404.0, "B-2022", date(2023, 5, 9)),
+                     (2023, date(2023, 12, 31), "eps_basic", 4.0, "B-2023", date(2024, 5, 9))])
+    rv = tmp_path / "share_basis.csv"
+    rv.write_text("filing_id,basis_date,evidence\nB-2022,2022-08-15,printed on the old basis\n", encoding="utf-8")
+    bs.reviewed_share_basis(con, rv)
+    got = dict(((r[0], r[1]), (r[2], r[3])) for r in con.execute(
+        "SELECT filing_id, metric, split_basis, round(split_factor, 6) FROM figures").fetchall())
+    assert got[("B-2022", "eps_basic")] == ("reviewed", 0.12)                 # 0.1 x 1.2: today's EPS 0.34 / 0.12
+    assert got[("B-2022", "net_income")] == ("filed", 1.2)                   # not a per-share figure: untouched
+    assert got[("B-2023", "eps_basic")] == ("filed", 1.2)                    # another report: the rule's factor
+    bs.reviewed_share_basis(con, tmp_path / "missing.csv")                   # no file: nothing changes
+
+
 def test_a_derived_share_count_that_spikes_for_one_year_is_not_shown():
     """Point 4 of the share review (2026-11-21): 100, 360, 102 derived shares - the middle year's EPS, not its shares."""
     con = duckdb.connect()

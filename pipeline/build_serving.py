@@ -43,6 +43,7 @@ CROSS_LISTINGS = paths.CROSS_LISTINGS
 ALIASES = Path("reference/company_aliases.csv")      # reviewed brand and former names, by ticker
 LINKS = Path("reference/company_links.csv")          # reviewed same-company links the pipeline does not detect
 SPLIT_KINDS = Path("reference/split_kinds.csv")      # reviewed Yahoo events that are not what their ratio says (D82)
+SHARE_BASIS = Path("reference/share_basis.csv")      # reviewed: a report's per-share figures on the basis of another date (D103)
 YAHOO = paths.YAHOO_INFO
 RATE_GAP_DAYS = 10                          # rates must reach within this of a fiscal year's start and end
 
@@ -156,7 +157,8 @@ DOCS = {
                         "share_basis_factor (Yahoo's close is also adjusted for spin-offs).",
         "split_basis": "For EPS and share counts: 'filed' (split_factor counts the splits after the report was "
                        "filed) or 'year end' (after the fiscal year end: a split between the two, and the figure fits "
-                       "the company's other years only on the basis before it, D83). Empty for other metrics."}),
+                       "the company's other years only on the basis before it, D83) or 'reviewed' (a report's own "
+                       "basis date, proven from its figures: reference/share_basis.csv, D103). Empty for other metrics."}),
     "splits": ("Share splits, reverse splits and Yahoo's other price adjustments (spin-offs, ADS ratio changes), "
                "each with what it did to the price and to the number of shares (D82).", {
         "company_id": "The company (see companies).",
@@ -378,6 +380,30 @@ def resolve_share_basis(con: duckdb.DuckDBPyConnection) -> None:
     log.info("share basis from the year end, not the filed date: %d figures of %d companies", *n)
 
 
+def reviewed_share_basis(con: duckdb.DuckDBPyConnection, path: Path = SHARE_BASIS) -> None:
+    """A report whose per-share figures are on the share basis of another date than either reading of D83 gives,
+    proven from its own figures (D103: Banca Transilvania's FY2022 report prints EPS 0.3402 = 2,404m / 7.07bn shares,
+    the count before the 1-for-10 consolidation of 2022-08-16, which came before its year end; the year-end price,
+    about 20 lei, and Yahoo's own EPS are on the new basis). The printed figure stays as filed; only its factor to
+    today's basis counts the events after basis_date. Columns: filing_id, basis_date, evidence."""
+    if not path.exists():
+        return
+    rv = pd.read_csv(path, dtype=str).dropna(subset=["filing_id", "basis_date"])
+    if rv.empty:
+        return
+    con.execute("CREATE OR REPLACE TEMP TABLE share_basis_rv (filing_id VARCHAR, basis_date VARCHAR)")
+    con.executemany("INSERT INTO share_basis_rv VALUES (?, ?)", list(rv[["filing_id", "basis_date"]].itertuples(index=False)))
+    con.execute(f"""UPDATE figures SET split_basis = 'reviewed',
+                       split_factor = coalesce((SELECT product(s.share_ratio) FROM splits s
+                                                WHERE s.company_id = figures.company_id
+                                                  AND s.date > CAST(b.basis_date AS DATE)), 1.0)
+                    FROM share_basis_rv b
+                    WHERE figures.filing_id = b.filing_id AND figures.metric IN {PER_SHARE}""")
+    con.execute("DROP TABLE share_basis_rv")
+    n = con.execute("SELECT count(*) FROM figures WHERE split_basis = 'reviewed'").fetchone()[0]
+    log.info("share basis reviewed (reference/share_basis.csv): %d figures", n)
+
+
 WITHHOLD_SPREAD = 100    # a share count on today's basis that spans more than this cannot be one basis
 WITHHOLD_OFF = 3         # reported shares against net income / EPS of the same year
 
@@ -590,6 +616,7 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
             LEFT JOIN avg_rate a ON f.kind = 'flow' AND a.currency = f.currency AND a.fy_start = f.fy_start AND a.fy_end = f.fy_end
             LEFT JOIN end_rate e ON f.kind = 'stock' AND e.currency = f.currency AND e.fy_end = f.fy_end""")
         resolve_share_basis(con)
+        reviewed_share_basis(con)
         withhold_per_share(con)
         con.execute("""CREATE TABLE companies AS
             WITH cov AS (SELECT b.company_id, y.first_year, y.last_year, b.is_bank

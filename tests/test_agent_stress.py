@@ -108,7 +108,8 @@ def test_random_and_hostile_router_replies_never_break_the_agent(con):
         r = ag.follow(rnd.choice(["Alpha revenue 2023", "Beta vs Alpha", "largest companies in Greece", "and in 2022?",
                                   "2021-2023", "yes", "Gamma", "what about the net margin?"]) + f" #{i}", prev)
         assert r.kind in KINDS and isinstance(r.text, str) and r.text
-        assert llm.usage.calls - calls <= 4                    # router, one fix for a malformed reply, one retry
+        # router, one fix for a malformed reply, one retry (which may choose sql), then level 2's writer and its retry
+        assert llm.usage.calls - calls <= 5
         if r.kind == "answer":
             assert r.answers and all(a.kind == "answer" for a in r.answers)
         counts[r.kind] += 1

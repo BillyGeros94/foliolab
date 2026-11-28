@@ -32,6 +32,10 @@ GREEK_BANKS = [EUROBANK, ALPHA, PIRAEUS, NBG]
 SAMSUNG, HYNIX, HYUNDAI, KB = "DART:00126380", "DART:00164779", "DART:00164742", "DART:00688996"
 # Japan (D93, checked in the universe file 2026-11-24)
 TOYOTA, SONY, NINTENDO, MUFG, JREAST = "EDINET:E02144", "EDINET:E01777", "EDINET:E02367", "EDINET:E03606", "EDINET:E04147"
+# phase 6 (checked in the serving database 2026-11-28): Greek names, foreign SEC filers
+ALLWYN, HELLENIQ = "LEI:213800M4NRGFJCI34834", "LEI:213800YUBJMZYR1SNG35"
+PPC, OTE = "LEI:213800T9Y5XCOVRZ4Y57", "LEI:ELPUFM0XZRZO4LFXW404"
+TSMC, INFOSYS, VALE, AMBEV = "CIK:1046179", "CIK:1067491", "CIK:917851", "CIK:1565025"
 
 
 def _ids(ids):
@@ -143,6 +147,29 @@ def latest_snapshot(cid):
                FROM figures WHERE company_id = '{cid}'
                AND fiscal_year = (SELECT max(fiscal_year) FROM figures WHERE company_id = '{cid}')
                AND (value_eur IS NOT NULL OR eur_rate_basis = 'not_converted')"""
+
+
+def macro_rows(indicator, areas, y1, y2=None):
+    """An economy's indicator as the source publishes it (the macro table), area|year; y2 None: to the latest year (a
+    question saying "since"), so the gold stays right as new years arrive."""
+    upper = f" AND year <= {y2}" if y2 else ""
+    return f"""SELECT area || '|' || year AS key, value FROM macro
+               WHERE indicator = '{indicator}' AND area IN ({_ids(areas)}) AND year >= {y1}{upper}"""
+
+
+def since(cid, metric, y1, col="value_eur"):
+    """A company's figures from a year to its latest ("since 2020"): open-ended, so the gold stays right."""
+    return f"""SELECT CAST(fiscal_year AS VARCHAR) AS key, {col} AS value FROM figures
+               WHERE company_id = '{cid}' AND metric = '{metric}' AND fiscal_year >= {y1}"""
+
+
+def company_macro(cid, metric, indicator, area, y1, y2):
+    """A company's reported figure (its own currency) beside an economy's indicator, over the company's years."""
+    return f"""SELECT company_id || '|' || fiscal_year AS key, value FROM figures
+               WHERE company_id = '{cid}' AND metric = '{metric}' AND fiscal_year BETWEEN {y1} AND {y2}
+               UNION ALL
+               SELECT area || '|' || year, value FROM macro
+               WHERE indicator = '{indicator}' AND area = '{area}' AND year BETWEEN {y1} AND {y2}"""
 
 
 def q(qid, level, question, template=None, params=None, gold=None, kind="answer", ordered=False, history=None, note=""):
@@ -487,6 +514,54 @@ QUESTIONS = [
     q("J05", "medium", "JR East revenue from 2022 to 2025", "metric_trend",
       {"company": JREAST, "metric": "revenue", "from_year": 2022, "to_year": 2025}, trend(JREAST, "revenue", 2022, 2025),
       note="operating revenue, the railways' top line"),
+
+    # ---- macro (D97, D101; phase 6, written 2026-11-28 before running): the source's own figures, past years only
+    q("X01", "easy", "Greek GDP growth from 2015 to 2025", "macro_trend",
+      {"indicator": "gdp_growth", "areas": ["GR"], "from_year": 2015, "to_year": 2025}, macro_rows("gdp_growth", ["GR"], 2015, 2025)),
+    q("X02", "medium", "Inflation in Germany, France and Italy from 2020 to 2025", "macro_trend",
+      {"indicator": "inflation", "areas": ["DE", "FR", "IT"], "from_year": 2020, "to_year": 2025},
+      macro_rows("inflation", ["DE", "FR", "IT"], 2020, 2025)),
+    q("X03", "medium", "Euro area unemployment since 2016", "macro_trend",
+      {"indicator": "unemployment", "areas": ["XC"], "from_year": 2016}, macro_rows("unemployment", ["XC"], 2016),
+      note="'euro area' is the World Bank's own aggregate (XC), never our sum of countries"),
+    q("X04", "hard", "Eurobank net income against Greek GDP growth from 2021 to 2025", "company_vs_macro",
+      {"company": EUROBANK, "measure": "net_income", "indicator": "gdp_growth"},
+      company_macro(EUROBANK, "net_income", "gdp_growth", "GR", 2021, 2025),
+      note="the company's reported figure beside the economy's; its home country by default"),
+    q("X05", "decline", "General government debt of the European Union since 2015", kind="decline",
+      note="no such series for the EU in the data (IMF debt is by country): say so, never a sum of countries"),
+    q("X06", "medium", "Ο πληθωρισμός στην Ελλάδα από το 2015", "macro_trend",
+      {"indicator": "inflation", "areas": ["GR"], "from_year": 2015}, macro_rows("inflation", ["GR"], 2015),
+      note="Greek; 'από το 2015' opens the period to the latest year"),
+
+    # ---- Greek company names (D101): the names Greeks use, not the filed legal names
+    q("G01", "easy", "Τα καθαρά κέρδη της Πειραιώς το 2024", "metric_trend",
+      {"company": PIRAEUS, "metric": "net_income", "from_year": 2024, "to_year": 2024}, one(PIRAEUS, "net_income", 2024)),
+    q("G02", "easy", "Τα κέρδη του ΟΠΑΠ το 2024", "metric_trend",
+      {"company": ALLWYN, "metric": "net_income", "from_year": 2024, "to_year": 2024}, one(ALLWYN, "net_income", 2024),
+      note="OPAP is listed as Allwyn AG since 2025; 'κέρδη' is net income"),
+    q("G03", "medium", "Τα έσοδα των ΕΛΠΕ από το 2021", "metric_trend",
+      {"company": HELLENIQ, "metric": "revenue", "from_year": 2021}, since(HELLENIQ, "revenue", 2021)),
+    q("G04", "medium", "Compare the revenue of ΔΕΗ and ΟΤΕ in 2024", "compare_companies",
+      {"companies": [PPC, OTE], "metric": "revenue", "from_year": 2024, "to_year": 2024}, compare([PPC, OTE], "revenue", 2024)),
+
+    # ---- foreign SEC filers outside Europe and the US (D85): their own currency, converted to EUR
+    q("W01", "medium", "Taiwan Semiconductor revenue from 2020 to 2024", "metric_trend",
+      {"company": TSMC, "metric": "revenue", "from_year": 2020, "to_year": 2024}, trend(TSMC, "revenue", 2020, 2024),
+      note="reported in TWD in its 20-F; EUR by default"),
+    q("W02", "easy", "Infosys net income in 2025", "metric_trend",
+      {"company": INFOSYS, "metric": "net_income", "from_year": 2025, "to_year": 2025}, one(INFOSYS, "net_income", 2025)),
+    q("W03", "medium", "Compare the revenue of Vale and Ambev in 2024", "compare_companies",
+      {"companies": [VALE, AMBEV], "metric": "revenue", "from_year": 2024, "to_year": 2024}, compare([VALE, AMBEV], "revenue", 2024)),
+    q("W04", "medium", "Vale's revenue in 2024 in US dollars", "metric_trend",
+      {"company": VALE, "metric": "revenue", "from_year": 2024, "to_year": 2024, "currency": "USD"},
+      in_currency(VALE, "revenue", 2024, 2024, "USD"), note="Vale reports in USD: the reported figure itself"),
+
+    # ---- depth on request (D101): the same numbers, more or less said
+    q("B01", "easy", "Briefly, Apple's revenue in fiscal 2024", "metric_trend",
+      {"company": APPLE, "metric": "revenue", "from_year": 2024, "to_year": 2024}, one(APPLE, "revenue", 2024)),
+    q("B02", "medium", "Analyse Microsoft's net income since 2020 in depth", "metric_trend",
+      {"company": MSFT, "metric": "net_income", "from_year": 2020}, since(MSFT, "net_income", 2020)),
 
     # ---- ask back: ambiguous
     q("A01", "ask_back", "What was the revenue?", kind="ask_back", note="no company"),
