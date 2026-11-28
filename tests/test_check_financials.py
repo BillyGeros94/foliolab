@@ -290,6 +290,21 @@ def test_revenue_restated_alone():
     assert check_revenue_restated(years(130.0, 100.0, 104.0).drop(columns="value_reported")) == []
 
 
+def test_a_scale_taken_against_yahoo_in_another_currency_is_flagged(monkeypatch):
+    """D103 (Pexip): kroner divided by 10 against Yahoo's dollars. Same currency, or a reviewed fix: not flagged."""
+    from pipeline.financial_checks import yahoo as yc
+    monkeypatch.setattr(yc, "read_yahoo", lambda folder, t: {"info": {"financialCurrency": {"P": "USD", "S": "NOK"}[t]}})
+    w = pd.DataFrame([
+        ("P", "2024-12-31", "net_income", 20.8, "NOK", "report_scale_x0.1 (vs Yahoo)"),
+        ("P", "2023-12-31", "net_income", -8.0, "NOK", "report_scale_x0.1 (vs Yahoo); value_fix: every report covering the year carries the slip, x10"),
+        ("S", "2024-12-31", "net_income", 20.8, "NOK", "report_scale_x0.1 (vs Yahoo)"),
+        ("P", "2022-12-31", "revenue", 99.0, "NOK", "")],
+        columns=["company_id", "fiscal_year_end", "metric", "value", "unit", "correction"])
+    got = yc.check_scale_vs_other_currency(w, {"P": "P", "S": "S"})
+    assert [(i["company_id"], str(i["fiscal_year_end"])[:10]) for i in got] == [("P", "2024-12-31")]
+    assert got[0]["check"] == "scale_vs_other_currency" and "USD" in got[0]["detail"]
+
+
 def test_profit_restated_alone_is_a_mixed_year():
     """D99's lasting check: a later report moves the profit while revenue, operating income and equity stand."""
     from pipeline.financial_checks.statements import check_profit_restated

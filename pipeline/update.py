@@ -58,11 +58,16 @@ ISSUES = paths.FINANCIALS_ISSUES
 BACKUP = paths.UPDATE_BACKUP
 HELD = paths.UPDATE_HELD
 HELD_FIGURES = paths.UPDATE_HELD_FIGURES
+# D103: a held company whose inputs have not changed since it was held is not built again: its figures from that build
+# and its dropped rows are kept, with the fingerprint its inputs had then (here, not in paths.py: a build-rule file)
+HELD_FP = Path("data/checks/update_held_fingerprints.csv")
+HELD_DROPPED = Path("data/checks/update_held_dropped.csv")
 SUMMARY = paths.UPDATE_SUMMARY
 FETCH_STEPS: list[list[str]] = [       # D55: in this order; each later step reads the earlier ones' files
     ["pipeline.fetch_esef_universe", "--refresh-due"],
     ["pipeline.review_esef_reports"],
     ["pipeline.fetch_esef_universe", "--fill-gaps"],
+    ["pipeline.fetch_esef_official"],               # D103: official packages filings.xbrl.org lacks (a reviewed list)
     ["pipeline.review_esef_reports"],
     ["pipeline.fetch_sec", "--companyfacts", "--refresh"],
     ["pipeline.extract_sec"],
@@ -317,6 +322,52 @@ def hold_back(companies: set, fin: pd.DataFrame, old_fin: pd.DataFrame, fp: pd.S
     return fin, fp, dropped
 
 
+def held_fingerprints(held: set) -> pd.DataFrame:
+    """The held companies' input fingerprints as the next update's plan will compute them (on the figures in use, which
+    are their figures from before: hold_back put them back), with the shared rules they were built under."""
+    from pipeline.build_db import companies_frames
+    companies, ids = companies_frames()
+    fp = build_cache.fingerprints(companies, ids, pd.read_parquet(FIN), set(held))
+    return fp[["company_id", "fingerprint"]].assign(rules=build_cache.rules_fingerprint())
+
+
+def reuse_held() -> dict:
+    """D103: the held companies whose inputs and the shared rules are what they were when they were held: {company:
+    fingerprint}. Their fingerprint goes into the store, so the build leaves them alone; their figures from the build
+    that held them then stand in for a rebuild (the same inputs give the same figures), and the checks and the hold
+    decide again exactly as after a rebuild: a review added since still lets a company in. Before 2026-11-28 every
+    update rebuilt all 180 held companies (about 40 of an idle update's 58 minutes)."""
+    if not (HELD_FP.exists() and HELD_FIGURES.exists() and build_cache.STORE.exists()):
+        return {}
+    h = pd.read_csv(HELD_FP, dtype=str)
+    if h.empty or set(h.rules) != {build_cache.rules_fingerprint()}:
+        return {}
+    now = held_fingerprints(set(h.company_id)).set_index("company_id").fingerprint
+    same = {c: f for c, f in zip(h.company_id, h.fingerprint) if now.get(c) == f}
+    if same:
+        store = _fingerprints(build_cache.STORE)
+        for c, f in same.items():
+            store[c] = f
+        write_csv(store.rename("fingerprint").reset_index().sort_values("company_id"), build_cache.STORE, index=False)
+    return same
+
+
+def take_held_figures(reused: dict, fp: pd.Series) -> int:
+    """The reused held companies' figures and dropped rows from the build that held them, in place of the old ones the
+    build left (only those it did not rebuild after all). Returns how many."""
+    keep = {c for c, f in reused.items() if fp.get(c) == f}
+    hf = pd.read_parquet(HELD_FIGURES)
+    keep &= set(hf.company_id)
+    if not keep:
+        return 0
+    fin = pd.read_parquet(FIN)
+    write_parquet(pd.concat([fin[~fin.company_id.isin(keep)], hf[hf.company_id.isin(keep)]], ignore_index=True), FIN, index=False)
+    if DROPPED.exists() and HELD_DROPPED.exists():
+        d, hd = pd.read_csv(DROPPED, dtype=str), pd.read_csv(HELD_DROPPED, dtype=str)
+        write_csv(pd.concat([d[~d.company_id.isin(keep)], hd[hd.company_id.isin(keep)]], ignore_index=True), DROPPED, index=False)
+    return len(keep)
+
+
 def held_report(issues: pd.DataFrame, held: set, fin_new: pd.DataFrame) -> pd.DataFrame:
     """One row per finding of a held company, with the new figure it was found on: a review entry
     records that figure as its checked_value (D52), since the figure is not live yet."""
@@ -385,10 +436,14 @@ def main(argv: list[str] | None = None) -> int:
         snapshot()
         old_fp = _fingerprints(BACKUP / build_cache.STORE.name)
         built = True
+        reused = reuse_held()                          # after the snapshot: a stop puts the store back as it was
         run("pipeline.build_financials", "--changed")
         fp = _fingerprints(build_cache.STORE)
+        n_reused = take_held_figures(reused, fp) if reused else 0
         rebuilt = rebuilt_companies(old_fp, fp)
         lines.append(f"companies rebuilt: {len(rebuilt)}")
+        if n_reused:
+            lines.append(f"held companies not built again (inputs unchanged since held, D103): {n_reused}")
 
         run("pipeline.check_financials")
         held, elsewhere = to_hold(pd.read_csv(ISSUES, dtype=str), rebuilt)
@@ -402,12 +457,15 @@ def main(argv: list[str] | None = None) -> int:
             report = held_report(pd.read_csv(ISSUES, dtype=str), held, fin_new)
             write_csv(report, HELD, index=False)
             write_parquet(fin_new[fin_new.company_id.isin(held)], HELD_FIGURES, index=False)
-            fin, fp2, dropped = hold_back(held, fin_new, old_fin, fp, old_fp,
-                                          pd.read_csv(DROPPED, dtype=str) if DROPPED.exists() else None, old_dropped)
+            new_dropped = pd.read_csv(DROPPED, dtype=str) if DROPPED.exists() else None
+            if new_dropped is not None:
+                write_csv(new_dropped[new_dropped.company_id.isin(held)], HELD_DROPPED, index=False)
+            fin, fp2, dropped = hold_back(held, fin_new, old_fin, fp, old_fp, new_dropped, old_dropped)
             write_parquet(fin, FIN, index=False)
             write_csv(fp2.rename("fingerprint").reset_index().sort_values("company_id"), build_cache.STORE, index=False)
             if dropped is not None:
                 write_csv(dropped, DROPPED, index=False)
+            write_csv(held_fingerprints(held), HELD_FP, index=False)   # on the figures put back, as the next plan sees them
             lines.append(f"companies held back for review (D53): {len(held)} -> {HELD}")
             lines += [f"  {c}: " + "; ".join(f"{r.check} {r.metric} {str(r.fiscal_year_end)[:10]}"
                                               for r in report[report.company_id == c].head(3).itertuples())
@@ -417,8 +475,8 @@ def main(argv: list[str] | None = None) -> int:
             if e or o:
                 raise UpdateStopped(f"after holding back, the checks still show {e} errors and {o} open warnings: the figures from before the update fail too, so the checks or the reviews changed. See {ISSUES}")
         else:
-            HELD.unlink(missing_ok=True)
-            HELD_FIGURES.unlink(missing_ok=True)
+            for f in (HELD, HELD_FIGURES, HELD_FP, HELD_DROPPED):
+                f.unlink(missing_ok=True)
             lines.append("companies held back: 0")
 
         run("pipeline.build_db")

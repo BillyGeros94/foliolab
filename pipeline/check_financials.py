@@ -15,6 +15,7 @@
    newest_jump        total assets, revenue or equity 8x or more from the year before (warning)
    currency_switch    the newest year's currency differs from the year before (warning)
    currency_vs_yahoo  any year's currency differs from Yahoo's financial currency (warning)
+   scale_vs_other_currency  a scale the build took against Yahoo while Yahoo is in another currency (D103, Pexip; warning)
    currency_blip      any year's currency differs from both neighbouring years (warning)
    market_value       market value 0.02-200x the newest book equity, else a warning (a consistent scale or currency error)
    vs_assets          cash, capex, dividends above total assets, operating cash flow above 5x (warning)
@@ -50,8 +51,8 @@ from pipeline.financial_checks.statements import (JUMP_METRICS, NEWEST_METRICS, 
                                                   check_scale_breaks, check_sign)
 from pipeline.financial_checks.eps import (check_eps_diluted, check_eps_implied, check_eps_scale,
                                            consensus_shares)
-from pipeline.financial_checks.yahoo import (_shown_filing, check_currency_vs_yahoo, check_market_value, check_wrong_accounts,
-                                             compare_yahoo)
+from pipeline.financial_checks.yahoo import (_shown_filing, check_currency_vs_yahoo, check_market_value,
+                                             check_scale_vs_other_currency, check_wrong_accounts, compare_yahoo)
 from pipeline.financial_checks.one_report import check_one_report, check_profit_gap
 from pipeline.financial_checks.reviews import (REVIEWED, SECTOR_TOP_LINES, VOLATILE, explain, row_value,
                                                same_figure, stamp_reviews)
@@ -97,7 +98,8 @@ def main(argv: list[str] | None = None) -> int:
               + check_wrong_accounts(w, tickers)
               + check_newest_year(w) + check_restated_scale(w) + check_revenue_restated(w) + check_profit_restated(w)
               + check_currency_switch(w, tickers)
-              + check_currency_vs_yahoo(w, tickers) + check_currency_blip(w) + check_market_value(w, tickers)
+              + check_currency_vs_yahoo(w, tickers) + check_scale_vs_other_currency(w, tickers)
+              + check_currency_blip(w) + check_market_value(w, tickers)
               + check_vs_assets(w, tickers) + check_newest_flows(w) + check_one_report(w, ids, put_back=put_back)
               + check_profit_gap(w, ids, put_back=put_back))
     y = compare_yahoo(w, tickers)

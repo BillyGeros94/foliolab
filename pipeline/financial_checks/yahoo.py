@@ -82,6 +82,29 @@ def check_currency_vs_yahoo(w: pd.DataFrame, tickers: dict) -> list[dict]:
     return out
 
 
+def check_scale_vs_other_currency(w: pd.DataFrame, tickers: dict) -> list[dict]:
+    """A scale the build took from Yahoo while Yahoo's statements are in another currency (D103: Pexip's kroner reports
+    were divided by 10 against Yahoo's US dollars, about 10 kroner each: every amount of five years a tenth of the
+    report's). The rule lives in a build file; this check catches its next such slip. A figure a reviewed value fix
+    has settled is left out. A warning, never explained by a rule."""
+    out = []
+    note = w.correction.fillna("")
+    x = w[note.str.contains(r"(?:scale|div100|div1000|x0\.|x10)", regex=True) & note.str.contains("Yahoo")
+          & ~note.str.contains("value_fix")]
+    for cid, g in x.groupby("company_id"):
+        y = read_yahoo(YAHOO, str(tickers.get(cid)))
+        ycur = (y or {}).get("info", {}).get("financialCurrency")
+        if not ycur:
+            continue
+        for r in g.itertuples():
+            ours = str(r.unit).split("/")[0]
+            if ours and ours != ycur:
+                out.append(issue("scale_vs_other_currency", "warning", cid, r.fiscal_year_end, r.metric,
+                                 f"its scale was set against Yahoo ({r.correction}), but Yahoo's statements are in {ycur} "
+                                 f"and this figure in {ours}: a currency gap can pass for a power of ten"))
+    return out
+
+
 PB_RANGE = (0.02, 200)       # market value / book equity: a real company sits far inside this (median 1.75)
 
 

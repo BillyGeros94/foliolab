@@ -44,6 +44,9 @@ ALIASES = Path("reference/company_aliases.csv")      # reviewed brand and former
 LINKS = Path("reference/company_links.csv")          # reviewed same-company links the pipeline does not detect
 SPLIT_KINDS = Path("reference/split_kinds.csv")      # reviewed Yahoo events that are not what their ratio says (D82)
 SHARE_BASIS = Path("reference/share_basis.csv")      # reviewed: a report's per-share figures on the basis of another date (D103)
+ADS_RATIOS = Path("reference/ads_ratios.csv")        # reviewed: ordinary shares per depositary share of an ADR listing (D103)
+VALUATION_WITHHELD = Path("reference/valuation_withheld.csv")   # reviewed: years whose share basis no source settles (D103)
+HISTORY_DAYS = 120         # Yahoo's share count at a year end: the nearest within this many days
 YAHOO = paths.YAHOO_INFO
 RATE_GAP_DAYS = 10                          # rates must reach within this of a fiscal year's start and end
 
@@ -235,6 +238,33 @@ DOCS |= macro_tables.DOCS
 log = logging.getLogger("build_serving")
 
 
+def shares_history(con: duckdb.DuckDBPyConnection) -> None:
+    """Yahoo's share count over time (the full database's shares_outstanding), for the share check of each year (D103).
+    A database without it gives an empty table: the check then falls back to the listing's count alone."""
+    has = con.execute("SELECT count(*) FROM duckdb_tables() WHERE database_name = 'src' AND table_name = 'shares_outstanding'").fetchone()[0]
+    con.execute("CREATE OR REPLACE TEMP TABLE shares_hist (company_id VARCHAR, date DATE, shares DOUBLE)")
+    if has:
+        con.execute("INSERT INTO shares_hist SELECT company_id, date::DATE, shares FROM src.shares_outstanding WHERE shares > 0")
+
+
+def ads_ratios(con: duckdb.DuckDBPyConnection, path: Path = ADS_RATIOS) -> None:
+    """Reviewed ADR ratios: the listing (and its price) is per depositary share, the report counts ordinary shares."""
+    con.execute("CREATE OR REPLACE TEMP TABLE ads (company_id VARCHAR, ratio DOUBLE)")
+    if path.exists():
+        rv = pd.read_csv(path, dtype={"company_id": str}).dropna(subset=["company_id", "shares_per_ads"])
+        rv = rv[rv.shares_per_ads.astype(float) > 0]
+        con.executemany("INSERT INTO ads VALUES (?, ?)", [(c, float(r)) for c, r in zip(rv.company_id, rv.shares_per_ads)])
+
+
+def valuation_withheld(con: duckdb.DuckDBPyConnection, path: Path = VALUATION_WITHHELD) -> None:
+    """Reviewed company-years left without market measures: the share count behind them is not settled by any source
+    (data quality over coverage). Columns: company_id, fiscal_year, reason."""
+    con.execute("CREATE OR REPLACE TEMP TABLE withheld_years (company_id VARCHAR, fiscal_year INTEGER)")
+    if path.exists():
+        rv = pd.read_csv(path, dtype={"company_id": str}).dropna(subset=["company_id", "fiscal_year"])
+        con.executemany("INSERT INTO withheld_years VALUES (?, ?)", [(c, int(y)) for c, y in zip(rv.company_id, rv.fiscal_year)])
+
+
 def build_company_years(con: duckdb.DuckDBPyConnection) -> None:
     """company_years and companies.market_value from the tables already built (figures, prices, rates)."""
     cur_metrics = [m for m, u in con.execute("SELECT metric, unit_kind FROM metrics ORDER BY rowid").fetchall()
@@ -269,11 +299,37 @@ def build_company_years(con: duckdb.DuckDBPyConnection) -> None:
         WHERE shares_source = 'net income / EPS' AND next / prev BETWEEN 0.9 AND 1.11
           AND abs(ln(shares / prev)) > ln({SHARES_STABLE[1]})) x
         WHERE w.company_id = x.company_id AND w.fiscal_year = x.fiscal_year""")
-    # whose share count is a market value's: the latest shares against the listing's
+    # optional inputs (D103): tests and old databases may lack them
+    con.execute("CREATE TEMP TABLE IF NOT EXISTS shares_hist (company_id VARCHAR, date DATE, shares DOUBLE)")
+    con.execute("CREATE TEMP TABLE IF NOT EXISTS ads (company_id VARCHAR, ratio DOUBLE)")
+    con.execute("CREATE TEMP TABLE IF NOT EXISTS withheld_years (company_id VARCHAR, fiscal_year INTEGER)")
+    # whose share count is a market value's: the latest shares against the listing's (an ADR's listing counts depositary
+    # shares, each standing for `ratio` ordinary ones)
     con.execute(f"""CREATE TEMP TABLE shares_ok AS
         SELECT c.company_id FROM companies c
         JOIN (SELECT company_id, arg_max(shares, fiscal_year) AS shares FROM w WHERE shares > 0 GROUP BY 1) s USING (company_id)
-        WHERE c.listed_shares > 0 AND s.shares / c.listed_shares BETWEEN {lo} AND {hi}""")
+        LEFT JOIN ads a USING (company_id)
+        WHERE c.listed_shares > 0 AND s.shares / (c.listed_shares * coalesce(a.ratio, 1.0)) BETWEEN {lo} AND {hi}""")
+    # or, year by year, against Yahoo's own count at that year end on today's basis (D103: the listing's count of today
+    # fails every company that issued, merged or split since; 681 had no valuations at all). Not for ADRs: Yahoo's
+    # history counts depositary shares, whose unit may have changed.
+    has_splits = con.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'splits' AND NOT temporary").fetchone()[0]
+    after = ("coalesce((SELECT product(s.share_ratio) FROM splits s WHERE s.company_id = h.company_id AND s.date > h.date), 1.0)"
+             if has_splits else "1.0")
+    # Yahoo's count lags a split (D103: Polestar's 1-for-30 of 2025-12-09 beside a year-end count still on the old basis,
+    # EUR 50bn for 0.4bn): no year whose count is read within HISTORY_DAYS of a split
+    near_split = (f"""AND NOT EXISTS (SELECT 1 FROM splits s WHERE s.company_id = h.company_id AND s.share_ratio <> 1
+                                      AND s.date BETWEEN h.date - {HISTORY_DAYS} AND h.date + {HISTORY_DAYS})"""
+                  if has_splits else "")
+    con.execute(f"""CREATE TEMP TABLE year_ok AS
+        WITH h AS (SELECT w.company_id, w.fiscal_year, w.shares, x.shares AS yahoo, x.date
+                   FROM w JOIN shares_hist x ON x.company_id = w.company_id
+                        AND x.date BETWEEN w.fiscal_year_end - {HISTORY_DAYS} AND w.fiscal_year_end + {HISTORY_DAYS}
+                   WHERE w.shares > 0 AND w.company_id NOT IN (SELECT company_id FROM ads)
+                   QUALIFY row_number() OVER (PARTITION BY w.company_id, w.fiscal_year
+                                              ORDER BY abs(date_diff('day', x.date, w.fiscal_year_end)), x.date) = 1)
+        SELECT h.company_id, h.fiscal_year FROM h
+        WHERE h.shares / (h.yahoo * {after}) BETWEEN {lo} AND {hi} {near_split}""")
     s_lo, s_hi = SHARES_STABLE
     con.execute(f"""CREATE TEMP TABLE stable AS
         WITH s AS (SELECT company_id, fiscal_year, shares,
@@ -285,10 +341,12 @@ def build_company_years(con: duckdb.DuckDBPyConnection) -> None:
           AND (next IS NULL OR next / shares BETWEEN {s_lo} AND {s_hi})""")
     con.execute(f"""CREATE TEMP TABLE mv AS
         WITH px AS (SELECT w.company_id, w.fiscal_year, w.currency, m.price_date,
-                           -- the price per share on today's share basis, the basis of w.shares (D82)
-                           m.close_eur * m.share_basis_factor AS close_eur
+                           -- the price per share on today's share basis, the basis of w.shares (D82); an ADR's price
+                           -- is per depositary share: per ordinary share it is divided by the ratio (D103)
+                           m.close_eur * m.share_basis_factor / coalesce(a.ratio, 1.0) AS close_eur
                     FROM w JOIN prices_monthly m ON m.company_id = w.company_id
                          AND m.price_date BETWEEN w.fiscal_year_end - {PRICE_DAYS} AND w.fiscal_year_end + {PRICE_DAYS}
+                    LEFT JOIN ads a ON a.company_id = w.company_id
                     QUALIFY row_number() OVER (PARTITION BY w.company_id, w.fiscal_year
                                                ORDER BY abs(date_diff('day', m.price_date, w.fiscal_year_end)), m.price_date) = 1),
              rated AS (SELECT px.*, CASE WHEN px.currency = 'EUR' THEN 1.0 ELSE r.per_eur END AS rate
@@ -296,9 +354,16 @@ def build_company_years(con: duckdb.DuckDBPyConnection) -> None:
         SELECT w.company_id, w.fiscal_year, rated.price_date,
                rated.close_eur * w.shares AS mv_eur, rated.close_eur * w.shares * rated.rate AS mv_rep,
                w.r_net_income, coalesce(w.r_equity_parent, w.r_total_equity) AS r_equity, w.r_revenue, w.r_dividends_paid
-        FROM w JOIN rated USING (company_id, fiscal_year) JOIN shares_ok USING (company_id)
-        JOIN stable USING (company_id, fiscal_year)
-        WHERE w.shares > 0 AND rated.rate IS NOT NULL AND rated.close_eur > 0""")
+        FROM w JOIN rated USING (company_id, fiscal_year)
+        WHERE w.shares > 0 AND rated.rate IS NOT NULL AND rated.close_eur > 0
+          AND NOT EXISTS (SELECT 1 FROM withheld_years k WHERE k.company_id = w.company_id AND k.fiscal_year = w.fiscal_year)
+          -- the average count stands for the year-end one: stable against both neighbouring years, or Yahoo's own count
+          -- at the year end agrees with it (D103: what the stability guard infers, measured; a merger or listing year
+          -- no longer takes every year out: Smurfit Westrock, Reddit)
+          AND (EXISTS (SELECT 1 FROM stable k WHERE k.company_id = w.company_id AND k.fiscal_year = w.fiscal_year)
+               OR EXISTS (SELECT 1 FROM year_ok k WHERE k.company_id = w.company_id AND k.fiscal_year = w.fiscal_year))
+          AND (w.company_id IN (SELECT company_id FROM shares_ok)
+               OR EXISTS (SELECT 1 FROM year_ok k WHERE k.company_id = w.company_id AND k.fiscal_year = w.fiscal_year))""")
     con.execute(f"""CREATE TABLE company_years AS
         WITH m AS (SELECT *, CASE WHEN r_equity > 0 THEN mv_rep / r_equity END AS pb_raw FROM mv)
         SELECT w.company_id, w.fiscal_year, w.fiscal_year_end, w.currency,
@@ -692,6 +757,9 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
                                  || replace(filing_id, '-', '') || '/' || filing_id || '-index.htm'
                             WHEN {link} LIKE '/%' THEN 'https://filings.xbrl.org' || {link} ELSE {link} END AS url
                        FROM src.filings""")
+        shares_history(con)
+        ads_ratios(con)
+        valuation_withheld(con)
         build_company_years(con)
         macro_tables.copy_to_serving(con)
         for table, (text, cols) in DOCS.items():

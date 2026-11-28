@@ -467,6 +467,88 @@ def test_a_derived_share_count_that_spikes_for_one_year_is_not_shown():
     assert got == [(2021, 100.0, "net income / EPS"), (2022, None, None), (2023, 102.0, "net income / EPS")]
 
 
+def _valuation_db(listed, history=None, ads=None, withheld=None):
+    """One company, years 2022-2023 (100 shares, profit 50, price 10), for the D103 share checks."""
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE metrics AS SELECT * FROM (VALUES ('net_income', 'Net income', 'flow', 'currency'),
+        ('shares_weighted_basic', 'Shares', 'flow', 'shares'), ('total_equity', 'Total equity', 'stock', 'currency'),
+        ('revenue', 'Revenue', 'flow', 'currency'), ('dividends_paid', 'Dividends paid', 'flow', 'currency'))
+        t(metric, label, kind, unit_kind)""")
+    con.execute("""CREATE TABLE figures (company_id VARCHAR, fiscal_year INT, fiscal_year_end DATE, metric VARCHAR,
+                   value DOUBLE, currency VARCHAR, value_eur DOUBLE, split_factor DOUBLE)""")
+    rows = []
+    for y in (2022, 2023):
+        end = date(y, 12, 31)
+        rows += [("C", y, end, "net_income", 50.0, "EUR", 50.0, 1.0), ("C", y, end, "shares_weighted_basic", 100.0, "EUR", None, 1.0),
+                 ("C", y, end, "total_equity", 400.0, "EUR", 400.0, 1.0)]
+    con.executemany("INSERT INTO figures VALUES (?,?,?,?,?,?,?,?)", rows)
+    con.execute(f"CREATE TABLE companies AS SELECT 'C' AS company_id, {listed} AS listed_shares")
+    con.execute("""CREATE TABLE prices_monthly (company_id VARCHAR, month DATE, price_date DATE, close_eur DOUBLE,
+                   split_factor DOUBLE, share_basis_factor DOUBLE)""")
+    for y in (2022, 2023):
+        con.execute("INSERT INTO prices_monthly VALUES ('C', ?, ?, 10.0, 1.0, 1.0)", [date(y, 12, 1), date(y, 12, 30)])
+    con.execute("CREATE TABLE fx_rates (date DATE, currency VARCHAR, per_eur DOUBLE)")
+    con.execute("CREATE TEMP TABLE shares_hist (company_id VARCHAR, date DATE, shares DOUBLE)")
+    for d, n in (history or []):
+        con.execute("INSERT INTO shares_hist VALUES ('C', ?, ?)", [d, n])
+    con.execute("CREATE TEMP TABLE ads (company_id VARCHAR, ratio DOUBLE)")
+    if ads:
+        con.execute("INSERT INTO ads VALUES ('C', ?)", [ads])
+    con.execute("CREATE TEMP TABLE withheld_years (company_id VARCHAR, fiscal_year INTEGER)")
+    for y in (withheld or []):
+        con.execute("INSERT INTO withheld_years VALUES ('C', ?)", [y])
+    bs.build_company_years(con)
+    return dict(((y, (pe, mv)) for y, pe, mv in con.execute(
+        "SELECT fiscal_year, round(pe, 6), round(market_value, 6) FROM company_years ORDER BY 1").fetchall()))
+
+
+def test_valuations_by_the_share_count_of_each_year_end():
+    """D103: the company issued shares after 2023 (today's listing 200 against its 100): the listing alone left every year
+    out; Yahoo's own count at each year end (100) lets them in, and a year whose count disagrees stays out."""
+    assert _valuation_db(200.0) == {2022: (None, None), 2023: (None, None)}                       # before: all out
+    got = _valuation_db(200.0, history=[(date(2022, 12, 28), 100.0), (date(2023, 12, 29), 102.0)])
+    assert got == {2022: (20.0, 1000.0), 2023: (20.0, 1000.0)}                                  # 10 x 100 / 50
+    got = _valuation_db(200.0, history=[(date(2022, 12, 28), 100.0), (date(2023, 12, 29), 300.0)])
+    assert got[2022] == (20.0, 1000.0) and got[2023] == (None, None)                            # 2023's count disagrees
+
+
+def test_no_valuation_from_a_price_far_from_the_year_end():
+    """D103 slip caught by its own trial: a join put between the price join and its date window let a year take the
+    nearest price of any year (Sony Financial's 2017 from 2025). Only a price within PRICE_DAYS counts, ADR or not."""
+    for ads in (None, 5.0):
+        con = duckdb.connect()
+        _ = _valuation_db  # the same tables, with the prices moved two years on
+        got = _valuation_db(100.0 if ads is None else 20.0, ads=ads)
+        assert got[2022][1] is not None                                         # near prices: valued
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE metrics AS SELECT * FROM (VALUES ('net_income', 'Net income', 'flow', 'currency'),
+        ('shares_weighted_basic', 'Shares', 'flow', 'shares')) t(metric, label, kind, unit_kind)""")
+    con.execute("""CREATE TABLE figures (company_id VARCHAR, fiscal_year INT, fiscal_year_end DATE, metric VARCHAR,
+                   value DOUBLE, currency VARCHAR, value_eur DOUBLE, split_factor DOUBLE)""")
+    con.executemany("INSERT INTO figures VALUES ('C', 2022, ?, ?, ?, 'EUR', ?, 1.0)",
+                    [(date(2022, 12, 31), "net_income", 50.0, 50.0), (date(2022, 12, 31), "shares_weighted_basic", 100.0, None)])
+    con.execute("CREATE TABLE companies AS SELECT 'C' AS company_id, 100.0 AS listed_shares")
+    con.execute("""CREATE TABLE prices_monthly (company_id VARCHAR, month DATE, price_date DATE, close_eur DOUBLE,
+                   split_factor DOUBLE, share_basis_factor DOUBLE)""")
+    con.execute("INSERT INTO prices_monthly VALUES ('C', '2024-12-01', '2024-12-30', 10.0, 1.0, 1.0)")
+    con.execute("CREATE TABLE fx_rates (date DATE, currency VARCHAR, per_eur DOUBLE)")
+    con.execute("CREATE TEMP TABLE ads (company_id VARCHAR, ratio DOUBLE)")
+    bs.build_company_years(con)
+    assert con.execute("SELECT market_value FROM company_years").fetchall() == [(None,)]
+
+
+def test_an_adr_is_valued_per_ordinary_share():
+    """D103: the listing counts 20 depositary shares at 10 each, each for 5 ordinary shares (100 in the report): the
+    price per ordinary share is 2, the market value 200, never 10 x 100."""
+    assert _valuation_db(20.0) == {2022: (None, None), 2023: (None, None)}                        # 100 / 20: left out
+    assert _valuation_db(20.0, ads=5.0) == {2022: (4.0, 200.0), 2023: (4.0, 200.0)}
+    # Yahoo's history counts depositary shares: never used for an ADR
+    assert _valuation_db(20.0, history=[(date(2023, 12, 29), 100.0)], ads=5.0)[2023] == (4.0, 200.0)
+    # a reviewed withheld year stays without market measures, the other years keep theirs
+    got = _valuation_db(20.0, ads=5.0, withheld=[2022])
+    assert got[2022] == (None, None) and got[2023] == (4.0, 200.0)
+
+
 def test_per_share_figures_withheld_when_no_basis_holds():
     """D83: two reverse splits in our years and a share count spanning x10,000 on today's basis (a serial
     reverse-splitter): EPS and shares go; revenue stays. One reverse split and a steady count: kept."""

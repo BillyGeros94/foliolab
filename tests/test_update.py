@@ -62,6 +62,7 @@ def sandbox(tmp_path, monkeypatch):
     b = tmp_path / "backup"
     files = {"FIN": tmp_path / "financials.parquet", "DROPPED": tmp_path / "dropped.csv", "ISSUES": tmp_path / "issues.csv",
              "SUMMARY": tmp_path / "summary.txt", "HELD": tmp_path / "held.csv", "HELD_FIGURES": tmp_path / "held.parquet",
+             "HELD_FP": tmp_path / "held_fingerprints.csv", "HELD_DROPPED": tmp_path / "held_dropped.csv",
              "BACKUP": b, "BUILDING": b / "IN_PROGRESS", "UNI_BACKUP": b / "universe", "UNI_CHANGING": b / "universe" / "IN_PROGRESS",
              "LOCK": tmp_path / "update.lock", "MANIFEST_BEFORE": b / "esef_manifest_before.csv"}
     for k, v in files.items():
@@ -78,6 +79,9 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(build_cache, "rules_fingerprint", lambda: "R1")
     (tmp_path / "rules.txt").write_text("R1")
     monkeypatch.setattr(update.logs, "setup", lambda: None)
+    # the held companies' input fingerprints: from the stored ones here (never the real company list)
+    monkeypatch.setattr(update, "held_fingerprints", lambda held: pd.DataFrame(
+        {"company_id": sorted(held), "fingerprint": [f"in:{c}" for c in sorted(held)], "rules": "R1"}))
     calls, actions = [], {}
 
     def run(module, *args):
@@ -100,6 +104,35 @@ def stop(msg="failed"):
     def f():
         raise update.UpdateStopped(msg)
     return f
+
+
+def test_a_held_company_with_unchanged_inputs_is_not_built_again(sandbox, monkeypatch):
+    """D103: A was held with inputs 'in:A'; the store still has its published fingerprint 'old'. Unchanged inputs: the
+    store gets 'in:A' (the build skips A) and A's held figures stand in for a rebuild. Changed inputs, or new shared
+    rules: built again as before."""
+    f = sandbox.files
+    pd.DataFrame({"company_id": ["A", "B"], "fingerprint": ["old", "fb"]}).to_csv(build_cache.STORE, index=False)
+    pd.DataFrame({"company_id": ["A"], "fingerprint": ["in:A"], "rules": ["R1"]}).to_csv(f["HELD_FP"], index=False)
+    fig = lambda cid, v: pd.DataFrame({"company_id": [cid], "fiscal_year_end": ["2024-12-31"], "metric": ["revenue"], "value": [v]})
+    fig("A", 999.0).to_parquet(f["HELD_FIGURES"], index=False)
+    pd.concat([fig("A", 1.0), fig("B", 2.0)]).to_parquet(f["FIN"], index=False)
+    assert update.reuse_held() == {"A": "in:A"}
+    assert update._fingerprints(build_cache.STORE).to_dict() == {"A": "in:A", "B": "fb"}
+    assert update.take_held_figures({"A": "in:A"}, update._fingerprints(build_cache.STORE)) == 1
+    got = pd.read_parquet(f["FIN"]).set_index("company_id").value.to_dict()
+    assert got == {"A": 999.0, "B": 2.0}                                    # the held build's figure, B untouched
+    # the build rebuilt A after all (its fingerprint is not the held one): its new figures stay
+    pd.concat([fig("A", 5.0), fig("B", 2.0)]).to_parquet(f["FIN"], index=False)
+    assert update.take_held_figures({"A": "in:A"}, pd.Series({"A": "in:A2", "B": "fb"})) == 0
+    assert pd.read_parquet(f["FIN"]).set_index("company_id").value["A"] == 5.0
+    # inputs changed since A was held: nothing reused
+    pd.DataFrame({"company_id": ["A", "B"], "fingerprint": ["old", "fb"]}).to_csv(build_cache.STORE, index=False)
+    monkeypatch.setattr(update, "held_fingerprints", lambda held: pd.DataFrame(
+        {"company_id": ["A"], "fingerprint": ["in:A-changed"], "rules": "R1"}))
+    assert update.reuse_held() == {} and update._fingerprints(build_cache.STORE)["A"] == "old"
+    # the shared rules changed since: nothing reused
+    pd.DataFrame({"company_id": ["A"], "fingerprint": ["in:A"], "rules": ["R0"]}).to_csv(f["HELD_FP"], index=False)
+    assert update.reuse_held() == {}
 
 
 def test_downloads_run_in_order_before_the_build(sandbox):
