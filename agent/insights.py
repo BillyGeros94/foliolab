@@ -6,6 +6,8 @@ The writer (agent/agent.py) turns them into a short interpretation; it may only 
 the table, so the commentary is as exact as the answer. No causes from outside the data, no advice, no forecasts.
 """
 
+import re
+
 import duckdb
 
 from agent import analytics
@@ -222,10 +224,49 @@ def _ratio(a, vals, names, con):
 
 def _growth(a, vals, names, con):
     pts = _series(a.rows)
+    out = []
     if len(pts) >= 2:
-        return [f"The gap between the fastest, {names.get(pts[0][0])} ({pct(pts[0][1])}), and the slowest shown, "
-                f"{names.get(pts[-1][0])} ({pct(pts[-1][1])}), is {pp(pts[0][1] - pts[-1][1])}."]
-    return []
+        out.append(f"The gap between the fastest, {names.get(pts[0][0])} ({pct(pts[0][1])}), and the slowest shown, "
+                   f"{names.get(pts[-1][0])} ({pct(pts[-1][1])}), is {pp(pts[0][1] - pts[-1][1])}.")
+    out += _currency_effect(a, pts, names, con)
+    return out
+
+
+def _currency_effect(a, pts, names, con) -> list[str]:
+    """D95: growth is measured in the reporting currency; the same rate from the EUR figures shows what the exchange
+    rate added or took away, named only where it differs by half a point or more."""
+    m = re.search(r"(\d{4})-(\d{4})$", a.title or "")
+    if con is None or not m or "|" in (pts[0][0] if pts else "|"):
+        return []
+    frm, to = int(m.group(1)), int(m.group(2))
+    yrs = to - frm
+    out = []
+    for cid, g in pts[:3]:
+        r = con.execute("""SELECT max(value_eur) FILTER (WHERE fiscal_year = ?), max(value_eur) FILTER (WHERE fiscal_year = ?),
+                                  any_value(currency) FROM figures WHERE company_id = ? AND metric = ?""",
+                        [frm, to, cid, a.params["metric"]]).fetchone()
+        e0, e1, cur = r
+        if not cur or cur == "EUR" or not e0 or not e1 or e0 <= 0 or e1 <= 0:
+            continue
+        ge = (e1 / e0) ** (1 / yrs) - 1 if yrs > 1 else e1 / e0 - 1
+        if abs(ge - g) >= 0.005:
+            out.append(f"In euros, {names.get(cid)}'s growth is {pct(ge)} against {pct(g)} in {cur}: the exchange rate "
+                       f"{'added' if ge > g else 'took away'} {pp(abs(ge - g))[1:]}.")
+    return out
+
+
+def _mcap_rank(con, cid, names) -> str:
+    """D95: where the company's market value today ranks among the companies of its region."""
+    if con is None:
+        return ""
+    r = con.execute("""WITH v AS (SELECT c.company_id, c.market_value, k.region FROM companies c JOIN countries k USING (country)
+                                  WHERE c.company_id = c.canonical_id AND c.market_value > 0)
+                       SELECT (SELECT count(*) + 1 FROM v x WHERE x.region = v.region AND x.market_value > v.market_value),
+                              (SELECT count(*) FROM v x WHERE x.region = v.region), region
+                       FROM v WHERE company_id = ?""", [cid]).fetchone()
+    if not r:
+        return ""
+    return f"{names.get(cid, cid)}'s market value today ranks {r[0]:,} of {r[1]:,} companies in {r[2]}."
 
 
 def _group(a, vals, names, con):
@@ -278,11 +319,14 @@ def _valuation(a, vals, names, con):
         return []
     last_year = max(k.split("|")[1] for k, _ in pts)
     pe = {k.split("|")[0]: v for k, v in pts if k.endswith(last_year)}
+    out = []
     if len(pe) >= 2:
         hi, lo = max(pe, key=pe.get), min(pe, key=pe.get)
-        return [f"In {last_year} the market paid {pe[hi]:.1f} times earnings for {names.get(hi)} against {pe[lo]:.1f} for "
-                f"{names.get(lo)}, a difference of {pe[hi] - pe[lo]:.1f}."]
-    return []
+        out.append(f"In {last_year} the market paid {pe[hi]:.1f} times earnings for {names.get(hi)} against {pe[lo]:.1f} for "
+                   f"{names.get(lo)}, a difference of {pe[hi] - pe[lo]:.1f}.")
+    for cid in list(dict.fromkeys(k.split("|")[0] for k, _ in pts))[:2]:
+        out.append(_mcap_rank(con, cid, names))
+    return out
 
 
 def _snapshot(a, vals, names, con):
@@ -305,6 +349,8 @@ def _snapshot(a, vals, names, con):
     if du:
         out.append(f"Return on equity {du['roe']:.1%} = net margin {du['net_margin']:.1%} x asset turnover "
                    f"{du['asset_turnover']:.2f} x leverage {du['leverage']:.2f}.")
+    if a.params.get("company"):
+        out.append(_mcap_rank(con, a.params["company"], names))
     return out
 
 

@@ -190,7 +190,8 @@ def _snapshot(a, p, rows, vals, names):
             tiles.append(Tile(vals.metrics[m][0], money(d[m], "EUR")))
     if d.get("revenue") and d.get("net_income") is not None and d["revenue"] > 0:
         tiles.append(Tile("Net margin", f"{d['net_income'] / d['revenue']:.1%}"))
-    return Layout(tiles=tiles, lead="table", show_chart=False)
+    # D95: the common-size chart (the year's lines as % of revenue) beside the table; the table still leads
+    return Layout(tiles=tiles, lead="table", show_chart=a.chart is not None)
 
 
 def _table_first(a, p, rows, vals, names):

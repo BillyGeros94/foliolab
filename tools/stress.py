@@ -154,7 +154,9 @@ def kill() -> int:
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env())
         t = time.time()
         while not running(phase):
-            if p.poll() is not None or time.time() - t > 3600:
+            # 2 h: an update now runs the checks twice (again after holding companies back), about 30 min each on the
+            # 4 GB laptop; the old 1 h let the third phase time out with the update still working (2026-11-29)
+            if p.poll() is not None or time.time() - t > 7200:
                 return result(False, f"{phase} never started (update exit {p.returncode})")
             time.sleep(2)
         time.sleep(20)                                   # well inside the step

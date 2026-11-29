@@ -50,9 +50,33 @@ class Answer:
     text: str = ""                       # the plain template sentence (the writer may replace it, step 6)
 
 
+FY_COMPARED = {"compare_companies", "growth_compare", "ratio_trend", "valuation", "price_history"}
+TREND = "5-year trend"      # a table column of numbers lists: drawn as a sparkline by the app, left out of the writer's table
+MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+          "November", "December"]
+
+
+def fiscal_year_note(con, cids) -> str:
+    """D95: companies compared year by year whose fiscal years end in different months: said, since fiscal 2024 is then
+    not the same twelve months for each (Toyota's ends in March, BMW's in December)."""
+    rows = con.execute(f"""SELECT company_id, arg_max(month(fiscal_year_end), fiscal_year) AS m FROM figures
+                           WHERE company_id IN ({ids(cids)}) GROUP BY 1""").fetchall()
+    got = {c: m for c, m in rows if m}
+    months = {c: got[c] for c in cids if c in got}          # in the question's order
+    if len(set(months.values())) < 2:
+        return ""
+    nm = names(con, list(months))
+    return ("Fiscal years end in different months: " + ", ".join(f"{nm[c]} ({MONTHS[m - 1]})" for c, m in months.items())
+            + "; each company's own fiscal years are compared.")
+
+
 def run(con: duckdb.DuckDBPyConnection, vals: Values, template: str, params: dict, mode: str = "light") -> Answer:
     p = validate(template, params, vals)
     a = FUNCS[template](con, vals, p, mode)
+    if template in FY_COMPARED and len(p.get("companies") or []) >= 2 and a.kind == "answer":
+        note = fiscal_year_note(con, p["companies"])
+        if note:
+            a.notes.append(note)
     if p.get("group"):                   # a group only partly in the data says so: never answered as if whole
         have = {r[0] for r in con.execute("SELECT DISTINCT country FROM companies").fetchall()}
         missing = [m for m in GROUP_MEMBERS[p["group"]] if m not in have]
@@ -283,8 +307,18 @@ def company_snapshot(con, vals, p, mode):
             "total_assets": "total assets"}
     got = {r.metric: r for r in df.itertuples()}
     parts = [f"{t} {money(got[k].amount, cur, got[k].unit_kind)}" for k, t in keys.items() if k in got]
+    # D95: common size - each income and cash line as a share of revenue (not for banks: no revenue line)
+    chart = None
+    rev = got.get("revenue")
+    if rev is not None and pd.notna(rev.amount) and rev.amount > 0:
+        lines = [(m, l) for m, l in (("operating_income", "Operating income"), ("profit_before_tax", "Profit before tax"),
+                                     ("net_income", "Net income"), ("operating_cash_flow", "Operating cash flow"),
+                                     ("capex", "Capex")) if m in got and pd.notna(got[m].amount)]
+        if len(lines) >= 2:
+            chart = charts.common_size([("Revenue", 1.0)] + [(l, got[m].amount / rev.amount) for m, l in lines],
+                                       f"{name}: fiscal {year} as % of revenue", mode=mode)
     return Answer("company_snapshot", p | {"year": year, "currency": cur}, title, table=table,
-                  rows=[(r.metric, r.amount) for r in df.itertuples() if pd.notna(r.amount)],
+                  rows=[(r.metric, r.amount) for r in df.itertuples() if pd.notna(r.amount)], chart=chart,
                   sources=sources(con, [(cid, f) for f in df.filing_id]), sql=[sql],
                   text=f"{name}, fiscal {year}: " + ", ".join(parts) + "." if parts else title)
 
@@ -408,8 +442,13 @@ def compare_companies(con, vals, p, mode):
         if int(df.fiscal_year.min()) > frm:
             notes.append(f"No figures before {df.fiscal_year.min()} for these companies.")
         val = {(c, str(y)): a for c, y, a in zip(df.company_id, df.fiscal_year, df.amount)}
-        chart = charts.line({nm[c]: [(y, val.get((c, y))) for y in years] for c in present}, title,
-                            f"{lab}{shown_cur}", mode=mode)
+        series = {nm[c]: [(y, val.get((c, y))) for y in years] for c in present}
+        if len(years) == 2:                               # D95: two years - a slope chart
+            chart = charts.slope(series, title, f"{lab}{shown_cur}", mode=mode)
+        elif len(present) >= 4 and len(years) >= 3:       # D95: many companies over the years - their rank
+            chart = charts.bump(series, f"{lab}: rank among the companies compared, {_span(df.fiscal_year)}", mode=mode)
+        else:
+            chart = charts.line(series, title, f"{lab}{shown_cur}", mode=mode)
     last = df[df.fiscal_year == df.fiscal_year.max()].sort_values("amount", ascending=False)
     text = f"{lab} in fiscal {last.fiscal_year.iloc[0]}: " + ", ".join(
         f"{nm[r.company_id]} {money(r.amount, cur, unit)}" for r in last.itertuples()) + "."
@@ -501,6 +540,14 @@ def _ranking_metric(con, vals, p, n, order, where, group, word, mode):
                           "Notes": ["; ".join(x for x in (rate_note(r, cur), flags(r)) if x) for r in df.itertuples()]})
     if p["show_share"]:
         _add_share(con, df, table, where, notes, col, year=year)
+    # D95: a sparkline per company - its EUR figure over the five years to the ranked one (a list the app draws)
+    tr = con.execute(f"""SELECT company_id, fiscal_year, value_eur FROM figures WHERE metric = {q(metric)}
+                         AND company_id IN ({ids(df.company_id)}) AND fiscal_year BETWEEN {year - 4} AND {year}
+                         AND value_eur IS NOT NULL""").fetchall()
+    by = {(c, y): v for c, y, v in tr}
+    trend = [[by[(c, y)] for y in range(year - 4, year + 1) if (c, y) in by] for c in df.company_id]
+    if sum(len(t) >= 2 for t in trend) >= 2:
+        table[TREND] = [t if len(t) >= 2 else None for t in trend]
     chart = _share_chart(df, p, title, mode) or charts.bars(list(zip(df.name, df.amount)), title, f"{lab}{shown_cur}", mode=mode)
     text = (f"The {word} {group} by {lab.lower()} in fiscal {year}: "
             + ", ".join(f"{r.name} ({money(r.amount, cur, unit)})" for r in df.head(3).itertuples())
@@ -892,10 +939,11 @@ def price_history(con, vals, p, mode):
         freq = "monthly"
         notes.append("Daily prices are not available right now: monthly closes shown.")
     frames, sqls = [], []
+    unadj = bool(con.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'prices_unadjusted'").fetchone()[0])
     for cid in cids:
         tcur = con.execute(f"SELECT trading_currency FROM companies WHERE company_id = {q(cid)}").fetchone()[0]
         tcur = MINOR_UNITS.get(tcur, tcur)          # prices are stored in major units (GBP, not pence)
-        sql = _price_sql(cid, cur, tcur, freq, frm, to)
+        sql = _price_sql(cid, cur, tcur, freq, frm, to, unadj)
         sqls.append(sql)
         df = con.execute(sql).df().assign(company_id=cid)
         if df.empty:
@@ -940,11 +988,14 @@ def price_history(con, vals, p, mode):
                   notes=notes, sql=sqls, text=text)
 
 
-def _price_sql(cid, cur, tcur, freq, frm, to) -> str:
+def _price_sql(cid, cur, tcur, freq, frm, to, unadjusted: bool = False) -> str:
     if freq == "daily":
         conv = ("p.close" if cur == tcur else
                 "CASE WHEN p.currency = 'EUR' THEN p.close ELSE p.close / r.per_eur END" if cur == "EUR" else
                 "(CASE WHEN p.currency = 'EUR' THEN p.close ELSE p.close / r.per_eur END) * t.per_eur")
+        if unadjusted:      # a split Yahoo left unadjusted: the closes before it on the basis after (D103, as prices_monthly)
+            conv = (f"({conv}) * coalesce((SELECT product(1.0 / x.ratio) FROM prices_unadjusted x "
+                    f"WHERE x.company_id = p.company_id AND x.date > p.date::DATE), 1.0)")
         return f"""SELECT strftime(p.date, '%Y-%m-%d') AS key, p.date AS d, {conv} AS price
                    FROM prices_daily p
                    ASOF LEFT JOIN fx_rates r ON r.currency = p.currency AND r.date <= p.date

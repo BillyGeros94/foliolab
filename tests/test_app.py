@@ -26,6 +26,21 @@ def make(db):
     return _make, con
 
 
+def test_the_interface_in_greek(make):
+    """D84 (2026-11-28): EN | ΕΛ in the top bar turns the app's own words Greek; examples become Greek questions."""
+    _make, _ = make
+    at = _make([])
+    assert any("Examples" in m.value for m in at.markdown)
+    at.session_state["ui_lang"] = "ΕΛ"
+    at.run()
+    assert not at.exception
+    text = " ".join(m.value for m in at.markdown)
+    assert "Παραδείγματα" in text and "Μόνο για ενημέρωση" in text and "Examples" not in text
+    assert at.chat_input[0].placeholder.startswith("Ρωτήστε τον")
+    assert any("Νέα συζήτηση" in b.label for b in at.button)
+    assert any("Σύγκρινε τα έσοδα" in b.label for b in at.button)                 # a Greek example question
+
+
 def test_an_answer_with_chart_table_and_how(make):
     _make, _ = make
     at = _make([route("compare_companies", companies=["A", "B"], metric="revenue", from_year=2023, to_year=2023)])

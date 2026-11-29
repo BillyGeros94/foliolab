@@ -59,14 +59,40 @@ def download(url: str, out: Path) -> None:
     r.raise_for_status()
 
 
+def inner_package(package: Path) -> Path:
+    """A zip that only wraps one report package (Danone's danurd.zip holds danurd.xbri): that package, extracted into
+    its own folder beside it (a file copied out, nothing run); any other file as it is."""
+    import zipfile
+    if not zipfile.is_zipfile(package):
+        return package
+    with zipfile.ZipFile(package) as z:
+        names = [n for n in z.namelist() if not n.endswith("/")]
+        if len(names) != 1 or not names[0].lower().endswith((".xbri", ".zip")):
+            return package
+        out = package.parent / "inner" / Path(names[0]).name
+        if not out.exists():
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(z.read(names[0]))
+        return out
+
+
 def convert(package: Path, out_json: Path) -> None:
     """Arelle: the report package to xBRL-JSON (its saveLoadableOIM plug-in, filings.xbrl.org's own output format)."""
+    package = inner_package(package)
     out_json.parent.mkdir(parents=True, exist_ok=True)
     r = subprocess.run([sys.executable, "-I", "-m", "arelle.CntlrCmdLine", "--file", str(package), "--plugins",
                         "saveLoadableOIM", "--saveLoadableOIM", str(out_json)], capture_output=True, text=True,
                        timeout=ARELLE_MINUTES * 60, stdin=subprocess.DEVNULL)
     if r.returncode != 0 or not out_json.exists():
         raise RuntimeError(f"Arelle could not convert {package.name}: {(r.stderr or r.stdout)[-300:]}")
+
+
+def published(r) -> str:
+    """The reviewed publication date (reference/esef_official.csv 'published'); a row without one cannot be recorded."""
+    d = str(getattr(r, "published", "") or "")
+    if not d or d == "nan":
+        raise RuntimeError(f"no publication date for {r.lei} {r.period_end} in {REFERENCE}: the filed date sets the share basis")
+    return date.fromisoformat(d[:10]).isoformat()
 
 
 def todo(ref: pd.DataFrame, manifest: pd.DataFrame) -> pd.DataFrame:
@@ -96,9 +122,12 @@ def main(argv: list[str] | None = None) -> int:
         row = {"yf_ticker": None if prev is None else prev.yf_ticker, "lei": r.lei,
                "country": None if prev is None else prev.country, "period_end": r.period_end, "period_end_meta": r.period_end,
                "fxo_id": official_id(r.lei, r.period_end), "filing_country": None if prev is None else prev.filing_country,
-               "date_added": date.today().isoformat(), "json_url": r.url,
+               # the report's publication date, never the day we fetched it: the filed date sets the share basis of its
+               # per-share figures (D83); a fetch date made Banca Transilvania's bonus issues count as before (D104)
+               "date_added": None, "json_url": r.url,
                "fy_month": str(int(r.period_end[5:7])), "fy_month_source": "official_report"}
         try:
+            row["date_added"] = published(r)
             if out.exists():
                 raise RuntimeError(f"{out} exists already (another report for that year end): not overwritten")
             if not pkg.exists():

@@ -118,6 +118,60 @@ def line(series: dict, title: str, y_title: str, percent: bool = False, mode: st
     return fig
 
 
+def slope(series: dict, title: str, y_title: str, percent: bool = False, mode: str = "light") -> go.Figure:
+    """D95: two years only - one line per company from the first year to the second, its value written at both ends,
+    so the change is read at a glance. series: {name: [(year0, v0), (year1, v1)]}."""
+    vals = [y for pts in series.values() for _, y in pts]
+    div, suffix = (1.0, "") if percent else scale(vals)
+    colours = _colours(list(series), mode)
+    fmt = (lambda v: f"{v:.1%}") if percent else (lambda v: f"{v:,.1f}")
+    fig = go.Figure()
+    for name, pts in series.items():
+        ys = [None if y is None else y / div for _, y in pts]
+        fig.add_trace(go.Scatter(
+            x=[x for x, _ in pts], y=ys, name=name, mode="lines+markers+text",
+            text=["" if y is None else fmt(y) for y in ys], textposition=["middle left", "middle right"],
+            textfont={"size": 11, "color": THEMES[mode]["ink2"]},
+            line={"width": 2, "color": colours[name]},
+            marker={"size": 9, "color": colours[name], "line": {"width": 2, "color": THEMES[mode]["surface"]}},
+            hovertemplate=f"<b>{name}</b><br>%{{x}}: %{{y:{'.1%' if percent else ',.2f'}}}{' ' + suffix if suffix else ''}<extra></extra>"))
+    _layout(fig, title, mode, legend=len(series) > 1)
+    fig.update_yaxes(title_text=f"{y_title} {suffix}".strip(), **_ticks(percent, div))
+    fig.update_xaxes(type="category", showgrid=False)
+    fig.update_layout(margin={"l": 64, "r": 64})
+    return fig
+
+
+def bump(series: dict, title: str, mode: str = "light") -> go.Figure:
+    """D95: rank over time - many companies of very different sizes read better by their order each year than by
+    their amounts. series: {name: [(year, value), ...]}; rank 1 = the largest that year, at the top."""
+    years = sorted({x for pts in series.values() for x, _ in pts})
+    ranks: dict = {n: {} for n in series}
+    for y in years:
+        here = sorted(((v, n) for n, pts in series.items() for x, v in pts if x == y and v is not None), reverse=True)
+        for r, (_, n) in enumerate(here, 1):
+            ranks[n][y] = r
+    colours = _colours(list(series), mode)
+    fig = go.Figure()
+    for name in series:
+        xs = [y for y in years if y in ranks[name]]
+        fig.add_trace(go.Scatter(
+            x=xs, y=[ranks[name][y] for y in xs], name=name, mode="lines+markers",
+            line={"width": 2, "color": colours[name]},
+            marker={"size": 10, "color": colours[name], "line": {"width": 2, "color": THEMES[mode]["surface"]}},
+            hovertemplate=f"<b>{name}</b><br>%{{x}}: rank %{{y}}<extra></extra>"))
+    _layout(fig, title, mode, legend=True)
+    fig.update_yaxes(title_text="Rank (1 = largest)", autorange="reversed", dtick=1, showgrid=False)
+    fig.update_xaxes(type="category")
+    return fig
+
+
+def common_size(parts: list[tuple[str, float]], title: str, mode: str = "light") -> go.Figure:
+    """D95: an income statement as % of revenue - each line the share of revenue it is, so companies of any size
+    read alike. parts: [(line, share of revenue)], revenue itself first at 100%."""
+    return bars(parts, title, "% of revenue", percent=True, mode=mode, horizontal=True)
+
+
 PROFIT_WORDS = ("peak", "to a loss", "back to profit")
 RATE_WORDS = ("high", "below zero", "back above zero")     # an economy's rate: no profit, no loss
 

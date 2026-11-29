@@ -219,7 +219,9 @@ DOCS = {
         "eps_diluted": "Diluted EPS in the reported currency, on today's share basis.",
         "shares": "Weighted average shares (basic), on today's share basis: as reported, or net income / EPS where the "
                   "report gives EPS only (most European reports).",
-        "shares_source": "'reported' or 'net income / EPS'.",
+        "shares_source": "'reported', 'net income / EPS', 'net income / diluted EPS' (no basic EPS), or 'Yahoo at the "
+                         "year end' (the reports give neither shares nor EPS: Yahoo's own count, the source of today's "
+                         "market value; D103).",
         "price_date": "The day of the share price used for the market measures.",
         "market_value": "Market value in EUR at the fiscal year end: the split-adjusted month-end price nearest the year "
                         "end (within 10 days) x the year's shares on today's basis; only where the reported share count "
@@ -236,6 +238,33 @@ DOCS = {
 DOCS |= macro_tables.DOCS
 
 log = logging.getLogger("build_serving")
+
+
+UNADJUSTED_BAND = 1.3      # a jump across a split within this factor of 1 / ratio: Yahoo left the history unadjusted
+
+
+def unadjusted_splits(con: duckdb.DuckDBPyConnection) -> None:
+    """Splits Yahoo did not adjust its price history for (D103: DIA's 1-for-1,000 of 2025-02-05, the close jumping from
+    0.0167 to 17.20; ISU Specialty Chemical's 5-for-1 of 2024): the median close of the trading days 3-12 days before
+    and after each split; an adjusted series barely moves, an unadjusted one jumps by 1 / ratio. Those splits go into
+    prices_unadjusted, and the closes before them are put on the basis after, as Yahoo does for every other split
+    (prices_monthly here; the daily path reads the same table). A small split (ratio within 0.67-1.5) is left alone:
+    its jump cannot be told from a market move."""
+    con.execute(f"""CREATE OR REPLACE TABLE prices_unadjusted AS
+        WITH sp AS (SELECT company_id, date, ratio FROM splits WHERE kind = 'split' AND (ratio < 0.67 OR ratio > 1.5)),
+             px AS (SELECT p.company_id, p.date::DATE AS date, p.close FROM src.prices_daily p
+                    WHERE p.close > 0 AND p.company_id IN (SELECT company_id FROM sp)),
+             j AS (SELECT sp.*,
+                          (SELECT median(close) FROM px WHERE px.company_id = sp.company_id
+                             AND px.date BETWEEN sp.date - 12 AND sp.date - 3) AS before,
+                          (SELECT median(close) FROM px WHERE px.company_id = sp.company_id
+                             AND px.date BETWEEN sp.date + 3 AND sp.date + 12) AS after
+                   FROM sp)
+        SELECT company_id, date, ratio, after / before AS jump FROM j
+        WHERE before > 0 AND after > 0 AND abs(ln(after / before * ratio)) <= ln({UNADJUSTED_BAND})
+        ORDER BY company_id, date""")
+    n = con.execute("SELECT count(*), count(DISTINCT company_id) FROM prices_unadjusted").fetchone()
+    log.info("splits Yahoo did not adjust its prices for: %d of %d companies (prices put on today's basis)", *n)
 
 
 def shares_history(con: duckdb.DuckDBPyConnection) -> None:
@@ -289,6 +318,10 @@ def build_company_years(con: duckdb.DuckDBPyConnection) -> None:
     con.execute("UPDATE w SET shares_source = 'reported' WHERE shares > 0")
     con.execute("""UPDATE w SET shares = r_net_income / eps_basic, shares_source = 'net income / EPS'
                    WHERE shares IS NULL AND eps_basic <> 0 AND r_net_income / eps_basic > 0""")
+    # D103: no basic EPS (a US filer reporting it per share class, which the SEC's data leaves out: Tyson): diluted EPS,
+    # within a few per cent of basic, gives the count the same way
+    con.execute("""UPDATE w SET shares = r_net_income / eps_diluted, shares_source = 'net income / diluted EPS'
+                   WHERE shares IS NULL AND eps_diluted <> 0 AND r_net_income / eps_diluted > 0""")
     # a derived count off both neighbours that agree with each other is the EPS's doing, not the shares' (a small EPS
     # rounded to two decimals, EPS after hybrid coupons: Engie 2022 216m / 0.06 = 3.6bn against 2.5bn): not shown
     con.execute(f"""UPDATE w SET shares = NULL, shares_source = NULL FROM (
@@ -296,24 +329,52 @@ def build_company_years(con: duckdb.DuckDBPyConnection) -> None:
             SELECT company_id, fiscal_year, shares, shares_source,
                    lag(shares) OVER s AS prev, lead(shares) OVER s AS next
             FROM w WHERE shares > 0 WINDOW s AS (PARTITION BY company_id ORDER BY fiscal_year))
-        WHERE shares_source = 'net income / EPS' AND next / prev BETWEEN 0.9 AND 1.11
+        WHERE shares_source IN ('net income / EPS', 'net income / diluted EPS') AND next / prev BETWEEN 0.9 AND 1.11
           AND abs(ln(shares / prev)) > ln({SHARES_STABLE[1]})) x
         WHERE w.company_id = x.company_id AND w.fiscal_year = x.fiscal_year""")
     # optional inputs (D103): tests and old databases may lack them
     con.execute("CREATE TEMP TABLE IF NOT EXISTS shares_hist (company_id VARCHAR, date DATE, shares DOUBLE)")
     con.execute("CREATE TEMP TABLE IF NOT EXISTS ads (company_id VARCHAR, ratio DOUBLE)")
     con.execute("CREATE TEMP TABLE IF NOT EXISTS withheld_years (company_id VARCHAR, fiscal_year INTEGER)")
+    con.execute("""CREATE TEMP TABLE IF NOT EXISTS prices_yearend (company_id VARCHAR, price_date DATE, close_eur DOUBLE,
+                   share_basis_factor DOUBLE)""")
+    has_splits = con.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'splits' AND NOT temporary").fetchone()[0]
+    # D103, the last fallback: a company whose reports give neither shares nor EPS (Visa's per-class EPS is not in the
+    # SEC's data; Iberdrola tags only continuing-operations EPS; Mediobanca none): Yahoo's own count at the year end,
+    # on today's basis, the source today's market value already uses. Never within HISTORY_DAYS of a split (the count
+    # lags it), never for an ADR; labelled, and it must pass the stability guard (Yahoo's count never confirms itself).
+    after_y = ("coalesce((SELECT product(s.share_ratio) FROM splits s WHERE s.company_id = x.company_id AND s.date > x.date), 1.0)"
+               if has_splits else "1.0")
+    near_y = (f"""AND NOT EXISTS (SELECT 1 FROM splits s WHERE s.company_id = x.company_id AND s.share_ratio <> 1
+                                  AND s.date BETWEEN x.date - {HISTORY_DAYS} AND x.date + {HISTORY_DAYS})""" if has_splits else "")
+    con.execute(f"""UPDATE w SET shares = y.sh, shares_source = 'Yahoo at the year end' FROM (
+        SELECT company_id, fiscal_year, sh FROM (
+            SELECT w.company_id, w.fiscal_year, x.shares * {after_y} AS sh,
+                   row_number() OVER (PARTITION BY w.company_id, w.fiscal_year
+                                      ORDER BY abs(date_diff('day', x.date, w.fiscal_year_end)), x.date) AS k
+            FROM w JOIN shares_hist x ON x.company_id = w.company_id
+                 AND x.date BETWEEN w.fiscal_year_end - {HISTORY_DAYS} AND w.fiscal_year_end + {HISTORY_DAYS}
+            WHERE w.shares IS NULL AND w.company_id NOT IN (SELECT company_id FROM ads) {near_y}
+              -- only a company whose reports give no count in any year: Yahoo's count beside reported ones can be one
+              -- share class only (Bradesco: 7.4bn for 11.2bn) and makes reported years look unstable
+              AND w.company_id NOT IN (SELECT company_id FROM w WHERE shares > 0))
+        WHERE k = 1 AND sh > 0) y
+        WHERE w.company_id = y.company_id AND w.fiscal_year = y.fiscal_year AND w.shares IS NULL""")
     # whose share count is a market value's: the latest shares against the listing's (an ADR's listing counts depositary
     # shares, each standing for `ratio` ordinary ones)
+    # the latest count from the reports; Yahoo's only for a company whose reports give none (D103: a Yahoo count of a
+    # later year must not take an ADR's or a company's reported years out: Bradesco 2020, Apollo 2018)
     con.execute(f"""CREATE TEMP TABLE shares_ok AS
         SELECT c.company_id FROM companies c
-        JOIN (SELECT company_id, arg_max(shares, fiscal_year) AS shares FROM w WHERE shares > 0 GROUP BY 1) s USING (company_id)
+        JOIN (SELECT company_id,
+                     coalesce(arg_max(shares, fiscal_year) FILTER (WHERE shares_source <> 'Yahoo at the year end'),
+                              arg_max(shares, fiscal_year)) AS shares
+              FROM w WHERE shares > 0 GROUP BY 1) s USING (company_id)
         LEFT JOIN ads a USING (company_id)
         WHERE c.listed_shares > 0 AND s.shares / (c.listed_shares * coalesce(a.ratio, 1.0)) BETWEEN {lo} AND {hi}""")
     # or, year by year, against Yahoo's own count at that year end on today's basis (D103: the listing's count of today
     # fails every company that issued, merged or split since; 681 had no valuations at all). Not for ADRs: Yahoo's
     # history counts depositary shares, whose unit may have changed.
-    has_splits = con.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'splits' AND NOT temporary").fetchone()[0]
     after = ("coalesce((SELECT product(s.share_ratio) FROM splits s WHERE s.company_id = h.company_id AND s.date > h.date), 1.0)"
              if has_splits else "1.0")
     # Yahoo's count lags a split (D103: Polestar's 1-for-30 of 2025-12-09 beside a year-end count still on the old basis,
@@ -326,6 +387,7 @@ def build_company_years(con: duckdb.DuckDBPyConnection) -> None:
                    FROM w JOIN shares_hist x ON x.company_id = w.company_id
                         AND x.date BETWEEN w.fiscal_year_end - {HISTORY_DAYS} AND w.fiscal_year_end + {HISTORY_DAYS}
                    WHERE w.shares > 0 AND w.company_id NOT IN (SELECT company_id FROM ads)
+                     AND w.shares_source <> 'Yahoo at the year end'      -- Yahoo's count never confirms itself
                    QUALIFY row_number() OVER (PARTITION BY w.company_id, w.fiscal_year
                                               ORDER BY abs(date_diff('day', x.date, w.fiscal_year_end)), x.date) = 1)
         SELECT h.company_id, h.fiscal_year FROM h
@@ -344,11 +406,17 @@ def build_company_years(con: duckdb.DuckDBPyConnection) -> None:
                            -- the price per share on today's share basis, the basis of w.shares (D82); an ADR's price
                            -- is per depositary share: per ordinary share it is divided by the ratio (D103)
                            m.close_eur * m.share_basis_factor / coalesce(a.ratio, 1.0) AS close_eur
-                    FROM w JOIN prices_monthly m ON m.company_id = w.company_id
+                    -- the month-end price nearest the year end (D66); a daily close only where no month end is within
+                    -- the window (D104), so the values D66 gives are unchanged
+                    FROM w JOIN (SELECT company_id, price_date, close_eur, share_basis_factor, 0 AS pick FROM prices_monthly
+                                 UNION ALL
+                                 SELECT company_id, price_date, close_eur, share_basis_factor, 1 AS pick FROM prices_yearend) m
+                         ON m.company_id = w.company_id
                          AND m.price_date BETWEEN w.fiscal_year_end - {PRICE_DAYS} AND w.fiscal_year_end + {PRICE_DAYS}
                     LEFT JOIN ads a ON a.company_id = w.company_id
                     QUALIFY row_number() OVER (PARTITION BY w.company_id, w.fiscal_year
-                                               ORDER BY abs(date_diff('day', m.price_date, w.fiscal_year_end)), m.price_date) = 1),
+                                               ORDER BY m.pick, abs(date_diff('day', m.price_date, w.fiscal_year_end)),
+                                                        m.price_date) = 1),
              rated AS (SELECT px.*, CASE WHEN px.currency = 'EUR' THEN 1.0 ELSE r.per_eur END AS rate
                        FROM px ASOF LEFT JOIN fx_rates r ON r.currency = px.currency AND r.date <= px.price_date)
         SELECT w.company_id, w.fiscal_year, rated.price_date,
@@ -726,8 +794,13 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
         con.execute("CREATE TABLE aliases AS SELECT company_id, alias, kind FROM al")
         con.unregister("al")
         con.unregister("cmap")
+        unadjusted_splits(con)
         con.execute("""CREATE TABLE prices_monthly AS
-            WITH u AS (SELECT p.company_id, p.yf_ticker, p.date::DATE AS date, p.close, p.currency
+            WITH u AS (SELECT p.company_id, p.yf_ticker, p.date::DATE AS date,
+                              -- a split Yahoo did not adjust its history for: the closes before it on the basis after (D103)
+                              p.close * coalesce((SELECT product(1.0 / x.ratio) FROM prices_unadjusted x
+                                                  WHERE x.company_id = p.company_id AND x.date > p.date::DATE), 1.0) AS close,
+                              p.currency
                        FROM src.prices_daily p JOIN src.companies c USING (company_id)
                        WHERE p.quality_flag = '' AND c.link_basis <> 'unconfirmed' AND p.close IS NOT NULL),
                  last AS (SELECT * FROM u
@@ -742,6 +815,24 @@ def build(source: Path = SOURCE, out: Path = OUT, metrics: Path = METRICS, cross
                              FROM splits s WHERE s.company_id = l.company_id AND s.date > l.date), 1.0)
                      AS share_basis_factor
             FROM last l ASOF LEFT JOIN r ON r.currency = l.currency AND r.date <= l.date""")
+        # D104: the daily closes near each fiscal year end, made as prices_monthly is: a year ending mid-month (ABF's
+        # Saturday in September, a 52-53-week year) is 15 days from any month end, so a month-end price alone left it
+        # without a valuation (66 companies on 2026-11-29)
+        con.execute(f"""CREATE TEMP TABLE prices_yearend AS
+            WITH e AS (SELECT DISTINCT company_id, fiscal_year_end FROM figures),
+                 u AS (SELECT DISTINCT p.company_id, p.date::DATE AS date,
+                              p.close * coalesce((SELECT product(1.0 / x.ratio) FROM prices_unadjusted x
+                                                  WHERE x.company_id = p.company_id AND x.date > p.date::DATE), 1.0) AS close,
+                              p.currency
+                       FROM src.prices_daily p JOIN src.companies c USING (company_id)
+                       JOIN e ON e.company_id = p.company_id
+                            AND p.date::DATE BETWEEN e.fiscal_year_end - {PRICE_DAYS} AND e.fiscal_year_end + {PRICE_DAYS}
+                       WHERE p.quality_flag = '' AND c.link_basis <> 'unconfirmed' AND p.close IS NOT NULL)
+            SELECT u.company_id, u.date AS price_date,
+                   CASE WHEN u.currency = 'EUR' THEN u.close WHEN r.date >= u.date - 10 THEN u.close / r.per_eur END AS close_eur,
+                   coalesce((SELECT product(CASE WHEN s.kind = 'unit' THEN 1.0 ELSE s.ratio / s.share_ratio END)
+                             FROM splits s WHERE s.company_id = u.company_id AND s.date > u.date), 1.0) AS share_basis_factor
+            FROM u ASOF LEFT JOIN r ON r.currency = u.currency AND r.date <= u.date""")
         fx_cols = {c for c, in con.execute("SELECT column_name FROM duckdb_columns() WHERE database_name = 'src' "
                                            "AND table_name = 'fx_rates'").fetchall()}
         src_label = "source" if "source" in fx_cols else "'ECB' AS source"     # a database built before D88: all ECB

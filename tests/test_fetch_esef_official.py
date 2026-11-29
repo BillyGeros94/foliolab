@@ -20,7 +20,7 @@ def test_an_official_package_becomes_a_manifest_row_and_facts(tmp_path, monkeypa
     ref, man = tmp_path / "esef_official.csv", tmp_path / "manifest.csv"
     pd.DataFrame({"lei": ["L1", "L1", "L2"], "period_end": ["2024-12-31", "2023-12-31", "2024-12-31"],
                   "url": ["https://x/L1-2024.xbri", "https://x/L1-2023.zip", "https://x/L2-2024.zip"],
-                  "page": "p", "checked": "c"}).to_csv(ref, index=False)
+                  "published": ["2025-04-16", "2024-04-17", "2025-03-01"], "page": "p", "checked": "c"}).to_csv(ref, index=False)
     for k, v in {"REFERENCE": ref, "MANIFEST": man, "RAW_DIR": tmp_path / "raw", "PROCESSED": tmp_path / "facts"}.items():
         monkeypatch.setattr(fo, k, v)
     monkeypatch.setattr(fu, "MANIFEST", man)
@@ -45,6 +45,7 @@ def test_an_official_package_becomes_a_manifest_row_and_facts(tmp_path, monkeypa
     r = m[(m.lei == "L1") & (m.period_end == "2024-12-31")].iloc[0]
     assert r.status == "ok" and r.fxo_id == "L1-2024-12-31-ESEF-OFFICIAL-0" and r.json_url == "https://x/L1-2024.xbri"
     assert r.yf_ticker == "L1.MI" and r.country == "IT" and r.annual_check == "annual"   # carried from its known report
+    assert r.date_added == "2025-04-16"        # the report's publication date, never the fetch date: it sets the share basis
     f = pd.read_parquet(tmp_path / "facts" / "L1" / "2024-12-31.parquet")
     assert f.value.tolist() == [7.7e9]
     assert m[m.lei == "L2"].status.tolist() == ["failed"]                                  # recorded, the rest went on
@@ -52,6 +53,24 @@ def test_an_official_package_becomes_a_manifest_row_and_facts(tmp_path, monkeypa
     assert fo.main([]) == 0 and len(got) == 2
     m = pd.read_csv(man, dtype=str)
     assert len(m[m.lei == "L2"]) == 1                                                       # one row per report (D103)
+
+
+def test_a_zip_wrapping_one_report_package_is_unwrapped(tmp_path):
+    """Danone's danurd.zip holds only danurd.xbri: Arelle is given the inner package; other files are left as they are."""
+    import zipfile
+    outer = tmp_path / "danurd.zip"
+    with zipfile.ZipFile(outer, "w") as z:
+        z.writestr("danurd.xbri", b"inner package")
+    got = fo.inner_package(outer)
+    assert got.name == "danurd.xbri" and got.read_bytes() == b"inner package" and got.parent.name == "inner"
+    plain = tmp_path / "report.zip"
+    with zipfile.ZipFile(plain, "w") as z:
+        z.writestr("r/reports/r.xhtml", b"x")
+        z.writestr("r/META-INF/reportPackage.json", b"{}")
+    assert fo.inner_package(plain) == plain
+    other = tmp_path / "report.xhtml"
+    other.write_bytes(b"<html/>")
+    assert fo.inner_package(other) == other
 
 
 def test_the_official_id_reads_like_filings_xbrl_orgs():

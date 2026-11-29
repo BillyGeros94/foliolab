@@ -462,7 +462,7 @@ class Agent:
     def _write(self, question: str, ans: Answer) -> str:  # noqa: C901
         """The answer and an analyst's interpretation; every number checked against the table and the observations
         our code computed (agent/insights.py), else the template's own sentence and the observations stand."""
-        table = ans.table.head(25).to_csv(index=False, sep="|")   # "|": a comma between two number columns would read as a thousands separator ("2022,9.6%" -> 20229.6)
+        table = _table_text(ans.table)
         obs = facts(ans, self.vals, self.names, self.con)
         fallback, plain = " ".join([ans.text] + obs), ans.text
         if language(question) == "el":                  # a Greek reader never gets English: the key numbers in Greek
@@ -520,7 +520,7 @@ class Agent:
         for a in prev.answers:
             obs = facts(a, self.vals, self.names, self.con)
             obs_all += obs
-            table = a.table.head(25).to_csv(index=False, sep="|")   # "|": a comma between two number columns would read as a thousands separator ("2022,9.6%" -> 20229.6)
+            table = _table_text(a.table)
             sources += [table, a.title, a.text, " ".join(a.notes)]
             parts.append(f"Title: {a.title}\nTable:\n{table}\nNotes: {' '.join(a.notes[:3])}\nObservations: {' '.join(obs) or 'none'}")
         user = f"Their question: {prev.question}\nThe answer they saw: {prev.text}\n" + "\n\n".join(parts) + \
@@ -542,6 +542,14 @@ class Agent:
         reply.calls = self.llm.usage.calls - calls0
         reply.tokens = self._tokens() - tok0
         return reply
+
+
+def _table_text(table) -> str:
+    """The answer's table as the writer reads it: "|" between cells (a comma between two number columns would read as a
+    thousands separator: "2022,9.6%" -> 20229.6); a sparkline's list of numbers (D95) left out, the table already
+    holds the figures that matter."""
+    lists = [c for c in table.columns if table[c].map(lambda v: isinstance(v, list)).any()]
+    return table.drop(columns=lists).head(25).to_csv(index=False, sep="|")
 
 
 def _normalise(template, params: dict) -> dict:

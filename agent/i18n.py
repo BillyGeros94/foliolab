@@ -50,6 +50,11 @@ def greek_number(text: str) -> str:
 
 # chart titles, axis titles and table headers: whole phrases, longest first, so "Net income" is not split
 PHRASES = {**LABELS,
+           # D95 charts (2026-11-29)
+           "rank among the companies compared": "κατάταξη μεταξύ των εταιρειών της σύγκρισης",
+           "Rank (1 = largest)": "Κατάταξη (1 = η μεγαλύτερη)", "as % of revenue": "ως % των εσόδων",
+           "% of revenue": "% των εσόδων", "Operating cash flow": "Λειτουργικές ταμειακές ροές", "Capex": "Επενδυτικές δαπάνες",
+           "Profit before tax": "Κέρδη προ φόρων", "5-year trend": "Τάση 5ετίας",
            "Fiscal year": "Οικονομική χρήση", "As reported": "Όπως δημοσιεύτηκε", "Notes": "Σημειώσεις",
            "Company": "Εταιρεία", "Metric": "Μέγεθος", "Year": "Έτος", "Years": "Έτη", "Area": "Περιοχή",
            "Share of the total": "Μερίδιο επί του συνόλου", "Market value": "Χρηματιστηριακή αξία",
@@ -64,8 +69,19 @@ PHRASES = {**LABELS,
 MARKS = {"peak": "κορυφή", "to a loss": "σε ζημιά", "back to profit": "ξανά σε κέρδη", "high": "υψηλό",
          "below zero": "κάτω από το μηδέν", "back above zero": "ξανά πάνω από το μηδέν"}
 # the templates' notes: (pattern, Greek); the captured parts (names, years, codes, dates) are kept as they are
+GREEK_MONTHS = {"January": "Ιανουάριος", "February": "Φεβρουάριος", "March": "Μάρτιος", "April": "Απρίλιος",
+                "May": "Μάιος", "June": "Ιούνιος", "July": "Ιούλιος", "August": "Αύγουστος", "September": "Σεπτέμβριος",
+                "October": "Οκτώβριος", "November": "Νοέμβριος", "December": "Δεκέμβριος"}
+
+
+def _fy_months(m: re.Match) -> str:
+    listed = re.sub(r"\((\w+)\)", lambda x: f"({GREEK_MONTHS.get(x.group(1), x.group(1))})", m.group(1))
+    return f"Οι οικονομικές χρήσεις λήγουν σε διαφορετικούς μήνες: {listed}· συγκρίνονται οι χρήσεις κάθε εταιρείας."
+
+
 NOTES = [
     (r"Source: (.+?) \((.+?)\), release (\S+)\.", r"Πηγή: \1 (\2), έκδοση \3."),
+    (r"Fiscal years end in different months: (.+?); each company's own fiscal years are compared\.", _fy_months),
     (r"Past years only, as the source publishes them; no forecasts\.",
      "Μόνο παρελθόντα έτη, όπως τα δημοσιεύει η πηγή· καμία πρόβλεψη."),
     (r"Side by side only: the data shows the two together, not that one caused the other\.",

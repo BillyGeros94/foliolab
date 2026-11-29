@@ -30,6 +30,52 @@ CARDS = [   # (title, question)
     ("Screens", "European companies with a P/E below 12 and a dividend yield above 5% in 2024"),
     ("Sectors", "Total net income of Greek banks from 2021 to 2024"),
 ]
+CARDS_EL = [   # the same examples in Greek (D84, 2026-11-28): the agent answers them in Greek
+    ("Τάσεις", "Έσοδα και καθαρό περιθώριο κέρδους της Apple από το 2020"),
+    ("Κατατάξεις", "Οι 10 μεγαλύτερες ευρωπαϊκές εταιρείες σε χρηματιστηριακή αξία"),
+    ("Συγκρίσεις", "Σύγκρινε τα έσοδα των Shell, BP και TotalEnergies το 2024"),
+    ("Έναντι ομοειδών", "Πώς συγκρίνεται η απόδοση ιδίων κεφαλαίων της Eurobank με τις άλλες ελληνικές τράπεζες;"),
+    ("Φίλτρα", "Ευρωπαϊκές εταιρείες με P/E κάτω από 12 και μερισματική απόδοση πάνω από 5% το 2024"),
+    ("Κλάδοι", "Συνολικά καθαρά κέρδη των ελληνικών τραπεζών από το 2021 έως το 2024"),
+]
+# the app's own words in the interface language (D84): the answers follow the question's language, as before
+TEXT = {
+    "tagline": ("Companies and economies, analysed at the source.", "Εταιρείες και οικονομίες, αναλυμένες στην πηγή."),
+    "coverage": ("{n:,} companies · {k} countries · filings to FY{y}", "{n:,} εταιρείες · {k} χώρες · αναφορές έως τη χρήση {y}"),
+    "intro": ("Results, ratios, peers and valuations of listed companies in Europe and the US, and companies worldwide "
+              "listed in New York, in English or Greek. Every figure comes with its source.",
+              "Αποτελέσματα, δείκτες, ομοειδείς και αποτιμήσεις εισηγμένων εταιρειών της Ευρώπης και των ΗΠΑ, και εταιρειών "
+              "απ' όλο τον κόσμο εισηγμένων στη Νέα Υόρκη, στα ελληνικά ή στα αγγλικά. Κάθε αριθμός συνοδεύεται από την πηγή του."),
+    "examples": ("Examples", "Παραδείγματα"),
+    "foot": ("For information only · not investment advice", "Μόνο για ενημέρωση · όχι επενδυτική συμβουλή"),
+    "method": ("Method", "Μέθοδος"),
+    "currency_help": ("The currency answers are shown in; each figure is converted at the rate of its own period.",
+                      "Το νόμισμα των απαντήσεων· κάθε αριθμός μετατρέπεται με την ισοτιμία της δικής του περιόδου."),
+    "new_chat": ("New chat", "Νέα συζήτηση"),
+    "ask": ("Ask {b} about a company, a country or a sector", "Ρωτήστε τον {b} για μια εταιρεία, μια χώρα ή έναν κλάδο"),
+    "limit": ("This session has reached its question limit. Please start a new session later.",
+              "Η συνεδρία έφτασε το όριο ερωτήσεων. Ξεκινήστε μια νέα συνεδρία αργότερα."),
+    "thinking": ("Analysing the filings...", "Ανάλυση των αναφορών..."),
+    "yes": ("Yes, {x}", "Ναι, {x}"),
+    "no_other": ("No, another company", "Όχι, άλλη εταιρεία"),
+    "no_reply": ("Then that company is not in the data I hold. Ask which companies I cover for a country or sector, or "
+                 "try its full name.",
+                 "Τότε η εταιρεία αυτή δεν υπάρχει στα δεδομένα μου. Ρωτήστε ποιες εταιρείες καλύπτω σε μια χώρα ή έναν "
+                 "κλάδο, ή δοκιμάστε την πλήρη επωνυμία της."),
+    "myth": ("{b}: in Norse myth, the keeper of the well of knowledge. Here the well is the companies' own filings.",
+             "{b}: στη σκανδιναβική μυθολογία, ο φύλακας της πηγής της γνώσης. Εδώ η πηγή είναι οι αναφορές των ίδιων των εταιρειών."),
+}
+
+
+def lang_ui() -> str:
+    """The interface language the reader chose: 'en' or 'el'."""
+    return "el" if st.session_state.get("ui_lang") == "ΕΛ" else "en"
+
+
+def t(key: str, **kw) -> str:
+    """The app's own text in the interface language."""
+    en, el = TEXT[key]
+    return (el if lang_ui() == "el" else en).format(**kw)
 MARK = """<svg class="mark" width="26" height="26" viewBox="0 0 26 26" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
 <rect width="26" height="26" rx="7"/><polyline points="6,17.5 10.5,12.5 14,15 20,8" fill="none" stroke-width="2.2"
 stroke-linecap="round" stroke-linejoin="round"/><circle cx="20" cy="8" r="1.7"/></svg>"""
@@ -204,33 +250,32 @@ def typed(text: str):
 
 def top_bar():
     with st.container(key="topbar"):
-        left, method, mid, right = st.columns([4.7, 0.9, 1.25, 1.35], vertical_alignment="center")
+        left, lang, method, mid, right = st.columns([3.9, 1.0, 0.95, 1.2, 1.45], vertical_alignment="center")
         left.markdown(f'<div class="brand">{MARK}<b>{BRAND}</b></div>', unsafe_allow_html=True)
+        with lang.container(key="uilang"):
+            st.segmented_control("Language", ["EN", "ΕΛ"], key="ui_lang", default="EN", label_visibility="collapsed")
         with method.container(key="method"):
-            with st.popover("Method", width="stretch"):
+            with st.popover(t("method"), width="stretch"):
                 methodology()
-        mid.selectbox("Currency", CURRENCIES, key="currency", label_visibility="collapsed",
-                      help="The currency answers are shown in; each figure is converted at the rate of its own period.")
-        if right.button("New chat", key="newchat", type="primary", width="stretch"):
+        mid.selectbox("Currency", CURRENCIES, key="currency", label_visibility="collapsed", help=t("currency_help"))
+        if right.button(t("new_chat"), key="newchat", type="primary", width="stretch"):
             st.session_state.messages = []
             st.rerun()
 
 
 def landing():
     c = coverage()
-    head, tail = TAGLINE.split(", ", 1)
-    st.markdown(f'<div class="hero"><div class="mono">{c["companies"]:,} companies · {c["countries"]} countries · '
-                f'filings to FY{c["year"]} · EN / ΕΛ</div><div class="title">{head},<br><span>{tail}</span></div>'
-                '<p>Results, ratios, peers and valuations of listed companies in Europe and the US, and companies worldwide listed in New York, in '
-                'English or Greek. Every figure comes with its source.</p></div>',
+    head, tail = t("tagline").split(", ", 1)
+    st.markdown(f'<div class="hero"><div class="mono">{t("coverage", n=c["companies"], k=c["countries"], y=c["year"])}'
+                f'</div><div class="title">{head},<br><span>{tail}</span></div><p>{t("intro")}</p></div>',
                 unsafe_allow_html=True)
     with st.container(key="cards"):
-        st.markdown('<div class="mono">Examples</div>', unsafe_allow_html=True)
-        for i, (title, q) in enumerate(CARDS):
+        st.markdown(f'<div class="mono">{t("examples")}</div>', unsafe_allow_html=True)
+        for i, (title, q) in enumerate(CARDS_EL if lang_ui() == "el" else CARDS):
             if st.button(f"`{i + 1:02d}` **{title}** {q}", key=f"card_{i}", width="stretch"):
                 st.session_state.pending = q
                 st.rerun()
-    st.markdown('<div class="mono foot">For information only · not investment advice</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="mono foot">{t("foot")}</div>', unsafe_allow_html=True)
     with st.container(key="totop"):     # the chat view keeps the bottom in sight; the landing opens at its top
         import streamlit.components.v1 as components
         components.html("<script>const c = window.parent.document.querySelector("
@@ -249,7 +294,7 @@ def show_reply(reply, i: int, last: bool, animate: bool):
     if reply.kind == "ask_back" and reply.options:
         if last:
             if len(reply.options) == 1:
-                chips([f"Yes, {reply.options[0]}", "No, another company"], f"ask{i}", [reply.options[0], NO])
+                chips([t("yes", x=reply.options[0]), t("no_other")], f"ask{i}", [reply.options[0], NO])
             else:
                 chips(reply.options, f"ask{i}")
         return
@@ -327,7 +372,11 @@ def show_answer(a, key: str, reply):
             st.plotly_chart(fig, width="stretch", theme=None, key=f"chart{key}", config={"displaylogo": False})
     if "Table" in tabs:
         with tabs["Table"]:
-            cfg = {"Link": st.column_config.LinkColumn("Link", display_text="open")} if "Link" in a.table else None
+            from agent.templates import TREND
+            cfg = {"Link": st.column_config.LinkColumn("Link", display_text="open")} if "Link" in a.table else {}
+            if TREND in a.table:                        # D95: a sparkline per row
+                cfg[TREND] = st.column_config.LineChartColumn("Τάση 5ετίας" if lang == "el" else TREND, width="small")
+            cfg = cfg or None
             shown = a.table
             if lang == "el":                            # Greek headers, and amounts and rates in Greek number form
                 shown = a.table.copy()
@@ -335,7 +384,7 @@ def show_answer(a, key: str, reply):
                     if shown[c].dtype == object and c != "Link":
                         shown[c] = shown[c].map(lambda v: i18n.greek_number(v) if isinstance(v, str) and
                                                 any(ch.isdigit() for ch in v) and not v.isdigit() else v)
-                shown = shown.rename(columns={c: i18n.phrase(c, lang) for c in shown.columns})
+                shown = shown.rename(columns={c: i18n.phrase(c, lang) for c in shown.columns if c != TREND})
             st.dataframe(shown, hide_index=True, width="stretch", column_config=cfg)
     if "Sources" in tabs:
         with tabs["Sources"]:
@@ -354,20 +403,33 @@ def show_answer(a, key: str, reply):
 def methodology():
     """Where the numbers come from: one click away from the top bar, on every screen."""
     c = coverage()
-    st.markdown('<div class="mono" style="margin-bottom:.6rem">Method</div>', unsafe_allow_html=True)
-    st.markdown(
-        f"**Data.** Annual reports filed with the SEC (US and foreign filers) and in the European ESEF format: "
-        f"{c['companies']:,} companies in {c['countries']} countries, latest filing {c['filed']:%d %b %Y}. "
-        "Share prices from Yahoo Finance.\n\n"
-        "**Numbers.** Every figure is the company's own reported figure; a language model only chooses how to "
-        "answer and writes the commentary, which may quote only numbers present in the data.\n\n"
-        "**Currencies.** ECB reference rates; for currencies the ECB does not publish, the IMF's rates (and the "
-        "Federal Reserve's for the Taiwan dollar). Income and cash flows at the fiscal-year average, balance sheets "
-        "at the year-end rate, prices at the day's rate. Reported values are always shown beside.\n\n"
-        "**Limits.** No forecasts, no investment advice; German, Swiss and Irish companies only where they file "
-        "with the SEC.")
-    st.markdown(f'<div class="note" style="margin-top:.4rem">{BRAND}: in Norse myth, the keeper of the well of '
-                'knowledge. Here the well is the companies\' own filings.</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="mono" style="margin-bottom:.6rem">{t("method")}</div>', unsafe_allow_html=True)
+    if lang_ui() == "el":
+        st.markdown(
+            f"**Δεδομένα.** Ετήσιες εκθέσεις που κατατίθενται στην SEC (αμερικανικές και ξένες εταιρείες) και στην "
+            f"ευρωπαϊκή μορφή ESEF, καθώς και στις αρχές της Κορέας και της Ιαπωνίας: {c['companies']:,} εταιρείες σε "
+            f"{c['countries']} χώρες, τελευταία κατάθεση {c['filed']:%d/%m/%Y}. Τιμές μετοχών από το Yahoo Finance.\n\n"
+            "**Αριθμοί.** Κάθε αριθμός είναι αυτός που δημοσίευσε η ίδια η εταιρεία· ένα γλωσσικό μοντέλο επιλέγει μόνο "
+            "τον τρόπο της απάντησης και γράφει το σχόλιο, που μπορεί να αναφέρει μόνο αριθμούς των δεδομένων.\n\n"
+            "**Νομίσματα.** Ισοτιμίες αναφοράς της ΕΚΤ· για νομίσματα που η ΕΚΤ δεν δημοσιεύει, του ΔΝΤ (και της "
+            "Ομοσπονδιακής Τράπεζας των ΗΠΑ για το δολάριο Ταϊβάν). Αποτελέσματα και ταμειακές ροές με τη μέση ισοτιμία "
+            "της χρήσης, ισολογισμοί με την ισοτιμία του τέλους της, τιμές με την ισοτιμία της ημέρας. Οι αριθμοί όπως "
+            "δημοσιεύτηκαν εμφανίζονται πάντα δίπλα.\n\n"
+            "**Όρια.** Χωρίς προβλέψεις, χωρίς επενδυτικές συμβουλές· γερμανικές, ελβετικές και ιρλανδικές εταιρείες μόνο "
+            "όπου καταθέτουν στην SEC.")
+    else:
+        st.markdown(
+            f"**Data.** Annual reports filed with the SEC (US and foreign filers), in the European ESEF format and with "
+            f"Korea's and Japan's regulators: {c['companies']:,} companies in {c['countries']} countries, latest filing "
+            f"{c['filed']:%d %b %Y}. Share prices from Yahoo Finance.\n\n"
+            "**Numbers.** Every figure is the company's own reported figure; a language model only chooses how to "
+            "answer and writes the commentary, which may quote only numbers present in the data.\n\n"
+            "**Currencies.** ECB reference rates; for currencies the ECB does not publish, the IMF's rates (and the "
+            "Federal Reserve's for the Taiwan dollar). Income and cash flows at the fiscal-year average, balance sheets "
+            "at the year-end rate, prices at the day's rate. Reported values are always shown beside.\n\n"
+            "**Limits.** No forecasts, no investment advice; German, Swiss and Irish companies only where they file "
+            "with the SEC.")
+    st.markdown(f'<div class="note" style="margin-top:.4rem">{t("myth", b=BRAND)}</div>', unsafe_allow_html=True)
 
 
 def main():
@@ -403,24 +465,22 @@ def main():
                 " const bar = d.querySelector('.st-key-topbar'), off = bar ? bar.getBoundingClientRect().height + 16 : 80;"
                 " c.scrollTo({top: m.getBoundingClientRect().top - c.getBoundingClientRect().top + c.scrollTop - off}); };"
                 "[60, 400].forEach(ms => setTimeout(go, ms));</script>" % (animate - 1), height=0)
-    question = st.chat_input(f"Ask {BRAND} about a company, a country or a sector") or st.session_state.pop("pending", None)
+    question = st.chat_input(t("ask", b=BRAND)) or st.session_state.pop("pending", None)
     if not question:
         return
     if st.session_state.asked >= MAX_QUESTIONS:
-        st.warning("This session has reached its question limit. Please start a new session later.")
+        st.warning(t("limit"))
         return
     if question == NO:
-        st.session_state.messages.append({"role": "user", "text": "No, another company"})
-        st.session_state.messages.append({"role": "assistant", "reply": None,
-                                          "text": "Then that company is not in the data I hold. Ask which companies I cover "
-                                                  "for a country or sector, or try its full name."})
+        st.session_state.messages.append({"role": "user", "text": t("no_other")})
+        st.session_state.messages.append({"role": "assistant", "reply": None, "text": t("no_reply")})
         st.rerun()
     last = next((m["reply"] for m in reversed(st.session_state.messages) if m.get("reply") is not None), None)
     st.session_state.messages.append({"role": "user", "text": question})
     with st.chat_message("user"):
         st.markdown(question)
     with st.chat_message("assistant", avatar=":material/bar_chart:"):
-        with st.spinner("Analysing the filings..."):
+        with st.spinner(t("thinking")):
             reply = agent().follow(question, last, currency=st.session_state.get("currency", "EUR"))
     st.session_state.asked += 1
     st.session_state.messages.append({"role": "assistant", "reply": reply, "text": reply.text})

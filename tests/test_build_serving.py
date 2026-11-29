@@ -537,6 +537,60 @@ def test_no_valuation_from_a_price_far_from_the_year_end():
     assert con.execute("SELECT market_value FROM company_years").fetchall() == [(None,)]
 
 
+def test_a_split_yahoo_left_unadjusted_is_found():
+    """D103 (DIA, 1-for-1,000 of 2025-02-05: 0.0167 -> 17.20): an unadjusted history jumps by 1 / ratio across the split,
+    an adjusted one does not; only the unadjusted split goes into prices_unadjusted."""
+    from datetime import timedelta
+    con = duckdb.connect()
+    con.execute("ATTACH ':memory:' AS src")
+    con.execute("CREATE TABLE src.prices_daily (company_id VARCHAR, date DATE, close DOUBLE)")
+    rows = []
+    for cid, day, before, after in (("D", date(2025, 2, 5), 0.0167, 17.2), ("A", date(2024, 6, 10), 50.0, 51.0)):
+        for k in range(-20, 21):
+            rows.append((cid, day + timedelta(days=k), before if k < 0 else after))
+    con.executemany("INSERT INTO src.prices_daily VALUES (?, ?, ?)", rows)
+    con.execute("""CREATE TABLE splits AS SELECT * FROM (VALUES ('D', DATE '2025-02-05', 0.001, 0.001, 'split'),
+                   ('A', DATE '2024-06-10', 2.0, 2.0, 'split')) t(company_id, date, ratio, share_ratio, kind)""")
+    bs.unadjusted_splits(con)
+    got = con.execute("SELECT company_id, CAST(ratio AS DOUBLE), round(jump) FROM prices_unadjusted").fetchall()
+    assert got == [("D", 0.001, 1030.0)]
+
+
+def test_share_count_fallbacks_diluted_eps_then_yahoo():
+    """D103: no shares and no basic EPS: net income / diluted EPS (Tyson); neither: Yahoo's count at the year end (Visa),
+    which must be stable against its neighbouring years, since Yahoo's own count cannot confirm it."""
+    def db(rows, history):
+        con = duckdb.connect()
+        con.execute("""CREATE TABLE metrics AS SELECT * FROM (VALUES ('net_income', 'Net income', 'flow', 'currency'),
+            ('eps_diluted', 'Diluted EPS', 'flow', 'currency_per_share'), ('total_equity', 'Total equity', 'stock', 'currency'))
+            t(metric, label, kind, unit_kind)""")
+        con.execute("""CREATE TABLE figures (company_id VARCHAR, fiscal_year INT, fiscal_year_end DATE, metric VARCHAR,
+                       value DOUBLE, currency VARCHAR, value_eur DOUBLE, split_factor DOUBLE)""")
+        con.executemany("INSERT INTO figures VALUES ('C', ?, ?, ?, ?, 'EUR', ?, 1.0)",
+                        [(y, date(y, 12, 31), m, v, v) for y, m, v in rows])
+        con.execute("CREATE TABLE companies AS SELECT 'C' AS company_id, 100.0 AS listed_shares")
+        con.execute("""CREATE TABLE prices_monthly (company_id VARCHAR, month DATE, price_date DATE, close_eur DOUBLE,
+                       split_factor DOUBLE, share_basis_factor DOUBLE)""")
+        for y in (2022, 2023, 2024):
+            con.execute("INSERT INTO prices_monthly VALUES ('C', ?, ?, 10.0, 1.0, 1.0)", [date(y, 12, 1), date(y, 12, 30)])
+        con.execute("CREATE TABLE fx_rates (date DATE, currency VARCHAR, per_eur DOUBLE)")
+        con.execute("CREATE TEMP TABLE shares_hist (company_id VARCHAR, date DATE, shares DOUBLE)")
+        if history:
+            con.executemany("INSERT INTO shares_hist VALUES ('C', ?, ?)", history)
+        bs.build_company_years(con)
+        return con.execute("SELECT fiscal_year, shares, shares_source, round(market_value, 6) FROM company_years ORDER BY 1").fetchall()
+    eq = [(y, "total_equity", 400.0) for y in (2022, 2023, 2024)]
+    got = db([(y, "net_income", 50.0) for y in (2022, 2023, 2024)] + [(y, "eps_diluted", 0.5) for y in (2022, 2023, 2024)] + eq, [])
+    assert [g[2] for g in got] == ["net income / diluted EPS"] * 3 and got[0][3] == 1000.0
+    hist = [(date(2022, 12, 30), 100.0), (date(2023, 12, 29), 101.0), (date(2024, 12, 31), 102.0)]
+    got = db([(y, "net_income", 50.0) for y in (2022, 2023, 2024)] + eq, hist)
+    assert [g[2] for g in got] == ["Yahoo at the year end"] * 3 and got[1][3] == 1010.0
+    jump = [(date(2022, 12, 30), 100.0), (date(2023, 12, 29), 300.0), (date(2024, 12, 31), 301.0)]
+    got = db([(y, "net_income", 50.0) for y in (2022, 2023, 2024)] + eq, jump)
+    # a jump, and Yahoo's latest count (301) against its own listing count (100): nothing confirms the counts, none valued
+    assert [g[3] for g in got] == [None, None, None]
+
+
 def test_an_adr_is_valued_per_ordinary_share():
     """D103: the listing counts 20 depositary shares at 10 each, each for 5 ordinary shares (100 in the report): the
     price per ordinary share is 2, the market value 200, never 10 x 100."""
