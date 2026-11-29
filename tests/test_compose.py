@@ -93,7 +93,7 @@ def test_greek_follow_ups(db):
     r.answer = go(db, "macro_trend", indicator="gdp_growth", areas=["GR"])
     assert follow_ups(r, NAMES, vals, "el") == ["Ο πληθωρισμός στην Ελλάδα", "Το ΑΕΠ στην Ελλάδα από το 2015"]
     r.answer = go(db, "metric_trend", company="A", metric="revenue", from_year=2020, to_year=2023)
-    assert follow_ups(r, NAMES, vals, "el")[0] == "Καθαρό περιθώριο της Alpha διαχρονικά"
+    assert follow_ups(r, NAMES, vals, "el")[0] == "Πώς κινήθηκε το καθαρό περιθώριο της Alpha;"   # as a Greek asks
     assert EXPLAIN.match("Τι σημαίνει αυτό;")                  # the Greek button interprets, no new query
 
 

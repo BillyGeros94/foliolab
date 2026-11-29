@@ -137,13 +137,16 @@ def writer_for(lang: str) -> str:
 
 
 def in_language(lang: str) -> str:
-    return ("\nWrite your whole reply in Greek. Keep every number exactly as it is written in the table (decimal point, "
-            "the same units such as EUR and bn). Use these Greek terms: peers = ομοειδείς εταιρείες (for banks: οι άλλες "
+    # owner (2026-11-29): Greek must read as a native wrote it, not as a translation of an English sentence
+    return ("\nWrite your whole reply in Greek, as a Greek financial journalist would write it (natural word order and "
+            "flow, not a translation of an English sentence; correct articles: την/τον before a vowel and before κ, π, "
+            "τ, ξ, ψ, μπ, ντ, γκ, τσ, τζ). Keep every number exactly as it is written in the table (decimal point, the "
+            "same units such as EUR and bn). Use these Greek terms: peers = ανταγωνιστές (for banks: οι άλλες "
             "τράπεζες), median = διάμεσος, percentage points = ποσοστιαίες μονάδες, revenue = έσοδα, net income = καθαρά "
             "κέρδη, operating income = λειτουργικά κέρδη, return on equity = απόδοση ιδίων κεφαλαίων, net margin = "
-            "καθαρό περιθώριο κέρδους, total assets = σύνολο ενεργητικού, equity = ίδια κεφάλαια, market value = "
-            "χρηματιστηριακή αξία, dividend yield = μερισματική απόδοση, share price = τιμή μετοχής, fiscal year = "
-            "οικονομική χρήση, average annual growth = μέση ετήσια αύξηση.") if lang == "el" else ""
+            "καθαρό περιθώριο, total assets = σύνολο ενεργητικού, equity = ίδια κεφάλαια, market value = "
+            "κεφαλαιοποίηση, dividend yield = μερισματική απόδοση, share price = τιμή της μετοχής, fiscal year = "
+            "χρήση, average annual growth = μέση ετήσια αύξηση.") if lang == "el" else ""
 RULES = """Rules: write every number in digits, never in words ("4", not "four" or "τέσσερις"), so it can be checked;
 use only numbers that appear in the table or the observations, copied exactly as written - never
 round, approximate, add up, subtract or give ranges or thresholds ("over 250 bn", "around 180-190 bn", "remained above
@@ -274,15 +277,14 @@ class Agent:
         if res.ambiguous:                           # never answer for some names and silently drop another
             a = res.ambiguous[0]
             c = a["candidates"]
-            text = (f"Do you mean {c[0][1]}?" if len(c) == 1 else
-                    f'Which "{a["text"]}" do you mean: ' + " or ".join(n for _, n in c[:4])
-                    + ("" if len(c) <= 4 else ", or another") + "?")
+            lg = language(question)
+            text = (say("do_you_mean", lg, x=c[0][1]) if len(c) == 1 else
+                    say("which_one", lg, t=a["text"], xs=(" ή " if lg == "el" else " or ").join(n for _, n in c[:4])
+                        + ("" if len(c) <= 4 else (" ή κάποια άλλη" if lg == "el" else ", or another"))))
             return self._done(Reply("ask_back", text, options=[n for _, n in c[:6]], ambiguous=a["text"]), t0, calls0, tok0)
         if res.undefined:                           # "emerging markets": index providers disagree on who belongs
             g = res.undefined[0]
-            return self._done(Reply("ask_back", f"Which countries do you mean by {g}? Index providers (MSCI, FTSE, "
-                                                "S&P) define the list differently; name the countries or a region "
-                                                "and I will answer for those."), t0, calls0, tok0)
+            return self._done(Reply("ask_back", say("undefined", language(question), g=g)), t0, calls0, tok0)
         own_group = res.countries or res.regions or res.groups or res.sectors or res.banks
         if previous and not companies and not own_group:
             companies = list(previous["companies"])      # "and in 2023?", "show it in dollars": the same companies
@@ -294,8 +296,7 @@ class Agent:
             try:                                    # "and in 2023?" after a custom answer: the same query, that year
                 reply = self._sql(question, {"action": "sql", "quick": "period follow-up"}, companies)
             except Busy as e:
-                reply = Reply("busy", "The free model quota is used up for the moment; please try again later.",
-                              route={"limit": str(e)})
+                reply = Reply("busy", say("busy", language(question)), route={"limit": str(e)})
             reply.companies = companies
             return self._done(reply, t0, calls0, tok0)
         if previous and previous.get("template"):  # the previous template first: follow-ups usually keep it
@@ -311,11 +312,9 @@ class Agent:
             route = self._route(system, user)
             reply = self._act(route, question, set(companies), cands, system, user)
         except Busy as e:
-            reply = Reply("busy", "The free model quota is used up for the moment; please try again later.",
-                          route={"limit": str(e)})
+            reply = Reply("busy", say("busy", language(question)), route={"limit": str(e)})
         except ValueError as e:                     # a reply the model could not get right twice: never a crash
-            reply = Reply("ask_back", "I could not work out how to answer that; could you rephrase it?",
-                          route={"error": str(e)[:300]})
+            reply = Reply("ask_back", say("rephrase", language(question)), route={"error": str(e)[:300]})
         reply.companies = companies
         return self._done(reply, t0, calls0, tok0)
 
@@ -367,6 +366,11 @@ class Agent:
             if route.get("template") == "ranking" and TWO_STEP.search(question):
                 route = {**route, "action": "sql", "guard": "a ranking within the top N of another measure: two steps"}
                 return self._sql(question, route, sorted(allowed))
+            if route.get("template") in ("ranking", "screen") and GROUP_UNIT.search(question):
+                # 'which 5 countries had the highest average dividend yield': the templates rank companies; ranking
+                # countries or sectors is a grouped query (2026-11-29: the Greek question got a company list)
+                route = {**route, "action": "sql", "guard": "a ranking of countries, sectors or regions, not companies"}
+                return self._sql(question, route, sorted(allowed))
             plans = route.get("plans") or [{"template": route.get("template"), "params": route["params"]}]
             done, problems, gaps = [], [], []
             seen = set()
@@ -397,15 +401,18 @@ class Agent:
                              extra=done[1:], route=route, lead="table" if TABLE_FIRST.search(question) else "")
             if gaps and not problems:
                 g = gaps[0]
-                return Reply("decline", " ".join(x.text for x in gaps), template=g.template, params=g.params, answer=g,
-                             route=route)
+                text = " ".join(x.text for x in gaps)
+                if language(question) == "el":     # the glossary's Greek where it holds the sentence, else plain Greek
+                    from agent import i18n
+                    el = [i18n.note(x.text, "el") for x in gaps]
+                    text = " ".join(el) if all(e != x.text for e, x in zip(el, gaps)) else say("no_figures", "el")
+                return Reply("decline", text, template=g.template, params=g.params, answer=g, route=route)
             if attempt == 0:                        # once more, with the problems named
                 first = {**route, "problems": problems}
                 text, _ = self.llm.chat(ROUTER, system, user + "\nYour last choice could not run: " + "; ".join(problems)
                                         + ". Fix it, or choose sql, ask_back or decline.", self.router_tokens, reasoning=self.reasoning)
                 route = {**parse_reply(text), "first_try": first}
-        return Reply("ask_back", "I could not match that to the data: " + "; ".join(problems) + ". Could you rephrase it?",
-                     route=route)
+        return Reply("ask_back", say("no_match", language(question), why="; ".join(problems)), route=route)
 
     def _check(self, route: dict, allowed: set, cands: list) -> list[str]:          # one plan
         t = route.get("template")
@@ -442,7 +449,7 @@ class Agent:
                 spec = level2.parse(text)
                 if isinstance(spec, str):            # the model says the data cannot answer it: a decline, not a guess
                     route["level2"].append({"why": spec})
-                    return Reply("decline", "That is not in the data I hold: " + spec.rstrip(".") + ".", route=route)
+                    return Reply("decline", say("not_in_data", language(question), why=spec.rstrip(".")), route=route)
                 route["level2"].append({"sql": spec.sql})
                 ans = level2.answer(self.con, self._sandbox, spec, question, self.names)
             except SqlError as e:
@@ -450,10 +457,10 @@ class Agent:
                 if attempt == 0:
                     user += f"\nYour last reply could not run: {e}. Fix it and reply with the JSON object only."
                     continue
-                return Reply("ask_back", "I could not build a reliable query for that. Could you ask for one measure "
-                             "and one group or year at a time?", route=route)
+                return Reply("ask_back", say("no_query", language(question)), route=route)
             if ans.kind != "answer":
-                return Reply("decline", ans.text, template=None, params=ans.params, answer=ans, route=route)
+                return Reply("decline", say("no_rows", language(question)) if language(question) == "el" else ans.text,
+                             template=None, params=ans.params, answer=ans, route=route)
             text = self._write(question, ans) if self.write else ans.text
             return Reply("answer", text, template=None, params=ans.params, answer=ans, route=route,
                          lead="table" if TABLE_FIRST.search(question) else "")
@@ -608,9 +615,17 @@ OPEN_START = re.compile(r"\b(since|from|after|starting|onwards?)\b|(?<!\w)(απ�
 # "the highest ROE among the 10 largest banks by assets", "equity ratio of the 5 biggest": a ranking inside a ranking
 TWO_STEP = re.compile(r"\b(among|of|within|from)\s+(the\s+)?(\d+|ten|five|twenty)?\s*(largest|biggest|smallest|top|"
                       r"most\s+valuable)\b", re.I)
+# the ranked units are countries, sectors or regions: "which 5 countries", "which sectors have", "by country",
+# Greek "ποιες 5 ευρωπαϊκές χώρες", "ποιοι κλάδοι", "ανά χώρα" (an adjective may sit between)
+GROUP_UNIT = re.compile(
+    r"\b(which|what)\s+(\d+\s+|\w+\s+){0,3}(countries|sectors|industries|regions)\b|\b(per|each)\s+(country|sector|region)\b"
+    r"|\b(rank|ranking|compare)\s+(the\s+)?(countries|sectors|regions)\b"
+    r"|(?<!\w)(ποιες|ποιοι|ποιους|ποια)\s+(\d+\s+|\w+\s+){0,3}(χώρες|κλάδοι|κλάδους|περιοχές)(?!\w)"
+    r"|(?<!\w)(ανά|κατά)\s+(χώρα|κλάδο|περιοχή)(?!\w)", re.I)
 # "2010-2025", "and in 2023?", "from 2018 to 2022", "since 2015", "for 2021": only a period, nothing else
-PERIOD_ONLY = re.compile(r"(?:and\s+|what\s+about\s+|how\s+about\s+)?(?:in\s+|for\s+|from\s+|since\s+|between\s+)?"
-                         r"(?:19|20)\d\d(?:\s*(?:-|–|to|and|until)\s*(?:19|20)\d\d)?\s*\??")
+PERIOD_ONLY = re.compile(r"(?:and\s+|what\s+about\s+|how\s+about\s+|και\s+|κι\s+)?"
+                         r"(?:in\s+|for\s+|from\s+|since\s+|between\s+|το\s+|για\s+το\s+|στο\s+|από\s+το\s+)?"
+                         r"(?:19|20)\d\d(?:\s*(?:-|–|to|and|until|έως|ως|και)\s*(?:το\s+)?(?:19|20)\d\d)?\s*[?;;]?")
 NUM = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
 
 
@@ -672,6 +687,34 @@ DECIMAL_COMMA = re.compile(r"(\d),(\d{1,2})(?!\d)")
 FALLING_AFTER = re.compile(r"\s*%?\s*(decline|decrease|drop|fall|loss|contraction|dip|lower|μείωση|πτώση|υποχώρηση)", re.I)
 FALLING = re.compile(r"(\b(fell|fall|falls|falling|declin\w*|decreas\w*|drop\w*|down|lower|lost|loss|shr[iu]nk\w*|"
                      r"contract\w*|slid|dip\w*|weak\w*)\b|μείω\w*|πτώσ\w*|έπεσ\w*|υποχώρ\w*|μειώθ\w*)[^.]*$", re.I)
+
+
+# the agent's own replies, in the question's language (2026-11-29: a Greek question got English ones)
+SAY = {
+    "busy": ("The free model quota is used up for the moment; please try again later.",
+             "Το δωρεάν όριο του μοντέλου εξαντλήθηκε προς το παρόν· δοκιμάστε ξανά σε λίγο."),
+    "rephrase": ("I could not work out how to answer that; could you rephrase it?",
+                 "Δεν κατάλαβα πώς να το απαντήσω· μπορείτε να το διατυπώσετε αλλιώς;"),
+    "no_match": ("I could not match that to the data: {why}. Could you rephrase it?",
+                 "Δεν μπόρεσα να το αντιστοιχίσω με τα στοιχεία που έχω. Μπορείτε να το διατυπώσετε αλλιώς;"),
+    "no_query": ("I could not build a reliable query for that. Could you ask for one measure and one group or year at "
+                 "a time?", "Δεν μπόρεσα να το υπολογίσω με σιγουριά. Δοκιμάστε να ρωτήσετε για ένα μέγεθος και μία "
+                            "ομάδα ή μία χρονιά κάθε φορά."),
+    "not_in_data": ("That is not in the data I hold: {why}.", "Αυτό δεν υπάρχει στα στοιχεία που έχω."),
+    "no_rows": ("No company in the data matches that.", "Καμία εταιρεία στα στοιχεία μου δεν ταιριάζει σε αυτό."),
+    "undefined": ("Which countries do you mean by {g}? Index providers (MSCI, FTSE, S&P) define the list differently; "
+                  "name the countries or a region and I will answer for those.",
+                  "Ποιες χώρες εννοείτε με τον όρο «{g}»; Οι πάροχοι δεικτών (MSCI, FTSE, S&P) δεν τις ορίζουν το ίδιο· "
+                  "πείτε μου τις χώρες ή μια περιοχή και θα απαντήσω για αυτές."),
+    "do_you_mean": ("Do you mean {x}?", "Εννοείτε την {x};"),
+    "which_one": ('Which "{t}" do you mean: {xs}?', "Ποια εννοείτε με το «{t}»: {xs};"),
+    "no_figures": ("", "Δεν βρήκα τα στοιχεία που χρειάζονται για αυτό."),
+}
+
+
+def say(key: str, lang: str, **kw) -> str:
+    en, el = SAY[key]
+    return (el if lang == "el" else en).format(**kw)
 
 
 def _decline_text(reason: str | None, lang: str = "en") -> str:

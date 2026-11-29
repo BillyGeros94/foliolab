@@ -35,6 +35,7 @@ def db():
         ("C", "Gamma ADR", "GR", "Energy", "GAM", False, "EUR", "USD", "C", 10.0, "sec", 2023, 2023),
         ("D", "Delta", "US", "Energy", "DEL", False, "USD", "USD", "D", 20.0, "sec", 2022, 2023),
         ("E", "Epsilon", "GR", "Energy", "EPS.AT", False, "EUR", "EUR", "E", None, "esef", 2022, 2023)])
+    con.execute("ALTER TABLE companies ADD COLUMN industry VARCHAR")         # as the serving table (2026-11-29)
     con.execute("""CREATE TABLE metrics AS SELECT * FROM (VALUES
         ('revenue', 'Revenue', 'flow', 'currency', 'non-banks'), ('net_income', 'Net income', 'flow', 'currency', 'all'),
         ('total_assets', 'Total assets', 'stock', 'currency', 'all'), ('total_equity', 'Total equity', 'stock', 'currency', 'all'),
@@ -90,9 +91,31 @@ def db():
     return con, Values.load(con)
 
 
+@pytest.fixture(autouse=True)
+def _small_revenues_compare(monkeypatch):
+    """The fixture's revenues are tiny (EUR 10 to 320): the across-companies revenue floor is lowered for them; its
+    own test sets it back."""
+    from pipeline import measures
+    monkeypatch.setattr(measures, "MIN_REVENUE_EUR", 0)
+
+
 def go(db, template, **params):
     con, vals = db
     return run(con, vals, template, params)
+
+
+def test_ratios_over_a_base_near_zero_are_not_compared(db, monkeypatch):
+    """2026-11-29: a holding company's net margin of 4,329,286% topped the ranking. Across companies a margin needs
+    revenue of EUR 10m or more and to lie within ±100%; the answer says how many were left out and why."""
+    from pipeline import measures
+    monkeypatch.setattr(measures, "MIN_REVENUE_EUR", 50)          # here: A (320) and B (72) pass, C, D, E do not
+    a = go(db, "ranking", metric="net_margin", year=2023)
+    assert [k for k, _ in a.rows] == ["A", "B"]
+    assert any("left out as not comparable: revenue under EUR 10m or a margin beyond ±100%" in n for n in a.notes)
+    a = go(db, "screen", year=2023, conditions=[{"measure": "net_margin", "op": ">=", "value": 5, "unit": "%"}])
+    assert [k for k, _ in a.rows] == ["A"] and any("not comparable" in n for n in a.notes)
+    a = go(db, "ranking", metric="revenue", year=2023)                         # an amount: never filtered
+    assert len(a.rows) == 5 and not any("not comparable" in n for n in a.notes)
 
 
 def test_eur_by_default_other_currencies_through_eur_at_the_figures_basis(db):

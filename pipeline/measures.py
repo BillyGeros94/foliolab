@@ -20,10 +20,12 @@ class Ratio:
 
 
 RATIOS = {
-    "net_margin": Ratio("net_income", "revenue", "Net margin", True),
-    "operating_margin": Ratio("operating_income", "revenue", "Operating margin", True),
-    "roe": Ratio("net_income", "total_equity", "Return on equity", True),
-    "debt_to_equity": Ratio("total_liabilities", "total_equity", "Liabilities to equity", False),
+    # a margin of a negative revenue, a return on or a leverage of negative equity mean nothing: a loss over negative
+    # equity showed as a positive ROE (uniQure 2024: -221m / -6m = +3,548%)
+    "net_margin": Ratio("net_income", "revenue", "Net margin", True, positive_den=True),
+    "operating_margin": Ratio("operating_income", "revenue", "Operating margin", True, positive_den=True),
+    "roe": Ratio("net_income", "total_equity", "Return on equity", True, positive_den=True),
+    "debt_to_equity": Ratio("total_liabilities", "total_equity", "Liabilities to equity", False, positive_den=True),
     "equity_to_assets": Ratio("total_equity", "total_assets", "Equity to assets", True),
     "payout_ratio": Ratio("dividends_paid", "net_income", "Payout ratio", True, positive_den=True),
     "cash_conversion": Ratio("operating_cash_flow", "net_income", "Cash conversion (operating cash flow / net income)",
@@ -52,6 +54,31 @@ SHARES_STABLE = (0.8, 1.25)  # the year's weighted shares against the years befo
                              # issued or bought back in bulk (Atos, Dec 2024) and the average is not the year-end count
 PE_MIN = 1.0                 # a price to earnings below 1 is a data error or a one-off gain, not a valuation
 YIELD_MAX = 0.30             # a dividend yield above 30%: a special payout or a wrong figure - not shown
+
+
+# Across companies (rankings, screens, scatters), a ratio over a base near zero is not comparable: a holding company
+# with EUR 1,225 of revenue had a net margin of 4,329,286%, Ericsson's 2024 profit near zero a P/E of 14,974. Each
+# company's own answers keep the figure; a list across companies leaves it out and says how many and why.
+# measure -> (condition on company_years, with {c} for the measure's column and {floor} for MIN_REVENUE_EUR; the
+# reason in words)
+MIN_REVENUE_EUR = 1e7
+COMPARABLE = {
+    "net_margin": ("{rev} >= {floor} AND abs({c}) <= 1", "revenue under EUR 10m or a margin beyond ±100%"),
+    "operating_margin": ("{rev} >= {floor} AND abs({c}) <= 1", "revenue under EUR 10m or a margin beyond ±100%"),
+    "capex_intensity": ("{rev} >= {floor} AND {c} <= 1", "revenue under EUR 10m or capex above revenue"),
+    "roe": ("abs({c}) <= 1", "a return beyond ±100% (equity near zero)"),
+    "payout_ratio": ("{c} <= 3", "a payout above 300% (profit near zero)"),
+    "cash_conversion": ("abs({c}) <= 10", "cash conversion beyond ±10x (profit near zero)"),
+    "pe": ("{c} <= 200", "a P/E above 200 (profit near zero)"),
+    "ps": ("{rev} >= {floor}", "revenue under EUR 10m"),
+}
+
+
+def comparable_sql(name: str, alias: str = "y") -> str | None:
+    """The condition (on company_years as `alias`) for a measure to be compared across companies, or None."""
+    if name not in COMPARABLE:
+        return None
+    return "(" + COMPARABLE[name][0].format(c=f"{alias}.{name}", rev=f"{alias}.revenue_eur", floor=MIN_REVENUE_EUR) + ")"
 
 
 def ratio_sql(name: str, num: str, den: str) -> str:

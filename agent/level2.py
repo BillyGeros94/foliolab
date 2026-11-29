@@ -45,6 +45,7 @@ companies: company_id, name, country (ISO 2-letter code: 'GR', 'US', 'DE'), sect
   Services, Consumer Cyclical, Consumer Defensive, Energy, Financial Services, Healthcare, Industrials, Real Estate,
   Technology, Utilities, or NULL), industry, is_bank (boolean), canonical_id, market_value (EUR, today)
 countries: country (ISO code), name, region ('Europe', 'North America', 'Asia', 'South America', 'Africa', 'Oceania')
+  (company_years has no country, sector or region: join companies, then countries, for them)
 metrics: metric, label, unit_kind, definition (what each measure means)
 
 Rules:
@@ -63,7 +64,8 @@ SYSTEM = """You answer a question about listed companies' financial data by writ
 
 Reply with one JSON object:
 {"sql": "the query",
- "title": "a short title for the answer, with its year(s)",
+ "title": "a short title for the answer, with its year(s), in the language of the question",
+ "value_label": "the answer's number named for a reader, in the language of the question (e.g. 'Average dividend yield')",
  "label": "the column that names each row (company_id, fiscal_year, sector, a country name, region)",
  "value": "the column holding the answer's number",
  "series": "for rows that are company-years: the column that separates the lines (usually company_id), else null",
@@ -81,6 +83,14 @@ class Spec:
     series: str | None
     units: dict
     chart: str
+    value_label: str = ""       # the number's name for a reader, in the question's language (axis and column)
+
+
+def _value_name(s: Spec) -> str:
+    """The value column as the reader sees it: the model's name for it when it holds no number of its own, else the
+    column's name ('avg_dividend_yield' -> 'avg dividend yield')."""
+    v = (s.value_label or "").strip()
+    return v if v and not re.search(r"\d", v) and len(v) <= 60 else s.value.replace("_", " ")
 
 
 def parse(text: str) -> Spec | str:
@@ -103,7 +113,22 @@ def parse(text: str) -> Spec | str:
     chart = str(d.get("chart") or "none").lower()
     return Spec(sql=str(d["sql"]), title=str(d.get("title") or "").strip(), label=str(d.get("label") or ""),
                 value=str(d.get("value") or ""), series=(str(d["series"]) if d.get("series") else None),
-                units={str(k): str(v).lower() for k, v in units.items()}, chart=chart if chart in CHARTS else "none")
+                units={str(k): str(v).lower() for k, v in units.items()}, chart=chart if chart in CHARTS else "none",
+                value_label=str(d.get("value_label") or ""))
+
+
+def _repair(s: Spec, df: pd.DataFrame) -> None:
+    """A spec naming columns the result does not have, when the result leaves no doubt: exactly one text column and
+    one number column are the label and the value (2026-11-29: the spec said 'country', the query 'label'). Units given
+    for the named column follow it."""
+    if df.empty or (s.label in df.columns and s.value in df.columns) or s.series or len(df.columns) != 2:
+        return
+    num = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
+    txt = [c for c in df.columns if c not in num]
+    if len(num) == 1 and len(txt) == 1:
+        if s.value != num[0] and s.value in s.units:
+            s.units[num[0]] = s.units.pop(s.value)
+        s.label, s.value = txt[0], num[0]
 
 
 def spec_problems(s: Spec, df: pd.DataFrame) -> list[str]:
@@ -111,6 +136,7 @@ def spec_problems(s: Spec, df: pd.DataFrame) -> list[str]:
     out = []
     if df.empty:
         return out
+    _repair(s, df)
     if s.label not in df.columns:
         out.append(f"label column {s.label!r} is not in the result ({', '.join(df.columns)})")
     if s.value not in df.columns:
@@ -204,7 +230,7 @@ def answer(con: duckdb.DuckDBPyConnection, sandbox: Sandbox, s: Spec, question: 
         col = df[c] if pd.api.types.is_numeric_dtype(df[c]) else df[c].map(named)
         if pd.api.types.is_numeric_dtype(df[c]) and units[c]:
             col = df[c].map(lambda v, u=units[c]: _fmt(v, u))
-        shown["company" if c == "company_id" else c.replace("_", " ")] = col
+        shown["company" if c == "company_id" else (_value_name(s) if c == s.value else c.replace("_", " "))] = col
     chart = _chart(s, df, title, named)
     # the companies shown: a company_id column, else any column whose values are company IDs (a label named "key")
     id_cols = ["company_id"] if "company_id" in raw.columns else \
@@ -216,7 +242,7 @@ def answer(con: duckdb.DuckDBPyConnection, sandbox: Sandbox, s: Spec, question: 
     src = year_sources(con, cids, years) if cids and years else year_sources(con, [], [])
     first = shown.iloc[0]
     lab = first["company" if s.label == "company_id" else s.label.replace("_", " ")]
-    val = first[s.value.replace("_", " ")] if s.value != "company_id" else ""
+    val = first[_value_name(s)] if s.value != "company_id" else ""
     text = (f"{title}: {lab}, {val}." if len(df) == 1 else f"{title}: {len(df)} rows; the first is {lab}, {val}.")
     notes = ["A custom query (level 2): written for this question and checked before it ran; the figures are the "
              "database's own."]
@@ -238,15 +264,15 @@ def _chart(s: Spec, df: pd.DataFrame, title: str, named):
     try:
         if s.chart == "bar" and not s.series and len(df) <= MAX_BARS:
             items = [(str(named(k)), None if pd.isna(v) else float(v)) for k, v in zip(df[s.label], vals)]
-            return charts.bars(items, title, s.value.replace("_", " "), percent=percent)
+            return charts.bars(items, title, _value_name(s), percent=percent)
         if s.chart == "line":
             series: dict = {}
-            groups = df.groupby(s.series, sort=False) if s.series else [(s.value.replace("_", " "), df)]
+            groups = df.groupby(s.series, sort=False) if s.series else [(_value_name(s), df)]
             for name, part in groups:
                 series[str(named(name))] = [(_key(x), None if pd.isna(v) else float(v))
                                             for x, v in zip(part[s.label], part[s.value])]
             if len(series) <= 8:
-                return charts.line(series, title, s.value.replace("_", " "), percent=percent)
+                return charts.line(series, title, _value_name(s), percent=percent)
     except Exception:                     # noqa: BLE001 - a chart is a bonus: the table stands without it
         return None
     return None

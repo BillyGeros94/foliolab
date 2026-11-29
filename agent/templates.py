@@ -23,7 +23,7 @@ from agent import charts
 from agent.geography import GROUP_LABEL, GROUP_MEMBERS
 from agent.catalog import TEMPLATES, Values, validate
 from agent.data import has_daily
-from pipeline.measures import MARKET, PRICE_DAYS, RATIOS
+from pipeline.measures import COMPARABLE, MARKET, PRICE_DAYS, RATIOS, comparable_sql
 
 MINOR_UNITS = {"GBp": "GBP", "GBX": "GBP", "ZAc": "ZAR", "ILA": "ILS"}
 COMPLETE_SHARE = 0.8        # a group's default year: the latest one with 80% of the most companies reporting
@@ -134,6 +134,21 @@ def unit_kind(vals: Values, metric: str) -> str:
 def cy_col(m: str) -> str:
     """The measure's column in company_years: metrics in EUR, ratios and market measures by name."""
     return m if (m in RATIOS or m in MARKET) else f"{m}_eur"
+
+
+def comparable(con, measures, year, where) -> tuple[str, list[str]]:
+    """Across companies, only ratios over a material base (pipeline.measures.COMPARABLE): the extra SQL condition and
+    a note naming how many companies of the group were left out and why (none: no note)."""
+    conds = [(m, comparable_sql(m)) for m in dict.fromkeys(measures) if comparable_sql(m)]
+    if not conds:
+        return "TRUE", []
+    notes = []
+    for m, c in conds:
+        k = con.execute(f"""SELECT count(*) FROM company_years y {GROUP_JOIN} WHERE y.fiscal_year = {year}
+                            AND y.{m} IS NOT NULL AND NOT {c} AND {where}""").fetchone()[0]
+        if k:
+            notes.append(f"{k} {'company' if k == 1 else 'companies'} left out as not comparable: {COMPARABLE[m][1]}.")
+    return " AND ".join(c for _, c in conds), notes
 
 
 def money(v, cur: str, unit: str = "currency") -> str:
@@ -475,15 +490,23 @@ def ranking(con, vals, p, mode):
     lab = label(vals, m)
     if year is None:
         return no_data("ranking", p, lab, f"No {group} have a {lab.lower()} in the data.")
-    sql = f"""SELECT y.company_id, c.name, y.{col} AS v FROM company_years y {GROUP_JOIN}
-              WHERE y.fiscal_year = {year} AND y.{col} IS NOT NULL AND {where}
+    ok, left_out = comparable(con, [m], year, where)
+    sql = f"""SELECT y.company_id, c.name, c.sector, c.industry, y.{col} AS v FROM company_years y {GROUP_JOIN}
+              WHERE y.fiscal_year = {year} AND y.{col} IS NOT NULL AND {ok} AND {where}
               ORDER BY v {'DESC' if order == 'desc' else 'ASC'}, y.company_id LIMIT {n}"""
     df = con.execute(sql).df()
     title = f"The {len(df)} {group} with the {word} {lab.lower()}, fiscal {year}"
     if df.empty:
         return no_data("ranking", p, title, f"No {group} have a {lab.lower()} for fiscal {year}.", sql)
-    notes = (newest_note(con, col, where, year) if not p["year"] else []) + [measure_note(vals, m)]
+    notes = (newest_note(con, col, where, year) if not p["year"] else []) + [measure_note(vals, m)] + left_out
     table = pd.DataFrame({"Rank": range(1, len(df) + 1), "Company": df.name, lab: [measure_text(v, vals, m) for v in df.v]})
+    if not p.get("sector"):                         # across sectors, the reader sees which kind of company leads
+        table["Sector"] = df.sector.fillna("-").tolist()
+    if m in ("net_margin", "operating_margin") and order == "desc":
+        gains = (df.sector.eq("Real Estate") | df.industry.eq("Asset Management")).sum()
+        if gains >= max(2, len(df) // 3):
+            notes.append(f"{gains} of the {len(df)} are property or investment companies, whose profit includes "
+                         "revaluation and investment gains.")
     chart = charts.bars(list(zip(df.name, df.v)), title, lab, percent=vals.unit(m) == "percent", mode=mode)
     text = (f"The {word} {lab.lower()} among {group} in fiscal {year}: "
             + ", ".join(f"{r.name} ({measure_text(r.v, vals, m)})" for r in df.head(3).itertuples()) + (" and others" if len(df) > 3 else "") + ".")
@@ -601,11 +624,12 @@ def screen(con, vals, p, mode):
     measures = list(dict.fromkeys([c["measure"] for c in conds] + [sort]))
     test = " AND ".join(f"y.{cy_col(c['measure'])} {c['op']} {c['threshold']!r}" for c in conds)
     cols = ", ".join(f"y.{cy_col(m)} AS {m}" for m in measures)
-    sql = f"""SELECT y.company_id, c.name, {cols} FROM company_years y {GROUP_JOIN}
-              WHERE y.fiscal_year = {year} AND {test} AND {where}
-              ORDER BY y.{cy_col(sort)} {'DESC' if order == 'desc' else 'ASC'} NULLS LAST, y.company_id"""
     if not year:
         return no_data("screen", p, "Screen", f"No {group} have the figures to screen in any year.")
+    ok, left_out = comparable(con, measures, year, where)
+    sql = f"""SELECT y.company_id, c.name, {cols} FROM company_years y {GROUP_JOIN}
+              WHERE y.fiscal_year = {year} AND {test} AND {ok} AND {where}
+              ORDER BY y.{cy_col(sort)} {'DESC' if order == 'desc' else 'ASC'} NULLS LAST, y.company_id"""
     df = con.execute(sql).df()
     rule = " and ".join(f"{label(vals, c['measure']).lower()} {OP_TEXT[c['op']]} "
                         f"{measure_text(c['threshold'], vals, c['measure'])}" for c in conds)
@@ -617,7 +641,7 @@ def screen(con, vals, p, mode):
     shown = df.head(n)
     notes = [f"{len(df)} of the {screened} {group} with all the figures for fiscal {year} meet the conditions"
              + (f"; the first {n} shown, by {label(vals, sort).lower()}." if len(df) > n else ".")]
-    notes += [measure_note(vals, m) for m in measures if m in MARKET][:1]
+    notes += [measure_note(vals, m) for m in measures if m in MARKET][:1] + left_out
     table = pd.DataFrame({"Company": shown.name, **{label(vals, m): [measure_text(v, vals, m) for v in shown[m]] for m in measures}})
     if len({c["measure"] for c in conds}) >= 2 and len(df) >= 3:
         x, y = conds[0]["measure"], conds[1]["measure"]
@@ -888,8 +912,9 @@ def peer_scatter(con, vals, p, mode):
     where = peer_where(p)
     year = p["year"] or complete_year(con, cy_col(x), where)
     group = peer_text(p, con)
+    ok, left_out = comparable(con, [x, y], year, where) if year else ("TRUE", [])
     sql = f"""SELECT c.company_id, c.name, y.{cy_col(x)} AS x, y.{cy_col(y)} AS y FROM company_years y {GROUP_JOIN}
-              WHERE y.fiscal_year = {year} AND y.{cy_col(x)} IS NOT NULL AND y.{cy_col(y)} IS NOT NULL AND {where}
+              WHERE y.fiscal_year = {year} AND y.{cy_col(x)} IS NOT NULL AND y.{cy_col(y)} IS NOT NULL AND {ok} AND {where}
               ORDER BY c.company_id LIMIT {MAX_POINTS}"""
     df = con.execute(sql).df() if year else pd.DataFrame()
     title = f"{label(vals, y)} against {label(vals, x).lower()}: {group}, fiscal {year}"
@@ -908,7 +933,7 @@ def peer_scatter(con, vals, p, mode):
                            vals.unit(y) == "percent", mode, y_range=y_range if len(out) else None)
     table = pd.DataFrame({"Company": df.name, xl: [measure_text(v, vals, x) for v in df.x],
                           yl: [measure_text(v, vals, y) for v in df.y]})
-    notes = [f"{len(df)} {group} with both figures."]
+    notes = [f"{len(df)} {group} with both figures."] + left_out
     if len(out):
         notes.append("Beyond the chart's range (in the table): " + ", ".join(
             f"{r.name} ({measure_text(r.y, vals, y)})" for r in out.sort_values("y").head(8).itertuples())

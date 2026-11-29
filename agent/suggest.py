@@ -12,10 +12,8 @@ MAX = 3
 
 def follow_ups(reply, names: dict, vals, lang: str = "en") -> list[str]:
     """2-3 next questions; lang 'el': in Greek (phase 5b step 8), for the templates a Greek reader meets most."""
-    if lang == "el":
-        greek = _greek(reply, names, vals)
-        if greek:
-            return greek
+    if lang == "el":                    # a Greek answer never gets English suggestions (2026-11-29): none rather than English
+        return _greek(reply, names, vals)
     a = reply.answer
     if reply.kind != "answer" or a is None:
         return []
@@ -109,13 +107,39 @@ def _greek(reply, names: dict, vals) -> list[str]:
     p, t = a.params, a.template
     one = p.get("company") or ((p.get("companies") or [None])[0] if len(p.get("companies") or []) == 1 else None)
     name = names.get(one, "") if one else ""
+    many = [names.get(c, c) for c in p.get("companies") or []]
+    joined = (", ".join(many[:-1]) + " και " + many[-1]) if len(many) > 1 else (many[0] if many else "")
+    year = p.get("to_year") or p.get("year")
     out = []
     if t == "metric_trend" and name:
-        out += [f"Καθαρό περιθώριο της {name} διαχρονικά", f"Πώς συγκρίνεται η {name} με τον κλάδο της;"]
+        out += [f"Πώς κινήθηκε το καθαρό περιθώριο της {name};", f"Πώς τα πάει η {name} σε σχέση με τον κλάδο της;"]
     elif t == "company_snapshot" and name:
-        out += [f"Έσοδα της {name} την τελευταία δεκαετία", f"Μερισματική απόδοση της {name}"]
+        out += [f"Πώς κινήθηκαν τα έσοδα της {name} την τελευταία δεκαετία;", f"P/E και μερισματική απόδοση της {name}",
+                f"Η πορεία της μετοχής της {name} από το 2020"]
+    elif t == "compare_companies" and many:
+        out += [f"Καθαρό περιθώριο για {joined}", f"P/E για {joined}"]
+    elif t == "ratio_trend" and many:
+        out += [f"Έσοδα για {joined}"]
     elif t == "ranking" and p.get("country") == "GR":
         out += ["Καθαρά κέρδη των ελληνικών τραπεζών από το 2021", "Απόδοση ιδίων κεφαλαίων των ελληνικών τραπεζών"]
+    elif t == "ranking":
+        top = [names.get(k, k) for k, _ in reply.rows[:3] if k in names]
+        if len(top) >= 2:
+            out.append(f"P/E και μερισματική απόδοση για {', '.join(top[:-1])} και {top[-1]}")
+        if year:
+            out.append(f"Η ίδια κατάταξη για το {year - 1}")
+    elif t == "peer_benchmark" and name:
+        out += [f"Πώς κινήθηκε η {name} τα τελευταία χρόνια;"]
+    elif t == "valuation" and many:
+        out += [f"Η πορεία της μετοχής της {many[0]} από το 2020"]
+    elif t == "price_history" and many:
+        out += [f"P/E για {joined}", f"Έσοδα για {joined}"]
+    elif t == "screen":
+        out.append("Το ίδιο φίλτρο για την προηγούμενη χρήση")
+    elif t == "custom_query":
+        ys = sorted({int(y) for y in re.findall(r"(?<!\d)(?:19|20)\d\d(?!\d)", p.get("sql") or "")})
+        if len(ys) == 1:
+            out.append(f"Και το {ys[0] - 1};")
     elif t == "macro_trend" and len(p.get("areas") or []) == 1:
         where = GREEK_PLACE.get(p["areas"][0])
         if where:

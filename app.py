@@ -15,6 +15,7 @@ import json
 import re
 import time
 
+import pandas as pd
 import streamlit as st
 
 BRAND = "Mimir"             # the only place the name is written (page title, top bar, input, method)
@@ -31,39 +32,43 @@ CARDS = [   # (title, question)
     ("Sectors", "Total net income of Greek banks from 2021 to 2024"),
 ]
 CARDS_EL = [   # the same examples in Greek (D84, 2026-11-28): the agent answers them in Greek
-    ("Τάσεις", "Έσοδα και καθαρό περιθώριο κέρδους της Apple από το 2020"),
-    ("Κατατάξεις", "Οι 10 μεγαλύτερες ευρωπαϊκές εταιρείες σε χρηματιστηριακή αξία"),
-    ("Συγκρίσεις", "Σύγκρινε τα έσοδα των Shell, BP και TotalEnergies το 2024"),
-    ("Έναντι ομοειδών", "Πώς συγκρίνεται η απόδοση ιδίων κεφαλαίων της Eurobank με τις άλλες ελληνικές τράπεζες;"),
-    ("Φίλτρα", "Ευρωπαϊκές εταιρείες με P/E κάτω από 12 και μερισματική απόδοση πάνω από 5% το 2024"),
-    ("Κλάδοι", "Συνολικά καθαρά κέρδη των ελληνικών τραπεζών από το 2021 έως το 2024"),
+    # written as a Greek would ask, not translated (owner, 2026-11-29: the first version read unnaturally)
+    ("Διαχρονικά", "Πώς κινήθηκαν τα έσοδα και το καθαρό περιθώριο της Apple από το 2020;"),
+    ("Κατατάξεις", "Ποιες είναι οι 10 μεγαλύτερες εταιρείες της Ευρώπης σε κεφαλαιοποίηση;"),
+    ("Συγκρίσεις", "Σύγκρινε τα έσοδα της Shell, της BP και της TotalEnergies το 2024"),
+    ("Ανταγωνιστές", "Πού βρίσκεται η Eurobank σε απόδοση ιδίων κεφαλαίων σε σχέση με τις άλλες ελληνικές τράπεζες;"),
+    ("Κριτήρια", "Ευρωπαϊκές εταιρείες με P/E κάτω από 12 και μερισματική απόδοση πάνω από 5% το 2024"),
+    ("Κλάδοι", "Πόσα κέρδισαν συνολικά οι ελληνικές τράπεζες από το 2021 έως το 2024;"),
 ]
 # the app's own words in the interface language (D84): the answers follow the question's language, as before
 TEXT = {
-    "tagline": ("Companies and economies, analysed at the source.", "Εταιρείες και οικονομίες, αναλυμένες στην πηγή."),
-    "coverage": ("{n:,} companies · {k} countries · filings to FY{y}", "{n:,} εταιρείες · {k} χώρες · αναφορές έως τη χρήση {y}"),
-    "intro": ("Results, ratios, peers and valuations of listed companies in Europe and the US, and companies worldwide "
-              "listed in New York, in English or Greek. Every figure comes with its source.",
-              "Αποτελέσματα, δείκτες, ομοειδείς και αποτιμήσεις εισηγμένων εταιρειών της Ευρώπης και των ΗΠΑ, και εταιρειών "
-              "απ' όλο τον κόσμο εισηγμένων στη Νέα Υόρκη, στα ελληνικά ή στα αγγλικά. Κάθε αριθμός συνοδεύεται από την πηγή του."),
-    "examples": ("Examples", "Παραδείγματα"),
-    "foot": ("For information only · not investment advice", "Μόνο για ενημέρωση · όχι επενδυτική συμβουλή"),
-    "method": ("Method", "Μέθοδος"),
+    "tagline": ("Companies and economies, analysed at the source.", "Εταιρείες και οικονομίες, απευθείας από την πηγή."),
+    "coverage": ("{n} companies · {k} countries · filings to FY{y}", "{n} εταιρείες · {k} χώρες · στοιχεία έως τη χρήση {y}"),
+    "intro": ("Results, ratios, peers and valuations of listed companies in Europe, the US, Japan and Korea, and companies "
+              "worldwide listed in New York, in English or Greek. Every figure comes with its source.",
+              "Αποτελέσματα, αριθμοδείκτες, συγκρίσεις με ανταγωνιστές και αποτιμήσεις για εισηγμένες της Ευρώπης, των "
+              "ΗΠΑ, της Ιαπωνίας και της Κορέας, αλλά και για εταιρείες απ' όλο τον κόσμο που διαπραγματεύονται στη Νέα "
+              "Υόρκη. Ρωτήστε στα ελληνικά ή στα αγγλικά· κάθε νούμερο έχει δίπλα την πηγή του."),
+    "examples": ("Examples", "Δοκιμάστε"),
+    "foot": ("For information only · not investment advice", "Μόνο για ενημέρωση · δεν αποτελεί επενδυτική συμβουλή"),
+    "method": ("Method", "Μεθοδολογία"),
     "currency_help": ("The currency answers are shown in; each figure is converted at the rate of its own period.",
-                      "Το νόμισμα των απαντήσεων· κάθε αριθμός μετατρέπεται με την ισοτιμία της δικής του περιόδου."),
+                      "Σε ποιο νόμισμα βλέπετε τα ποσά. Κάθε ποσό μετατρέπεται με την ισοτιμία της περιόδου στην οποία "
+                      "αναφέρεται."),
     "new_chat": ("New chat", "Νέα συζήτηση"),
     "ask": ("Ask {b} about a company, a country or a sector", "Ρωτήστε τον {b} για μια εταιρεία, μια χώρα ή έναν κλάδο"),
     "limit": ("This session has reached its question limit. Please start a new session later.",
-              "Η συνεδρία έφτασε το όριο ερωτήσεων. Ξεκινήστε μια νέα συνεδρία αργότερα."),
-    "thinking": ("Analysing the filings...", "Ανάλυση των αναφορών..."),
+              "Φτάσατε το όριο ερωτήσεων για αυτή την επίσκεψη. Δοκιμάστε ξανά λίγο αργότερα."),
+    "thinking": ("Analysing the filings...", "Ψάχνω στις οικονομικές καταστάσεις..."),
     "yes": ("Yes, {x}", "Ναι, {x}"),
     "no_other": ("No, another company", "Όχι, άλλη εταιρεία"),
     "no_reply": ("Then that company is not in the data I hold. Ask which companies I cover for a country or sector, or "
                  "try its full name.",
-                 "Τότε η εταιρεία αυτή δεν υπάρχει στα δεδομένα μου. Ρωτήστε ποιες εταιρείες καλύπτω σε μια χώρα ή έναν "
-                 "κλάδο, ή δοκιμάστε την πλήρη επωνυμία της."),
+                 "Τότε δεν την έχω στα στοιχεία μου. Δοκιμάστε με την πλήρη επωνυμία της ή ρωτήστε ποιες εταιρείες "
+                 "καλύπτω σε μια χώρα ή έναν κλάδο."),
     "myth": ("{b}: in Norse myth, the keeper of the well of knowledge. Here the well is the companies' own filings.",
-             "{b}: στη σκανδιναβική μυθολογία, ο φύλακας της πηγής της γνώσης. Εδώ η πηγή είναι οι αναφορές των ίδιων των εταιρειών."),
+             "{b}: στη σκανδιναβική μυθολογία, ο φύλακας της πηγής της σοφίας. Εδώ πηγή είναι οι οικονομικές "
+             "καταστάσεις που δημοσιεύουν οι ίδιες οι εταιρείες."),
 }
 
 
@@ -76,6 +81,21 @@ def t(key: str, **kw) -> str:
     """The app's own text in the interface language."""
     en, el = TEXT[key]
     return (el if lang_ui() == "el" else en).format(**kw)
+
+
+def thousands(n: int) -> str:
+    """A whole number in the interface language's form: 4,301 in English, 4.301 in Greek."""
+    s = f"{n:,}"
+    return s.replace(",", ".") if lang_ui() == "el" else s
+
+
+def caps(s: str) -> str:
+    """Text for the small capitals labels. CSS capitals keep Greek accents (ΑΝΑΦΟΡΈΣ), which Greek capitals never
+    carry, so Greek text is put in capitals here without its tonos (the diaeresis stays)."""
+    if not re.search("[Ͱ-Ͽἀ-῿]", s):
+        return s
+    import unicodedata
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", s.upper()).replace("́", ""))
 MARK = """<svg class="mark" width="26" height="26" viewBox="0 0 26 26" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
 <rect width="26" height="26" rx="7"/><polyline points="6,17.5 10.5,12.5 14,15 20,8" fill="none" stroke-width="2.2"
 stroke-linecap="round" stroke-linejoin="round"/><circle cx="20" cy="8" r="1.7"/></svg>"""
@@ -111,7 +131,10 @@ header[data-testid="stHeader"] button, header[data-testid="stHeader"] a { pointe
 .st-key-newchat button p { color: var(--bg) !important; }
 .st-key-totop, .st-key-tonew { display: none; }
 .st-key-method button { border: 0 !important; background: transparent !important; min-height: 2.15rem; padding: 0 .4rem; }
-.st-key-method button p { font-size: .85rem; color: var(--muted); }
+.st-key-method button p { font-size: .85rem; color: var(--muted); white-space: nowrap; }
+/* EN | ΕΛ: one small pill pair side by side, never stacked */
+.st-key-uilang [data-testid="stButtonGroup"], .st-key-uilang [data-testid="stButtonGroup"] > div { flex-wrap: nowrap !important; }
+.st-key-uilang [data-testid="stButtonGroup"] button { padding: .1rem .55rem !important; min-height: 2.15rem; }
 .st-key-method button:hover p { color: var(--ink); }
 .st-key-method button [data-testid="stIconMaterial"] { display: none; }
 /* the Method panel is drawn outside the app, where the page's theme cannot be read (light-dark() would always pick
@@ -188,15 +211,24 @@ header[data-testid="stHeader"] button, header[data-testid="stHeader"] a { pointe
 [class*="st-key-card_"] button p { font-size: .95rem; line-height: 1.4; color: var(--ink); }
 [class*="st-key-card_"] button code { font-family: var(--mono); font-size: .72rem; color: var(--muted);
   background: none; padding: 0; margin-right: 1.1rem; }
-[class*="st-key-card_"] button strong { display: inline-block; min-width: 8.2rem; font-weight: 400; color: var(--muted); }
+[class*="st-key-card_"] button strong { font-weight: 400; color: var(--muted); }
+/* number, label, question in three columns: a long label (Greek "Έναντι ομοειδών") or a long question never runs
+   under the other column */
+[class*="st-key-card_"] button p { display: grid; grid-template-columns: 2.2rem 9.6rem 1fr; align-items: baseline; }
+[class*="st-key-card_"] button code { margin-right: 0; }
 .foot { margin-top: 1.4rem; }
 @media (max-width: 640px) {
   .hero { margin-top: 3vh; } .hero .title { font-size: 2.2rem; }
-  [class*="st-key-card_"] button strong { display: block; min-width: 0; }
-  .st-key-topbar [data-testid="stHorizontalBlock"] { flex-wrap: nowrap; gap: .5rem; }
-  .st-key-topbar [data-testid="stColumn"] { min-width: 0 !important; width: auto !important; flex: 0 0 5.6rem !important; }
-  .st-key-topbar [data-testid="stColumn"]:nth-child(2) { flex: 0 0 auto !important; }
-  .st-key-topbar [data-testid="stColumn"]:first-child { flex: 1 1 auto !important; }
+  /* the number and label on one line, the question below */
+  [class*="st-key-card_"] button p { display: block; }
+  [class*="st-key-card_"] button code { margin-right: .8rem; }
+  [class*="st-key-card_"] button strong::after { content: ""; display: block; }
+  /* the top bar in two rows: brand and New chat; then language, Method and currency */
+  .st-key-topbar [data-testid="stHorizontalBlock"] { flex-wrap: wrap; gap: .5rem; row-gap: .45rem; }
+  .st-key-topbar [data-testid="stColumn"] { min-width: 0 !important; width: auto !important; flex: 0 0 auto !important; order: 2; }
+  .st-key-topbar [data-testid="stColumn"]:first-child { flex: 1 1 calc(100%% - 9rem) !important; order: 0; }
+  .st-key-topbar [data-testid="stColumn"]:last-child { flex: 0 0 8rem !important; order: 1; }
+  .st-key-topbar [data-testid="stColumn"]:nth-child(4) { flex: 0 0 5.6rem !important; }
 }
 </style>
 """
@@ -266,16 +298,16 @@ def top_bar():
 def landing():
     c = coverage()
     head, tail = t("tagline").split(", ", 1)
-    st.markdown(f'<div class="hero"><div class="mono">{t("coverage", n=c["companies"], k=c["countries"], y=c["year"])}'
+    st.markdown(f'<div class="hero"><div class="mono">{caps(t("coverage", n=thousands(c["companies"]), k=c["countries"], y=c["year"]))}'
                 f'</div><div class="title">{head},<br><span>{tail}</span></div><p>{t("intro")}</p></div>',
                 unsafe_allow_html=True)
     with st.container(key="cards"):
-        st.markdown(f'<div class="mono">{t("examples")}</div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="mono">{caps(t("examples"))}</div>', unsafe_allow_html=True)
         for i, (title, q) in enumerate(CARDS_EL if lang_ui() == "el" else CARDS):
             if st.button(f"`{i + 1:02d}` **{title}** {q}", key=f"card_{i}", width="stretch"):
                 st.session_state.pending = q
                 st.rerun()
-    st.markdown(f'<div class="mono foot">{t("foot")}</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="mono foot">{caps(t("foot"))}</div>', unsafe_allow_html=True)
     with st.container(key="totop"):     # the chat view keeps the bottom in sight; the landing opens at its top
         import streamlit.components.v1 as components
         components.html("<script>const c = window.parent.document.querySelector("
@@ -287,10 +319,14 @@ def show_reply(reply, i: int, last: bool, animate: bool):
     if reply.kind == "busy":
         st.info(reply.text, icon=":material/hourglass_top:")
         return
+    from agent import i18n
+    from agent.agent import language as _lang_of
+    # a Greek answer's numbers in Greek form (10,3%), whoever wrote the sentence (2026-11-29)
+    text = i18n.digits(reply.text, _lang_of(getattr(reply, "question", "") or reply.text))
     if animate and not st.session_state.get("_no_typing"):
-        st.write_stream(typed(reply.text))
+        st.write_stream(typed(text))
     else:
-        st.markdown(reply.text)
+        st.markdown(text)
     if reply.kind == "ask_back" and reply.options:
         if last:
             if len(reply.options) == 1:
@@ -312,7 +348,7 @@ def show_reply(reply, i: int, last: bool, animate: bool):
     else:
         src = f" · {n_src} source{'s' if n_src != 1 else ''}" if n_src else ""
         meta = f"Answered in {reply.seconds:.1f} s{src}"
-    st.markdown(f'<div class="mono meta">{meta}</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="mono meta">{caps(meta)}</div>', unsafe_allow_html=True)
     if last:
         from agent.suggest import follow_ups
         ag = agent()
@@ -332,7 +368,7 @@ def show_tiles(tiles):
     if not tiles:
         return
     arrow = {1: "▲ ", -1: "▼ ", 0: ""}
-    cells = "".join(f'<div class="tile"><div class="mono">{html.escape(t.label)}</div><div class="v">{html.escape(t.value)}</div>'
+    cells = "".join(f'<div class="tile"><div class="mono">{html.escape(caps(t.label))}</div><div class="v">{html.escape(t.value)}</div>'
                     + (f'<div class="c">{arrow[t.direction]}{html.escape(t.change)}</div>' if t.change else "") + "</div>"
                     for t in tiles)
     st.markdown(f'<div class="tiles">{cells}</div>', unsafe_allow_html=True)
@@ -381,10 +417,12 @@ def show_answer(a, key: str, reply):
             if lang == "el":                            # Greek headers, and amounts and rates in Greek number form
                 shown = a.table.copy()
                 for c in shown.columns:
-                    if shown[c].dtype == object and c != "Link":
-                        shown[c] = shown[c].map(lambda v: i18n.greek_number(v) if isinstance(v, str) and
-                                                any(ch.isdigit() for ch in v) and not v.isdigit() else v)
-                shown = shown.rename(columns={c: i18n.phrase(c, lang) for c in shown.columns if c != TREND})
+                    # text columns: 'object' in older pandas, a string dtype in pandas 3 (the check missed them all)
+                    if not pd.api.types.is_numeric_dtype(shown[c]) and c not in ("Link", TREND):
+                        shown[c] = shown[c].map(lambda v: (lambda w: i18n.greek_number(w) if isinstance(w, str) and
+                                                any(ch.isdigit() for ch in w) and not w.isdigit() else w)
+                                                (i18n.cell(v, lang)))
+                shown = shown.rename(columns={c: i18n.header(c, lang) for c in shown.columns if c != TREND})
             st.dataframe(shown, hide_index=True, width="stretch", column_config=cfg)
     if "Sources" in tabs:
         with tabs["Sources"]:
@@ -403,20 +441,22 @@ def show_answer(a, key: str, reply):
 def methodology():
     """Where the numbers come from: one click away from the top bar, on every screen."""
     c = coverage()
-    st.markdown(f'<div class="mono" style="margin-bottom:.6rem">{t("method")}</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="mono" style="margin-bottom:.6rem">{caps(t("method"))}</div>', unsafe_allow_html=True)
     if lang_ui() == "el":
         st.markdown(
-            f"**Δεδομένα.** Ετήσιες εκθέσεις που κατατίθενται στην SEC (αμερικανικές και ξένες εταιρείες) και στην "
-            f"ευρωπαϊκή μορφή ESEF, καθώς και στις αρχές της Κορέας και της Ιαπωνίας: {c['companies']:,} εταιρείες σε "
-            f"{c['countries']} χώρες, τελευταία κατάθεση {c['filed']:%d/%m/%Y}. Τιμές μετοχών από το Yahoo Finance.\n\n"
-            "**Αριθμοί.** Κάθε αριθμός είναι αυτός που δημοσίευσε η ίδια η εταιρεία· ένα γλωσσικό μοντέλο επιλέγει μόνο "
-            "τον τρόπο της απάντησης και γράφει το σχόλιο, που μπορεί να αναφέρει μόνο αριθμούς των δεδομένων.\n\n"
-            "**Νομίσματα.** Ισοτιμίες αναφοράς της ΕΚΤ· για νομίσματα που η ΕΚΤ δεν δημοσιεύει, του ΔΝΤ (και της "
-            "Ομοσπονδιακής Τράπεζας των ΗΠΑ για το δολάριο Ταϊβάν). Αποτελέσματα και ταμειακές ροές με τη μέση ισοτιμία "
-            "της χρήσης, ισολογισμοί με την ισοτιμία του τέλους της, τιμές με την ισοτιμία της ημέρας. Οι αριθμοί όπως "
-            "δημοσιεύτηκαν εμφανίζονται πάντα δίπλα.\n\n"
-            "**Όρια.** Χωρίς προβλέψεις, χωρίς επενδυτικές συμβουλές· γερμανικές, ελβετικές και ιρλανδικές εταιρείες μόνο "
-            "όπου καταθέτουν στην SEC.")
+            f"**Από πού έρχονται τα στοιχεία.** Από τις ετήσιες οικονομικές καταστάσεις που υποβάλλουν οι εταιρείες: "
+            f"στην αμερικανική SEC, στην ευρωπαϊκή μορφή ESEF και στις εποπτικές αρχές της Κορέας και της Ιαπωνίας. "
+            f"Σήμερα καλύπτονται {thousands(c['companies'])} εταιρείες από {c['countries']} χώρες· η πιο πρόσφατη "
+            f"κατάθεση είναι της {c['filed']:%d/%m/%Y}. Οι τιμές των μετοχών είναι από το Yahoo Finance.\n\n"
+            "**Ποιος γράφει τι.** Τα νούμερα είναι πάντα αυτά που δημοσίευσε η ίδια η εταιρεία. Ένα γλωσσικό μοντέλο "
+            "απλώς διαλέγει πώς θα απαντηθεί η ερώτηση και γράφει το σχόλιο, χωρίς να μπορεί να βάλει αριθμό που δεν "
+            "υπάρχει στα στοιχεία.\n\n"
+            "**Νομίσματα.** Χρησιμοποιούνται οι ισοτιμίες αναφοράς της ΕΚΤ και, για όσα νομίσματα δεν δημοσιεύει, του "
+            "ΔΝΤ (για το δολάριο Ταϊβάν, της Fed). Τα αποτελέσματα και οι ταμειακές ροές μετατρέπονται με τη μέση "
+            "ισοτιμία της χρήσης, ο ισολογισμός με την ισοτιμία στο κλείσιμό της και οι τιμές με την ισοτιμία της ημέρας. "
+            "Δίπλα φαίνεται πάντα και το ποσό στο αρχικό νόμισμα.\n\n"
+            "**Τι δεν κάνει.** Δεν κάνει προβλέψεις και δεν δίνει επενδυτικές συμβουλές. Γερμανικές, ελβετικές και "
+            "ιρλανδικές εταιρείες υπάρχουν μόνο όσες υποβάλλουν στοιχεία στην SEC.")
     else:
         st.markdown(
             f"**Data.** Annual reports filed with the SEC (US and foreign filers), in the European ESEF format and with "
