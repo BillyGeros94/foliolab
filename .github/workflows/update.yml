@@ -13,6 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
+  actions: write                    # for the "keep this schedule enabled" step
   contents: read
 
 jobs:
@@ -27,8 +28,8 @@ jobs:
       EDINET_API_KEY: ${{ secrets.EDINET_API_KEY }}
       PYTHONUNBUFFERED: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
           cache: pip
@@ -52,3 +53,10 @@ jobs:
               echo "no summary: the update stopped before it (see the log)"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+      # GitHub switches off scheduled workflows after 60 days without repository activity: re-enabled on every run
+      # (as the demos' keep-alive does)
+      - name: Keep this schedule enabled
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/update.yml/enable"

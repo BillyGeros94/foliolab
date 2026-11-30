@@ -1,5 +1,6 @@
-# Streamlit Community Cloud puts an app to sleep after days without visits: a headless browser opens it every 3
-# hours, as for the three demos. Playwright is installed here only, never in the app.
+# Streamlit Community Cloud puts an app to sleep after 12 hours without traffic: a headless browser opens it every 3
+# hours, as for the three demos. Playwright is installed here only, never in the app. The football demo's setup, which
+# succeeds (2026-12-01: Playwright 1.55.0 failed to install on GitHub's current Ubuntu image).
 name: keepalive
 
 on:
@@ -8,38 +9,29 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: write                    # for the "keep this schedule enabled" step
   contents: read
 
 jobs:
   wake:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       APP_URL: ${{ vars.APP_URL }}
     steps:
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - name: Install Playwright
+      - name: Install Playwright and Chromium
         run: |
-          pip install playwright==1.55.0
+          pip install playwright==1.64.1
           python -m playwright install --with-deps chromium
-      - name: Open the app
-        run: |
-          python - <<'EOF'
-          import os
-          from playwright.sync_api import sync_playwright
-          url = os.environ["APP_URL"]
-          with sync_playwright() as p:
-              b = p.chromium.launch()
-              pg = b.new_page()
-              pg.goto(url, timeout=120000)
-              # a sleeping app shows a button to wake it
-              btn = pg.get_by_role("button", name="Yes, get this app back up!")
-              if btn.count():
-                  btn.click()
-                  pg.wait_for_timeout(60000)
-              pg.wait_for_timeout(15000)
-              print("opened", pg.title())
-              b.close()
-          EOF
+      - name: Open the app, waking it if asleep
+        run: python .github/scripts/keepalive.py "$APP_URL"
+      # GitHub switches off scheduled workflows after 60 days without repository activity: re-enabled on every run
+      - name: Keep this schedule enabled
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/keepalive.yml/enable"
