@@ -229,9 +229,19 @@ class Reply:
         return self.answer.rows if self.answer is not None and self.kind == "answer" else []
 
 
+MODES = ("both", "templates", "sql")
+
+
 class Agent:
     def __init__(self, con: duckdb.DuckDBPyConnection, llm: Groq | None = None, write: bool = True,
-                 reasoning: str = "low"):
+                 reasoning: str = "low", mode: str = "both"):
+        # the README comparison (agent_design section 9; owner 2026-11-30: "Build the comparison modes now"), for the
+        # evaluation only - the app always runs "both": "templates" = no model-written SQL (a question needing it is
+        # asked back); "sql" = no router and no templates (every question straight to the SQL writer). Names, typos
+        # and the questions back that our code asks are the same in all three.
+        if mode not in MODES:
+            raise ValueError(f"mode one of {MODES}")
+        self.mode = mode
         self.reasoning = reasoning              # the router's reasoning effort (D71: measured, accuracy first)
         self.router_tokens = {"low": ROUTER_TOKENS, "medium": 900, "high": 2000}[reasoning]   # room to think
         self.con = con
@@ -331,6 +341,13 @@ class Agent:
                 and PERIOD_ONLY.fullmatch(question.strip().lower()):
             try:                                    # "and in 2023?" after a custom answer: the same query, that year
                 reply = self._sql(question, {"action": "sql", "quick": "period follow-up"}, companies)
+            except Busy as e:
+                reply = busy_reply(e, question)
+            reply.companies = companies
+            return self._done(reply, t0, calls0, tok0)
+        if self.mode == "sql":                      # the comparison's SQL-only setup: no router, no templates
+            try:
+                reply = self._sql(question, {"action": "sql", "quick": "sql only"}, companies)
             except Busy as e:
                 reply = busy_reply(e, question)
             reply.companies = companies
@@ -494,6 +511,8 @@ class Agent:
         """Level 2 (step 8, D79): the SQL writer's query, checked and run under locks, as an answer. A refused query,
         a database error or a spec that does not fit the result gets one retry naming the problem; then we ask back.
         The query is kept in the reply (logs, evaluation, a follow-up), never shown in the app (owner, 2026-11-21)."""
+        if self.mode == "templates":                 # the comparison's templates-only setup: no model-written SQL
+            return Reply("ask_back", say("no_template", language(question)), route={**route, "mode": "templates"})
         from agent.sql_guard import Sandbox, SqlError
         if self._sandbox is None:
             self._sandbox = Sandbox(self.con)
@@ -612,6 +631,8 @@ class Agent:
             fallback = i18n.fallback(tiles) if tiles else say("nothing_more", "el")
         text = self._chat_writer(lang, EXPLAIN_SYSTEM, user, WRITER_TOKENS + 300) or ""
         ok = text and numbers_ok(text, sources + [prev.text, prev.question, " ".join(obs_all)]) and not ADVICE.search(text)
+        # a multiple in words only where our own data says it (the writer's earlier note is no source for it)
+        ok = ok and not unstated_multiple(text, sources + obs_all + [question, prev.question])
         reply = Reply("answer", text.strip() if ok else fallback, template=prev.template, params=prev.params,
                       route={"action": "interpret", "accepted": bool(ok)}, companies=prev.companies)
         reply.question, reply.context = prev.question, prev.context     # the next message follows on from the answer
@@ -736,7 +757,28 @@ def note_problems(text: str, sources: list[str], obs: list[str], question: str) 
         out.append(f"a stock phrase ('{s.group()}')")
     if not direction_ok(text, obs, question):
         out.append("a direction (rose, fell, every year) the observations do not state")
+    m = unstated_multiple(text, sources + obs + [question])
+    if m:
+        out.append(f"a multiple in words ('{m}') the observations do not state: use their 'N times' figure")
     return out
+
+
+# "double", "twice", "half": a size compared in words the number check cannot see (2026-11-30: "ASML ... more than
+# double that of the second-ranked company" at 461.7 against 265.6, 1.7 times, which the same note then stated)
+MULTIPLE_WORDS = re.compile(r"\b(doubl\w*|twice|tripl\w*|threefold|three[- ]fold|quadrupl\w*|fourfold|halv\w*|half|"
+                            r"\w+[- ]fold)\b", re.I)
+
+
+def unstated_multiple(text: str, sources: list[str]) -> str | None:
+    """A multiple in words that none of the sources (our observations, the table, the notes, the question) uses:
+    the writer must write the observation's measured 'N times' instead."""
+    said = " ".join(sources).lower()
+    for m in MULTIPLE_WORDS.finditer(text):
+        w = m.group(1).lower()
+        stem = re.sub(r"(d|s|ing)$", "", w)[:5]
+        if stem not in said:
+            return m.group(0)
+    return None
 
 
 def unchecked_numbers(text: str, sources: list[str]) -> list[str]:
@@ -799,6 +841,8 @@ SAY = {
                   "πείτε μου τις χώρες ή μια περιοχή και θα απαντήσω για αυτές."),
     "do_you_mean": ("Do you mean {x}?", "Εννοείτε την {x};"),
     "which_one": ('Which "{t}" do you mean: {xs}?', "Ποια εννοείτε με το «{t}»: {xs};"),
+    "no_template": ("None of my fixed analyses fits that question.",
+                    "Καμία από τις έτοιμες αναλύσεις μου δεν ταιριάζει σε αυτή την ερώτηση."),
     "which_what": ("Could you say which company and which figure you mean?",
                    "Ποια εταιρεία και ποιο μέγεθος εννοείτε;"),
     "english_only": ("Folio answers in English for now. Please ask your question in English.",

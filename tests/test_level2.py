@@ -166,3 +166,28 @@ def test_schema_names_only_columns_that_exist():
     named = set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", level2.SCHEMA)) - {"canonical_id"}
     missing = {n for n in named if n not in cols and n not in ("company_years", "unit_kind")}
     assert not missing, missing
+
+
+def test_the_comparison_modes(con):
+    """The README comparison (2026-11-30): SQL only skips the router; templates only never writes SQL."""
+    import pytest as _pt
+    from tests.test_agent import route as _route
+    llm = FakeLLM([spec()])                                     # no router reply scripted: the SQL writer is first
+    r = Agent(con, llm, write=False, mode="sql").ask("Revenue of every company in 2023, largest first")
+    assert r.kind == "answer" and r.params["sql"] == TOP and llm.usage.calls == 1
+    llm = FakeLLM([SQL_ROUTE])                                  # the router picks SQL: templates only asks back
+    r = Agent(con, llm, write=False, mode="templates").ask("Revenue of every company in 2023, largest first")
+    assert r.kind == "ask_back" and r.text.startswith("None of my fixed analyses") and llm.usage.calls == 1
+    llm = FakeLLM([_route("metric_trend", company="A", metric="revenue", from_year=2023, to_year=2023)])
+    r = Agent(con, llm, write=False, mode="templates").ask("Alpha revenue 2023")
+    assert r.kind == "answer" and r.template == "metric_trend"          # a template still answers
+    with _pt.raises(ValueError):
+        Agent(con, FakeLLM([]), mode="other")
+
+
+def test_values_match_ignores_keys_never_numbers():
+    from evaluation.score import values_match
+    gold = [("CIK:1", 10.0), ("CIK:2", 20.0)]
+    assert values_match([("Apple", 20.0), ("Microsoft", 10.0)], gold)
+    assert not values_match([("Apple", 20.0), ("Microsoft", 11.0)], gold)
+    assert not values_match([("Apple", 20.0)], gold)

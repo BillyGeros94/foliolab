@@ -560,3 +560,19 @@ def test_valuation_plans_per_measure_become_one_answer_and_one_country_is_a_coun
     llm = FakeLLM([route("coverage", country="GR", by="country")])
     r = Agent(con, llm, write=False).ask("How many companies are from Greece?")
     assert r.rows == [("count", 3)]
+
+
+def test_a_multiple_in_words_must_be_in_the_data():
+    """2026-11-30: "EUR 461.7 bn, more than double that of the second-ranked company" (265.6 bn: 1.7 times)."""
+    from agent.agent import note_problems, unstated_multiple
+    text = ("ASML has a market value of EUR 461.7 bn, more than double that of the second-ranked company, "
+            "NOVARTIS AG at EUR 265.6 bn.")
+    sources = ["ASML Holding N.V.|EUR 461.7 bn", "NOVARTIS AG|EUR 265.6 bn"]
+    obs = ["ASML Holding N.V. is 1.7 times NOVARTIS AG."]
+    assert unstated_multiple(text, sources + obs) == "double"
+    assert any("multiple in words" in p for p in note_problems(text, sources + obs, obs, "Top 10 European companies"))
+    ok = "ASML's market value of EUR 461.7 bn is 1.7 times NOVARTIS AG's EUR 265.6 bn."
+    assert not note_problems(ok, sources + obs, obs, "Top 10 European companies")
+    # the reader's own word may be answered: "Is it twice as large?" -> "No, ... 1.7 times"
+    assert unstated_multiple("It is not twice as large: 1.7 times.", sources + obs + ["Is ASML twice as large?"]) is None
+    assert unstated_multiple("Revenue doubled from 2020 to 2024.", ["Revenue rose 102% (it doubled)"]) is None

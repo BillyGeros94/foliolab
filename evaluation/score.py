@@ -52,6 +52,16 @@ def rows_match(got: list[tuple], gold: list[tuple], ordered: bool) -> bool:
     return set(g) == {k for k, _ in gold} and all(close(g[k], v) for k, v in gold)
 
 
+def values_match(got: list[tuple], gold: list[tuple]) -> bool:
+    """The same numbers whatever the keys (the README comparison, 2026-11-30): the SQL writer may key the right
+    figures by a name or a year where a template keys them by the company's ID; each gold value matched once."""
+    want = sorted(v for _, v in gold if v is not None)
+    have = sorted(v for _, v in got if v is not None)
+    if len(want) != len(have) or not want:
+        return len(want) == len(have) == 0 and len(gold) == len(got)
+    return all(close(a, b) for a, b in zip(have, want))
+
+
 def params_match(got: dict, want: dict) -> bool:
     """Every expected parameter as expected; lists compare as sets; None in the expectation means 'the default'."""
     for k, v in want.items():
@@ -89,7 +99,9 @@ def score(agent, con: duckdb.DuckDBPyConnection, questions: list[dict] = QUESTIO
             r["template_ok"] = r["kind_ok"] and a.get("template") == qn["template"]
             r["params_ok"] = r["template_ok"] and params_match(a.get("params") or {}, qn["params"])
             r["answer_ok"] = r["kind_ok"] and rows_match(a.get("rows") or [], gold, qn["ordered"])
+            r["values_ok"] = r["kind_ok"] and (r["answer_ok"] or values_match(a.get("rows") or [], gold))
         r["ok"] = r["kind_ok"] and r["answer_ok"] is not False
+        r["ok_values"] = r["kind_ok"] and r.get("values_ok", True) is not False
         if a.get("error"):
             r["error"] = a["error"]
         out.append(r)
@@ -108,6 +120,10 @@ def report(results: list[dict]) -> str:
         lines.append(f"{lv:10} {len(rs):>9} {pct(sum(r['kind_ok'] for r in rs), len(rs)):>10} "
                      f"{pct(sum(bool(r['template_ok']) for r in ans), len(ans)):>9} "
                      f"{pct(sum(bool(r['answer_ok']) for r in ans), len(ans)):>8} {pct(sum(r['ok'] for r in rs), len(rs)):>8}")
+    rs = results
+    if rs and "ok_values" in rs[0]:
+        lines.append(f"overall with numbers matched by value only (any keys): "
+                     f"{100 * sum(r['ok_values'] for r in rs) / len(rs):.0f}% - the comparison's fair measure for SQL")
     return "\n".join(lines)
 
 
@@ -151,12 +167,13 @@ def chart_kind(fig) -> str | None:
     return "+".join(sorted(kinds))
 
 
-def groq_agent(con: duckdb.DuckDBPyConnection, log: list, write: bool = False):
+def groq_agent(con: duckdb.DuckDBPyConnection, log: list, write: bool = False, mode: str = "both"):
     """The real agent (step 6): router and templates; the writer off by default (the numbers are scored, not the prose);
-    write=True also records each note and the writer's verdict, for evaluation.variety (phase 5b step 9)."""
+    write=True also records each note and the writer's verdict, for evaluation.variety (phase 5b step 9). mode: the
+    README comparison (agent.agent.MODES): both (the app), templates only, SQL only."""
     from agent.agent import Agent
     from agent.llm import Groq
-    ag = Agent(con, Groq(max_wait=120), write=write)     # an evaluation waits out a minute's reset; the app does not
+    ag = Agent(con, Groq(max_wait=120), write=write, mode=mode)     # an evaluation waits out a minute's reset
 
     def agent(question: str, history: list[str]) -> dict:
         ag.last_write = None
@@ -174,6 +191,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--agent", default="stub", choices=["stub", "templates", "groq"], help="which agent")
     ap.add_argument("--only", nargs="*", help="question IDs to run (default: all)")
     ap.add_argument("--write", action="store_true", help="groq: the writer on, notes saved for evaluation.variety")
+    ap.add_argument("--mode", default="both", choices=["both", "templates", "sql"],
+                    help="groq: the README comparison - templates only, SQL only, or both (the app)")
     args = ap.parse_args(argv)
     questions = [q for q in QUESTIONS if not args.only or q["id"] in args.only]
     log: list = []
@@ -183,12 +202,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.agent == "templates":
             agent = template_oracle(con)
         else:
-            agent, ag = groq_agent(con, log, write=args.write)
+            agent, ag = groq_agent(con, log, write=args.write, mode=args.mode)
     else:
         con = duckdb.connect(str(SERVING), read_only=True)
         agent = stub_agent
     t0 = time.time()
-    out = RUNS / time.strftime("%Y-%m-%d_%H%M%S.json")
+    out = RUNS / time.strftime("%Y-%m-%d_%H%M%S" + ("" if args.mode == "both" else f"_{args.mode}") + ".json")
     by_q = {q["question"]: q["id"] for q in QUESTIONS}
 
     def save(results):
