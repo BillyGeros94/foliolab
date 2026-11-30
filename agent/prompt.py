@@ -10,6 +10,8 @@ our code validates it (catalog.validate) before anything runs.
 """
 
 import json
+import re
+import unicodedata
 from datetime import date
 from functools import lru_cache
 
@@ -38,6 +40,8 @@ numbers: never answer from memory, never compute. Reply with one JSON object:
 - template: a candidate template that fits exactly. Use only company IDs from "companies"; never invent one.
   "companies" are already identified for you: "asked_as" is the name the question used for that company (ΟΠΑΠ is
   Allwyn AG); never ask the reader for an ID.
+  "greek_measures" are the measures a Greek question names, already read for you ("απόδοση ιδίων κεφαλαίων" is roe,
+  never equity_to_assets): use exactly those measures.
   A question asking for several things at once ("revenue, market value and profit of Apple and Microsoft") =
   action "template" with "plans": one plan per thing, up to 3 (template and params as above).
 - sql: the data can answer but no candidate fits: two steps (one measure of the top N by ANOTHER measure, e.g.
@@ -106,6 +110,58 @@ def system_prompt(vals: Values, cands: tuple) -> str:
             + "\n\n" + values)
 
 
+# Greek names of the measures, matched without accents and with any ending (2026-11-30: "απόδοση ιδίων κεφαλαίων",
+# return on equity, was routed as equity_to_assets: the model saw "equity"). The longest phrases first; each takes its
+# words, so "ίδια κεφάλαια προς ενεργητικό" is never also "ίδια κεφάλαια".
+GREEK_MEASURES = [
+    (r"μερισματικ\w* αποδοσ\w*", "dividend_yield"),
+    (r"αποδοσ\w* (?:των )?ιδιων κεφαλαιων", "roe"),
+    (r"ιδια κεφαλαια προς (?:το )?(?:συνολο )?ενεργητικ\w*", "equity_to_assets"),
+    (r"υποχρεωσ\w* προς (?:τα )?ιδια κεφαλαια|μοχλευσ\w*", "debt_to_equity"),
+    (r"δανει\w* προς καταθεσ\w*", "loan_to_deposit"),
+    (r"κοστο?\w* κινδυνου", "cost_of_risk"),
+    (r"ποσοστ\w* διανομ\w*", "payout_ratio"),
+    (r"λειτουργικ\w* περιθωρι\w*", "operating_margin"),
+    (r"καθαρ\w* περιθωρι\w*", "net_margin"),
+    (r"(?:τιμη\w*|λογο\w* τιμης) προς λογιστικ\w* αξια", "pb"),
+    (r"(?:τιμη\w*|λογο\w* τιμης) προς (?:τις )?πωλησ\w*", "ps"),
+    (r"(?:τιμη\w*|λογο\w* τιμης) προς (?:τα )?κερδ\w*|\bρ/ε\b", "pe"),
+    (r"κεφαλαιοποιησ\w*|χρηματιστηριακ\w* αξια\w*", "market_value"),
+    (r"καθαρ\w* εσοδ\w* (?:απο )?τοκ\w*", "net_interest_income"),
+    (r"εσοδ\w* (?:απο )?τοκ\w*", "interest_income"),
+    (r"καθαρ\w* (?:εσοδ\w* (?:απο )?)?προμηθει\w*", "net_fee_income"),
+    (r"κερδ\w* ανα μετοχη", "eps_basic"),
+    (r"κερδ\w* προ φορων", "profit_before_tax"),
+    (r"λειτουργικ\w* ταμειακ\w* ρο\w*", "operating_cash_flow"),
+    (r"λειτουργικ\w* κερδ\w*", "operating_income"),
+    (r"καθαρ\w* κερδ\w*", "net_income"),
+    (r"επενδυτικ\w* δαπαν\w*", "capex"),
+    (r"ταμειακ\w* διαθεσιμ\w*", "cash"),
+    (r"συνολ\w* (?:του )?ενεργητικου|ενεργητικ\w*", "total_assets"),
+    (r"(?:συνολ\w* (?:των )?)?υποχρεωσε\w*", "total_liabilities"),
+    (r"ιδια κεφαλαια|ιδιων κεφαλαιων", "total_equity"),
+    (r"εσοδ\w*|πωλησ\w*|κυκλ\w* εργασιων", "revenue"),
+]
+_GREEK_MEASURES = [(re.compile(p.replace("ς", "σ")), m) for p, m in GREEK_MEASURES]   # final sigma as _plain()
+
+
+def _plain(text: str) -> str:
+    """Lower case without accents, final sigma as sigma: 'Απόδοσης Ιδίων Κεφαλαίων' -> 'αποδοσησ ιδιων κεφαλαιων'."""
+    t = "".join(ch for ch in unicodedata.normalize("NFD", text.lower()) if not unicodedata.combining(ch))
+    return t.replace("ς", "σ")
+
+
+def greek_measures(question: str) -> list[dict]:
+    """The measures a Greek question names, as [{"said": ..., "measure": ...}], in the order of the list above."""
+    text, out = _plain(question), []
+    for rx, measure in _GREEK_MEASURES:
+        m = rx.search(text)
+        if m and all(x["measure"] != measure for x in out):
+            out.append({"said": m.group(0), "measure": measure})
+            text = text[:m.start()] + " " * (m.end() - m.start()) + text[m.end():]     # its words are taken
+    return out
+
+
 def user_message(question: str, res, names: dict, cands: list[str], previous: dict | None) -> str:
     """What varies per question: the question and what our code resolved."""
     from agent.entities import GREEK_COMMON
@@ -129,6 +185,9 @@ def user_message(question: str, res, names: dict, cands: list[str], previous: di
         msg["banks"] = True
     if getattr(res, "indicators", None):                 # macro indicators named in the question (D97)
         msg["indicators"] = res.indicators
+    said = greek_measures(question)
+    if said:
+        msg["greek_measures"] = said
     if previous:
         msg["previous_turn"] = previous
     return json.dumps(msg, ensure_ascii=False)

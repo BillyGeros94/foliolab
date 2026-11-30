@@ -111,3 +111,34 @@ def test_a_ratio_needs_a_positive_base():
     """uniQure 2024: a loss of 221m over equity of -6m showed as a return on equity of +3,548%."""
     for r in ("roe", "net_margin", "operating_margin", "debt_to_equity"):
         assert "> 0" in ratio_sql(r, "n", "d")
+
+
+def test_the_router_is_told_which_measure_a_greek_phrase_names():
+    """2026-11-30: "απόδοση ιδίων κεφαλαίων" (return on equity) was answered with equity to assets."""
+    from agent.prompt import greek_measures
+    cases = {
+        "Πού βρίσκεται η Eurobank σε απόδοση ιδίων κεφαλαίων σε σχέση με τις άλλες ελληνικές τράπεζες;": ["roe"],
+        "Η απόδοση των ιδίων κεφαλαίων της Εθνικής": ["roe"],
+        "Ίδια κεφάλαια προς ενεργητικό των ελληνικών τραπεζών": ["equity_to_assets"],
+        "Υποχρεώσεις προς ίδια κεφάλαια της ΔΕΗ": ["debt_to_equity"],
+        "Μερισματική απόδοση και Ρ/Ε του ΟΠΑΠ": ["dividend_yield", "pe"],
+        "Καθαρά έσοδα από τόκους της Πειραιώς": ["net_interest_income"],
+        "Ποιες είναι οι μεγαλύτερες ελληνικές τράπεζες;": [],
+    }
+    for q, want in cases.items():
+        assert [x["measure"] for x in greek_measures(q)] == want, q
+
+
+def test_the_peer_chart_and_its_note_in_greek():
+    """2026-11-30: the title, the median mark and «equity to assets» stayed in English."""
+    from agent.charts import strip
+    fig = strip([("Eurobank S.A.", 0.098), ("B", 0.104), ("C", 0.117)], "Eurobank S.A.", 0.11,
+                    "Eurobank S.A.: equity to assets against banks in Greece, fiscal 2025", "Equity to assets",
+                    percent=True)
+    fig = i18n.figure(fig, "el")
+    assert fig.layout.title.text == ("Eurobank S.A.: ίδια κεφάλαια προς ενεργητικό σε σύγκριση με τράπεζες (Ελλάδα), "
+                                     "χρήση 2025")
+    assert fig.layout.annotations[0].text == "διάμεσος"
+    assert fig.layout.xaxis.tickformat == ".1%"               # 9.8% to 11.7%: one decimal, never 10%, 10%, 10%
+    note = i18n.note("Peers: 5 banks in Greece with an equity to assets for fiscal 2025.", "el")
+    assert "equity" not in note, note

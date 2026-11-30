@@ -311,6 +311,18 @@ def test_interpretation_on_request_needs_no_router_call(con):
     assert r2.template == r1.template and r2.companies == r1.companies             # the conversation goes on from the answer
 
 
+def test_a_greek_interpretation_without_a_writer_stays_greek(con):
+    """2026-11-30: "Τι σημαίνει αυτό;" with the writer out of quota got "Of the 5 others, 5 are higher...". """
+    import re
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2020, to_year=2023),
+                   Busy("tokens per day"), Busy("tokens per day")])
+    ag = Agent(con, llm, write=False)
+    r1 = ag.follow("Τα έσοδα της Alpha από το 2020")
+    r2 = ag.follow("Τι σημαίνει αυτό;", r1)
+    assert r2.kind == "answer" and r2.text
+    assert len(re.findall(r"[α-ωΑ-Ω]", r2.text)) > 5 and not re.search(r"\b(the|of|are|higher)\b", r2.text), r2.text
+
+
 def test_advice_in_an_interpretation_is_never_shown(con):
     llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2020, to_year=2023),
                    "Alpha's revenue rose +300.0% in total, so investors should consider buying it."])

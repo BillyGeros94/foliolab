@@ -79,8 +79,14 @@ def _colours(names: list[str], mode: str) -> dict:
     return {n: s[i] for i, n in enumerate(names)}
 
 
-def _ticks(percent: bool, div: float):
-    return {"tickformat": ".0%"} if percent else ({"tickformat": ",.1f"} if div != 1 else {"tickformat": ",~g"})
+def _ticks(percent: bool, div: float, values=None):
+    """Tick labels; percentages get decimals when the values lie close together (2026-11-30: Greek banks' equity to
+    assets, 9.8% to 11.7%, read 10%, 10%, 10%, 10%, 11%, ...)."""
+    if percent:
+        vals = [v for v in (values or []) if v is not None]
+        span = max(vals) - min(vals) if len(vals) > 1 else 1
+        return {"tickformat": ".0%" if span >= 0.06 else ".1%" if span >= 0.006 else ".2%"}
+    return {"tickformat": ",.1f"} if div != 1 else {"tickformat": ",~g"}
 
 
 def line(series: dict, title: str, y_title: str, percent: bool = False, mode: str = "light",
@@ -345,7 +351,7 @@ def strip(points: list[tuple[str, float]], highlight: str, median: float, title:
                   annotation_position="top", annotation_font={"color": t["ink2"], "size": 12})
     _layout(fig, title, mode, legend=False, height=240)
     fig.update_yaxes(visible=False, range=[-1, 1.2])
-    fig.update_xaxes(title_text=f"{x_title} {suffix}".strip(), **_ticks(percent, div))
+    fig.update_xaxes(title_text=f"{x_title} {suffix}".strip(), **_ticks(percent, div, [v for _, v in points]))
     return fig
 
 

@@ -127,6 +127,10 @@ PHRASES.update({k: v for k, v in HEADERS.items() if k not in PHRASES})
 PHRASES.update({k: v for k, v in PLACES.items() if not k.startswith("the ")})
 # metric names inside sentences ("net income / revenue"): the same words in lower case
 _METRIC_NAMES = [k for k in list(LABELS)[:21] + list(METRICS_MORE) if k not in ("Rank", "P/E", "Peers' median")]
+# and every ratio and market measure by its own label (2026-11-30: "equity to assets" stayed English in a peer note)
+from pipeline.measures import MARKET as _MARKET, RATIOS as _RATIOS  # noqa: E402
+_METRIC_NAMES += [x for x in [r.label for r in _RATIOS.values()] + [v[0] for v in _MARKET.values()]
+                  if x in PHRASES and x not in _METRIC_NAMES]
 PHRASES.update({k[0].lower() + k[1:]: v[0].lower() + v[1:] for k, v in
                 ((k, PHRASES[k]) for k in _METRIC_NAMES) if k[0].isupper() and k[1:2].islower()})
 SECTOR_GEN = {"basic materials": "εταιρείες βασικών υλικών", "communication services": "εταιρείες επικοινωνιών",
@@ -192,7 +196,7 @@ def header(text: str, lang: str) -> str:
 
 
 MARKS = {"peak": "κορυφή", "to a loss": "σε ζημιά", "back to profit": "ξανά σε κέρδη", "high": "υψηλό",
-         "below zero": "κάτω από το μηδέν", "back above zero": "ξανά πάνω από το μηδέν"}
+         "below zero": "κάτω από το μηδέν", "back above zero": "ξανά πάνω από το μηδέν", "peers' median": "διάμεσος"}
 # the templates' notes: (pattern, Greek); the captured parts (names, years, codes, dates) are kept as they are
 GREEK_MONTHS = {"January": "Ιανουάριος", "February": "Φεβρουάριος", "March": "Μάρτιος", "April": "Απρίλιος",
                 "May": "Μάιος", "June": "Ιούνιος", "July": "Ιούλιος", "August": "Αύγουστος", "September": "Σεπτέμβριος",
@@ -357,7 +361,12 @@ def figure(fig, lang: str):
     if lang != "el" or fig is None:
         return fig
     if fig.layout.title and fig.layout.title.text:
-        fig.layout.title.text = phrase(fig.layout.title.text, lang)
+        title = fig.layout.title.text
+        # the peer benchmark's title (2026-11-30: "Eurobank S.A.: equity to assets against banks in Ελλάδα, fiscal 2025")
+        m = re.fullmatch(r"(.+?): (.+) against (.+), fiscal (\d{4})", title)
+        if m:
+            title = f"{m.group(1)}: {m.group(2)} σε σύγκριση με {group(m.group(3))}, χρήση {m.group(4)}"
+        fig.layout.title.text = phrase(title, lang)
     for ax in [k for k in fig.layout if str(k).startswith(("xaxis", "yaxis"))]:
         a = fig.layout[ax]
         if a.title and a.title.text:

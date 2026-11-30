@@ -570,7 +570,13 @@ class Agent:
         user = f"Their question: {prev.question}\nThe answer they saw: {prev.text}\n" + "\n\n".join(parts) + \
             f"\nNow they ask: {question}" + in_language(language(question + " " + prev.question))
         fallback = " ".join(obs_all) or "The figures above are all the data shows; there is nothing more to read into them."
-        text = self._chat_writer(language(question + " " + prev.question), EXPLAIN_SYSTEM, user, WRITER_TOKENS + 300) or ""
+        lang = language(question + " " + prev.question)
+        if lang == "el":            # a Greek reader never gets English (2026-11-30: "Τι σημαίνει αυτό;" got "Of the 5 others…")
+            from agent import i18n
+            from agent.compose import layout
+            tiles = [t for a in prev.answers for t in layout(a, self.vals, self.names, "el").tiles]
+            fallback = i18n.fallback(tiles) if tiles else say("nothing_more", "el")
+        text = self._chat_writer(lang, EXPLAIN_SYSTEM, user, WRITER_TOKENS + 300) or ""
         ok = text and numbers_ok(text, sources + [prev.text, prev.question, " ".join(obs_all)]) and not ADVICE.search(text)
         reply = Reply("answer", text.strip() if ok else fallback, template=prev.template, params=prev.params,
                       route={"action": "interpret", "accepted": bool(ok)}, companies=prev.companies)
@@ -759,6 +765,8 @@ SAY = {
                   "πείτε μου τις χώρες ή μια περιοχή και θα απαντήσω για αυτές."),
     "do_you_mean": ("Do you mean {x}?", "Εννοείτε την {x};"),
     "which_one": ('Which "{t}" do you mean: {xs}?', "Ποια εννοείτε με το «{t}»: {xs};"),
+    "nothing_more": ("The figures above are all the data shows; there is nothing more to read into them.",
+                     "Τα στοιχεία παραπάνω είναι όσα δείχνουν τα δεδομένα· δεν προκύπτει κάτι περισσότερο από αυτά."),
     "which_then": ("Which company did you mean? Write its name as it is listed.",
                    "Ποια εταιρεία εννοούσατε; Γράψτε την επωνυμία της όπως είναι εισηγμένη."),
     "no_figures": ("", "Δεν βρήκα τα στοιχεία που χρειάζονται για αυτό."),
