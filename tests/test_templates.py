@@ -169,7 +169,10 @@ def test_growth_one_year_and_average_annual(db):
     a = go(db, "growth_compare", companies=["B"], metric="net_income", from_year=2022, to_year=2023)
     assert a.rows == [("B", pytest.approx(-2.25))]                              # one year: from a positive base
     a = go(db, "growth_compare", companies=["A", "B"], metric="net_income", from_year=2021, to_year=2023)
-    assert [k for k, _ in a.rows] == ["A"] and any("Beta: no growth" in n for n in a.notes)   # no 2021 base: said, not guessed
+    # no 2021 base for Beta: both measured from 2022, the first year both have, and said (owner 2026-12-01: answer
+    # with what we have and say so; it was "Beta: no growth to show")
+    assert {k for k, _ in a.rows} == {"A", "B"} and a.params["from_year"] == 2022
+    assert any("Beta" in n and "start in fiscal 2022" in n for n in a.notes)
 
 
 def test_valuation_split_basis_and_the_adr_guard(db):
@@ -199,7 +202,9 @@ def test_validation_asks_back_instead_of_guessing(db):
     _, vals = db
     with pytest.raises(ParamError) as e:
         validate("metric_trend", {"company": "A", "metric": "ebitda", "from_year": 1990}, vals)
-    assert {p.split(":")[0] for p in e.value.problems} == {"metric", "from_year"}
+    # a start before the data is answered from the first year held (owner 2026-12-01), never refused; an unknown
+    # measure still is
+    assert {p.split(":")[0] for p in e.value.problems} == {"metric"}
     with pytest.raises(ParamError, match="two or more"):
         validate("compare_companies", {"companies": ["A"], "metric": "revenue"}, vals)
     with pytest.raises(ParamError, match="not a parameter"):
@@ -397,3 +402,20 @@ def test_marks_sit_on_their_category_and_use_neutral_words_for_an_economy(db):
     assert trend_marks([("2020", 3), ("2021", -2), ("2022", 1)], words=RATE_WORDS) == [("2020", "high"), ("2021", "below zero")]
     a = go(db, "macro_trend", indicator="gdp_growth", areas=["GR"])
     assert [x.text for x in a.chart.layout.annotations] == ["high", "back above zero"]   # Greece: -9.0, 8.4, 5.7, 2.3
+
+
+def test_growth_starts_at_the_first_year_all_companies_have(db):
+    """2026-12-01: "since 2019: Shell, BP or TotalEnergies?" said "no growth to show" for all three (European figures
+    start in fiscal 2020); growth is measured from the first year they all have, and said."""
+    con, vals = db
+    a = go(db, "growth_compare", companies=["A", "B"], metric="revenue", from_year=2020, to_year=2023)
+    assert a.kind == "answer" and a.params["from_year"] == 2021            # B reports revenue from 2021
+    assert any("B" in n and "first year all have" in n for n in a.notes) and "first year all of them have" in a.text
+
+
+def test_a_start_before_the_data_is_answered_from_the_first_year_held(db):
+    """Owner, 2026-12-01: "the user asks for data since 2008 - answer with what I have and say I got since 2020"."""
+    a = go(db, "metric_trend", company="A", metric="revenue", from_year=2015)
+    assert a.kind == "answer" and a.params["from_year"] == 2020
+    assert a.notes[0].startswith("You asked from 2015; the data starts in 2020") and "starts in 2020" in a.text
+    assert "_asked_from" not in a.params

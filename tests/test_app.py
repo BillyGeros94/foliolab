@@ -30,13 +30,13 @@ def test_the_interface_in_greek(make):
     """D84 (2026-11-28): EN | ΕΛ in the top bar turns the app's own words Greek; examples become Greek questions."""
     _make, _ = make
     at = _make([])
-    assert any("Examples" in m.value for m in at.markdown)
+    assert any("START WITH" in m.value.upper() for m in at.markdown)
     at.session_state["ui_lang"] = "ΕΛ"
     at.run()
     assert not at.exception
     text = " ".join(m.value for m in at.markdown)
     # the small-capitals labels in Greek capitals carry no accents (2026-11-29)
-    assert "ΔΟΚΙΜΑΣΤΕ" in text and "ΜΟΝΟ ΓΙΑ ΕΝΗΜΕΡΩΣΗ" in text and "Examples" not in text
+    assert "ΔΟΚΙΜΑΣΤΕ" in text and "ΜΟΝΟ ΓΙΑ ΕΝΗΜΕΡΩΣΗ" in text and "Start with" not in text
     assert "ΆΣ" not in text and "Ή " not in text
     assert at.chat_input[0].placeholder.startswith("Ρωτήστε το Folio")
     assert any("Νέα συζήτηση" in b.label for b in at.button)
@@ -88,3 +88,24 @@ def test_examples_and_follow_ups_as_chips(make):
 def test_places_read_back_as_names():
     from agent.suggest import _place
     assert _place("GR") == "Greece" and _place("US") == "the United States" and _place("NL") == "the Netherlands"
+
+
+def test_browse_and_method_views(make):
+    """D112: Browse opens a ready question on the Ask view; Method is a page with the coverage by source."""
+    _make, _ = make
+    at = _make([route("ranking", metric="market_value", n=10, order="desc", country="GR")])
+    at.session_state["view"] = "Method"
+    at.run()
+    assert not at.exception
+    page = " ".join(m.value for m in at.markdown)
+    assert "How the numbers are made" in page and 'class="cover"' in page
+    at.session_state["view"] = "Browse"
+    at.run()
+    assert not at.exception and any("Browse the data" in m.value for m in at.markdown)
+    pills = {p.key: p for p in at.button_group}
+    assert {"b_country", "b_sector", "b_ind"} <= set(pills)
+    pick = next(p for p in (pills["b_country"], pills["b_sector"], pills["b_ind"]) if p.options)
+    pick.set_value(pick.options[0]).run()
+    assert not at.exception
+    assert at.session_state["view"] == "Ask" and len(at.session_state["messages"]) == 2      # asked and answered
+    assert at.session_state["messages"][0]["text"].startswith(("Top 10 ", "GDP", "Inflation", "Unemployment"))

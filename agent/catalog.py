@@ -424,6 +424,13 @@ def validate(template: str, params: dict, vals: Values) -> dict:
                 problems.append(f"{name}: one value, not {v!r}")
                 out[name] = None
                 continue
+        if name == "from_year" and kind in ("year", "macro_year") and isinstance(v, int) and not isinstance(v, bool):
+            # a start before the data ("since 2008", the data from 2009): answered from the first year held, and said
+            # (owner 2026-12-01: "answer with what I have and say I got since 2020")
+            lo = (vals.macro_years if kind == "macro_year" else vals.years)[0]
+            if lo is not None and v < lo:
+                out["_asked_from"] = v                # agent.templates.run takes it out and says it in a note
+                v = lo
         try:
             out[name] = _check(kind, v, vals, problems, name)
         except (TypeError, ValueError, AttributeError):      # a value of the wrong shape: refused, never a crash

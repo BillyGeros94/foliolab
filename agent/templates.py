@@ -73,7 +73,12 @@ def fiscal_year_note(con, cids) -> str:
 
 def run(con: duckdb.DuckDBPyConnection, vals: Values, template: str, params: dict, mode: str = "light") -> Answer:
     p = validate(template, params, vals)
+    asked_from = p.pop("_asked_from", None)
     a = FUNCS[template](con, vals, p, mode)
+    if asked_from is not None and a.kind == "answer":
+        a.notes.insert(0, f"You asked from {asked_from}; the data starts in {p['from_year']}, so the answer begins "
+                          f"there.")
+        a.text = (a.text or "").rstrip() + f" (The data starts in {p['from_year']}.)"
     if template in FY_COMPARED and len(p.get("companies") or []) >= 2 and a.kind == "answer":
         note = fiscal_year_note(con, p["companies"])
         if note:
@@ -911,6 +916,23 @@ def growth_compare(con, vals, p, mode):
     to = p["to_year"] or con.execute(f"""SELECT max(f.fiscal_year) FROM figures f {GROUP_JOIN}
                                          WHERE f.metric = {q(metric)} AND {where}""").fetchone()[0]
     frm = p["from_year"] or (to - 5 if to else None)       # no period named: the last five years
+    start_note = None
+    if named and to and frm:
+        # companies named whose figures start after the year asked (European filings from fiscal 2020): growth is
+        # measured from the first year they all have, and said - never "no growth to show" for all (2026-12-01:
+        # "since 2019: Shell, BP or TotalEnergies?")
+        firsts = dict(con.execute(f"""SELECT company_id, min(fiscal_year) FROM figures
+                                      WHERE metric = {q(metric)} AND value > 0 AND company_id IN ({ids(p['companies'])})
+                                      GROUP BY 1""").fetchall())
+        if firsts and all(c in firsts for c in p["companies"]) and max(firsts.values()) > frm:
+            later = max(firsts.values())
+            if later < to:
+                nm0 = names(con, p["companies"])
+                late = [nm0[c] for c in p["companies"] if firsts[c] > frm]
+                start_note = (f"{', '.join(late)}: figures in the data start in fiscal "
+                              f"{min(firsts[c] for c in p['companies'] if firsts[c] > frm)}, so growth is measured "
+                              f"from fiscal {later}, the first year all have.")
+                frm = later
     if to is None or to <= frm:
         return no_data("growth_compare", p, lab, f"No later year than {frm} to measure growth to.")
     yrs = to - frm
@@ -929,6 +951,8 @@ def growth_compare(con, vals, p, mode):
     title = f"{lab}: {kind}{group}, {frm}-{to}"
     notes = [f"Growth in the reported currency (currency moves are not growth); {kind} "
              + ("from one year to the next." if yrs == 1 else f"= (fiscal {to} / fiscal {frm}) ^ (1/{yrs}) - 1.")]
+    if start_note:
+        notes.insert(0, start_note)
     if named:
         nm = names(con, p["companies"])
         for c in p["companies"]:
@@ -957,6 +981,8 @@ def growth_compare(con, vals, p, mode):
     if named and len(df) > 1:
         text = "Average annual growth" if yrs > 1 else "Growth"
         text += f" of {lab.lower()}, {frm}-{to}: " + ", ".join(f"{r.name} {r.growth:+.1%}" for r in df.itertuples()) + "."
+    if start_note:
+        text += f" Measured from fiscal {frm}, the first year all of them have in the data."
     return Answer("growth_compare", p | {"from_year": frm, "to_year": to, "n": n}, title, table=table, rows=list(zip(df.company_id, df.growth)),
                   chart=chart, sources=sources(con, list(zip(df.company_id, df.filing_id)) + list(zip(df.company_id, df.filing_id_b))),
                   notes=notes, sql=[sql], text=text)
