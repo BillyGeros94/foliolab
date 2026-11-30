@@ -1,4 +1,4 @@
-# The scheduled data update (D16, D54, D55, D106): pull the data from the private Hugging Face dataset, update,
+# The scheduled data update: pull the data from the private Hugging Face dataset, update,
 # push back what changed. A failed update pushes nothing (the dataset keeps the last good state) and GitHub e-mails
 # the owner. The run page shows aggregate numbers only: the details stay in the private dataset (D54).
 name: update
