@@ -1,4 +1,4 @@
-"""Mimir: ask about listed companies' financials and get the answer with its chart, table and sources (agent
+"""FolioLab: ask Folio about listed companies' financials and get the answer with its chart, table and sources (agent
 step 7).
 
     streamlit run app.py
@@ -18,7 +18,8 @@ import time
 import pandas as pd
 import streamlit as st
 
-BRAND = "Mimir"             # the only place the name is written (page title, top bar, input, method)
+BRAND = "FolioLab"          # the app's name, written only here (page title, top bar, method)
+ASSISTANT = "Folio"         # the one you ask (the input), written only here
 TAGLINE = "Companies and economies, analysed at the source."
 MAX_QUESTIONS = 40          # a visitor's questions per session: the free model quota is shared
 NO = "\x00no"              # the "No, another company" chip: answered here, no model call
@@ -56,7 +57,7 @@ TEXT = {
                       "Σε ποιο νόμισμα βλέπετε τα ποσά. Κάθε ποσό μετατρέπεται με την ισοτιμία της περιόδου στην οποία "
                       "αναφέρεται."),
     "new_chat": ("New chat", "Νέα συζήτηση"),
-    "ask": ("Ask {b} about a company, a country or a sector", "Ρωτήστε τον {b} για μια εταιρεία, μια χώρα ή έναν κλάδο"),
+    "ask": ("Ask {b} about a company, a country or a sector", "Ρωτήστε το {b} για μια εταιρεία, μια χώρα ή έναν κλάδο"),
     "limit": ("This session has reached its question limit. Please start a new session later.",
               "Φτάσατε το όριο ερωτήσεων για αυτή την επίσκεψη. Δοκιμάστε ξανά λίγο αργότερα."),
     "thinking": ("Analysing the filings...", "Ψάχνω στις οικονομικές καταστάσεις..."),
@@ -66,9 +67,10 @@ TEXT = {
                  "try its full name.",
                  "Τότε δεν την έχω στα στοιχεία μου. Δοκιμάστε με την πλήρη επωνυμία της ή ρωτήστε ποιες εταιρείες "
                  "καλύπτω σε μια χώρα ή έναν κλάδο."),
-    "myth": ("{b}: in Norse myth, the keeper of the well of knowledge. Here the well is the companies' own filings.",
-             "{b}: στη σκανδιναβική μυθολογία, ο φύλακας της πηγής της σοφίας. Εδώ πηγή είναι οι οικονομικές "
-             "καταστάσεις που δημοσιεύουν οι ίδιες οι εταιρείες."),
+    "name": ("{b}: a folio is a numbered page of a book or a report. Here every answer is read from the reports the "
+             "companies themselves publish.",
+             "{b}: folio λέγεται το αριθμημένο φύλλο ενός βιβλίου ή μιας έκθεσης. Εδώ κάθε απάντηση προέρχεται από "
+             "τις εκθέσεις που δημοσιεύουν οι ίδιες οι εταιρείες."),
 }
 
 
@@ -234,11 +236,24 @@ header[data-testid="stHeader"] button, header[data-testid="stHeader"] a { pointe
 """
 
 
-@st.cache_resource(show_spinner="Loading the data...")
+def serving_file():
+    """The serving database: from the private Hugging Face dataset when the app has its secrets (the hosted app,
+    D54/D106; downloaded again only when it changed there), else the local file (as on the laptop)."""
+    from agent.data import SERVING
+    try:
+        token, repo = st.secrets["HF_TOKEN"], st.secrets["HF_DATASET"]
+    except Exception:                                    # noqa: BLE001 - no secrets here: the local file
+        return SERVING
+    from huggingface_hub import hf_hub_download
+    from pathlib import Path
+    return Path(hf_hub_download(repo, "serving.duckdb", repo_type="dataset", token=token, local_dir="data/hf"))
+
+
+@st.cache_resource(show_spinner="Loading the data...", ttl=6 * 3600)    # a new update's data within 6 hours
 def load_agent():
     from agent.agent import Agent
     from agent.data import connect
-    return Agent(connect())
+    return Agent(connect(serving_file()))
 
 
 def agent():
@@ -469,7 +484,7 @@ def methodology():
             "at the year-end rate, prices at the day's rate. Reported values are always shown beside.\n\n"
             "**Limits.** No forecasts, no investment advice; German, Swiss and Irish companies only where they file "
             "with the SEC.")
-    st.markdown(f'<div class="note" style="margin-top:.4rem">{t("myth", b=BRAND)}</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="note" style="margin-top:.4rem">{t("name", b=BRAND)}</div>', unsafe_allow_html=True)
 
 
 def main():
@@ -505,7 +520,7 @@ def main():
                 " const bar = d.querySelector('.st-key-topbar'), off = bar ? bar.getBoundingClientRect().height + 16 : 80;"
                 " c.scrollTo({top: m.getBoundingClientRect().top - c.getBoundingClientRect().top + c.scrollTop - off}); };"
                 "[60, 400].forEach(ms => setTimeout(go, ms));</script>" % (animate - 1), height=0)
-    question = st.chat_input(t("ask", b=BRAND)) or st.session_state.pop("pending", None)
+    question = st.chat_input(t("ask", b=ASSISTANT)) or st.session_state.pop("pending", None)
     if not question:
         return
     if st.session_state.asked >= MAX_QUESTIONS:

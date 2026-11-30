@@ -97,6 +97,12 @@ def main(argv: list[str] | None = None) -> int:
     logs.setup()
 
     jobs = [(QUARTERLY_URL.format(q=q), RAW_DIR / "quarterly" / f"{q}.zip") for q in quarters(args.start, args.end)]
+    if args.refresh:
+        # D106: an update asks only for quarters supplement_sec has not read yet (the cloud keeps no quarterly ZIPs;
+        # their facts are in its cache); the universe rebuild (no --refresh) still downloads every quarter it lacks
+        from pipeline.supplement_sec import scanned
+        done = scanned()
+        jobs = [(u, d) for u, d in jobs if d.name not in done]
     if args.companyfacts:
         jobs.append((COMPANYFACTS_URL, RAW_DIR / "companyfacts.zip"))
     refresh = {RAW_DIR / "company_tickers_exchange.json"}                 # changes daily: always re-download

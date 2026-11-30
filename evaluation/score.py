@@ -71,10 +71,16 @@ def params_match(got: dict, want: dict) -> bool:
     return True
 
 
-def score(agent, con: duckdb.DuckDBPyConnection, questions: list[dict] = QUESTIONS) -> list[dict]:
+def score(agent, con: duckdb.DuckDBPyConnection, questions: list[dict] = QUESTIONS, after=None) -> list[dict]:
+    """after(results): called after each question (the groq run saves its log there, so a crash loses nothing). An
+    exception in one question is recorded as its answer ('error') and the run goes on (2026-11-29: one Groq error
+    ended a run and lost every answer before it)."""
     out = []
     for qn in questions:
-        a = agent(qn["question"], qn["history"])
+        try:
+            a = agent(qn["question"], qn["history"])
+        except Exception as e:                       # noqa: BLE001 - scored as wrong, named, never the end of the run
+            a = {"kind": "error", "error": f"{type(e).__name__}: {str(e)[:200]}"}
         r = {"id": qn["id"], "level": qn["level"], "kind_ok": a.get("kind") == qn["kind"],
              "template_ok": None, "params_ok": None, "answer_ok": None}
         if qn["kind"] == "answer":
@@ -84,7 +90,11 @@ def score(agent, con: duckdb.DuckDBPyConnection, questions: list[dict] = QUESTIO
             r["params_ok"] = r["template_ok"] and params_match(a.get("params") or {}, qn["params"])
             r["answer_ok"] = r["kind_ok"] and rows_match(a.get("rows") or [], gold, qn["ordered"])
         r["ok"] = r["kind_ok"] and r["answer_ok"] is not False
+        if a.get("error"):
+            r["error"] = a["error"]
         out.append(r)
+        if after:
+            after(out)
     return out
 
 
@@ -178,21 +188,29 @@ def main(argv: list[str] | None = None) -> int:
         con = duckdb.connect(str(SERVING), read_only=True)
         agent = stub_agent
     t0 = time.time()
-    results = score(agent, con, questions)
+    out = RUNS / time.strftime("%Y-%m-%d_%H%M%S.json")
+    by_q = {q["question"]: q["id"] for q in QUESTIONS}
+
+    def save(results):
+        """The run so far, after every question (groq): a stopped run keeps what it has."""
+        out.parent.mkdir(parents=True, exist_ok=True)
+        for e in log:
+            e["id"] = by_q.get(e["question"])
+        out.write_text(json.dumps({"results": results, "log": log}, indent=1, default=str), encoding="utf-8")
+
+    results = score(agent, con, questions, after=save if args.agent == "groq" else None)
     print(report(results))
     if failures(results):
         print("not right:\n" + failures(results))
+    errors = [r for r in results if r.get("error")]
+    if errors:
+        print("errors:\n" + "\n".join(f"  {r['id']}: {r['error']}" for r in errors))
     if args.agent == "groq":
         u = ag.llm.usage
         print(f"\nmodel calls {u.calls}, tokens {u.prompt_tokens} in + {u.completion_tokens} out "
               f"({(u.prompt_tokens + u.completion_tokens) / max(1, len(questions)):.0f} a question), "
               f"waited for the rate limit {u.waited:.0f}s, total {time.time() - t0:.0f}s")
-        out = RUNS / time.strftime("%Y-%m-%d_%H%M%S.json")
-        out.parent.mkdir(parents=True, exist_ok=True)
-        by_q = {q["question"]: q["id"] for q in QUESTIONS}
-        for e in log:
-            e["id"] = by_q.get(e["question"])
-        out.write_text(json.dumps({"results": results, "log": log}, indent=1, default=str), encoding="utf-8")
+        save(results)
         print(f"run saved: {out}")
         if args.write:
             from evaluation.variety import measure, report as variety_report

@@ -9,3 +9,5 @@ pyflakes==4.1.0
 rapidfuzz==3.14.6
 plotly==6.9.0
 streamlit==1.66.1
+arelle-release==2.37.21
+huggingface_hub==2.5.0

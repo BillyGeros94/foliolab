@@ -1,0 +1,53 @@
+# The scheduled data update (D16, D54, D55, D106): pull the data from the private Hugging Face dataset, update,
+# push back what changed. A failed update pushes nothing (the dataset keeps the last good state) and GitHub e-mails
+# the owner. The run page shows aggregate numbers only: the details stay in the private dataset (D54).
+name: update
+
+on:
+  schedule:
+    - cron: "30 22 * * 1-5"        # weekdays after the US close (D16); each step fetches only what is due (D55)
+  workflow_dispatch:
+
+concurrency:
+  group: update                     # never two updates at once
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      HF_DATASET: ${{ secrets.HF_DATASET }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+      DART_API_KEY: ${{ secrets.DART_API_KEY }}
+      EDINET_API_KEY: ${{ secrets.EDINET_API_KEY }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install
+        run: pip install -r requirements.txt
+      - name: Pull the data
+        run: python tools/hf_sync.py pull
+      - name: Update
+        run: python -m pipeline.update
+      - name: Push what changed
+        run: python tools/hf_sync.py push --message "update $(date -u +%Y-%m-%dT%H:%MZ)"
+      - name: Summary (aggregate numbers only)
+        if: always()
+        run: |
+          {
+            echo "### Update $(date -u +%Y-%m-%d)"
+            if [ -f data/checks/update_summary.txt ]; then
+              grep -v '^[[:space:]]' data/checks/update_summary.txt | sed -E 's/ -> .*$//; /^(extremes to read|report folder):/d'
+            else
+              echo "no summary: the update stopped before it (see the log)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

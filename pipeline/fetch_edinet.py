@@ -150,13 +150,20 @@ def main_table(content: bytes) -> tuple[str, bytes]:
     return names[0], z.read(names[0])
 
 
+def _extracted() -> set:
+    """The reports extract_edinet has read already (D106: the cloud keeps their facts, not their CSVs)."""
+    from pipeline.extract_edinet import EXTRACTED
+    return set(pd.read_csv(EXTRACTED, dtype=str).doc_id) if EXTRACTED.exists() else set()
+
+
 def fetch_reports(session, key: str, reports: pd.DataFrame, sleep=time.sleep) -> dict:
     """A report without its main table (an amendment that only replaces the auditor's report, or a reply that is
     not a ZIP) is logged and left out; the other reports go on."""
     counts = {"saved": 0, "skipped": 0, "no_main_table": []}
+    extracted = _extracted()
     for r in reports.itertuples():
         path = RAW / "reports" / r.edinetCode / f"{r.docID}.csv"
-        if path.exists():
+        if path.exists() or r.docID in extracted:      # D106: an extracted report is not asked for again
             counts["skipped"] += 1
             continue
         resp = get(session, f"documents/{r.docID}", {"type": 5}, key, sleep)

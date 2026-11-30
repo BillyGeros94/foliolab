@@ -56,6 +56,8 @@ telecom insurance real estate property industrial industrials materials mining f
 target block match global international general national new one two three four five ten hellenic
 """.split())
 
+RATIO_ABBR = re.compile(r"(?<![A-Za-z])(?:P/E|P/B|P/S|P/FCF|EV/EBITDA|EV/EBIT|EV/Sales)(?![A-Za-z])", re.I)
+
 TICKER_STOP = {"US", "UK", "EU", "EUR", "USD", "GBP", "EPS", "ROE", "CEO", "CFO", "GDP", "FY", "IPO", "ESG", "AI", "IT",
                "OK", "VS", "A", "I"}
 
@@ -111,6 +113,13 @@ SECTORS = {
     "Consumer Cyclical": ["consumer discretionary", "retail", "retailers", "automotive", "cars", "luxury", "apparel"],
     "Financial Services": ["financial", "financials", "insurance", "insurers", "asset management"],
 }
+# well-known companies the data does not hold, whose names would otherwise find a different company (checked
+# 2026-11-29: "Tencent" -> Tencent Music, "China Mobile" -> Mobile-Health Network Solutions, "Nestle" -> Neste,
+# "Xiaomi" -> Xiao-I, "Roche" -> Roche Bobois). Hong Kong and mainland listings come in v1.1 (D94); Swiss companies
+# only where they file with the SEC (D5). Normalised name -> the name the reader is told is not in the data.
+NOT_COVERED = {"tencent": "Tencent", "china mobile": "China Mobile", "nestle": "Nestlé", "nestlé": "Nestlé",
+               "xiaomi": "Xiaomi", "roche": "Roche"}
+SHORT_TYPO = 7          # a one-word name this short with a typo is asked back, not assumed
 BANK_WORDS = ["bank", "banks", "banking", "lenders", "trapeza", "trapezes", "trapezon", "trapezas"]
 # the names Greeks use for Greek-listed companies (reviewed 2026-11-28; the database holds only the filed legal names in
 # Greek letters): short names, acronyms and the genitive a question puts them in. Only companies in the data.
@@ -309,6 +318,9 @@ class Resolver:
     def resolve(self, question: str) -> Resolution:
         r = Resolution()
         question = re.sub(r"(\w)['\u2019]s\b", r"\1", question)     # "Shell's" -> "Shell"
+        # ratio abbreviations as one lower-case word: "Shell P/E" read "P" as the rest of a name "Shell P" and left
+        # Shell out (routing set, 2026-11-30)
+        question = RATIO_ABBR.sub(lambda m: " " + m.group(0).replace("/", "").lower() + " ", question)
         # tickers as written: "AAPL", "ITX.MC"
         raw_used = set()
         ticker_found = []
@@ -357,8 +369,21 @@ class Resolver:
                 if size == 1 and span_words[0] in CAPITALISED_ONLY and not re.search(
                         rf"(?<![A-Za-z]){span_words[0][0].upper()}{re.escape(span_words[0][1:])}(?![A-Za-z])", question):
                     continue                              # "a high margin" is not High Co; "Orange" is Orange
+                if " ".join(span_words) in NOT_COVERED:      # a well-known company we do not hold: said, not matched
+                    for j in range(i, i + size):
+                        used[j] = True
+                    r.unknown.append(NOT_COVERED[" ".join(span_words)])
+                    continue
                 kind, ids = self.match(" ".join(span_words))
                 if not ids:
+                    continue
+                if kind == "typo" and size == 1 and len(span_words[0]) <= SHORT_TYPO:
+                    # one short word a letter off: confirmed with the reader, never answered for another company
+                    # (2026-11-29: "Nestle" was Neste Oyj, "Xiaomi" Xiao-I Corp)
+                    for j in range(i, i + size):
+                        used[j] = True
+                    r.ambiguous.append({"text": span_words[0], "how": kind,
+                                        "candidates": sorted((c, self.names.get(c, c)) for c in ids)})
                     continue
                 if size == 1 and kind == "exact" and i + 1 < len(words) and i not in breaks and not used[i + 1] and \
                         words[i + 1] not in COMMON and words[i + 1] not in PLACE_WORDS and \

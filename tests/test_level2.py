@@ -51,6 +51,35 @@ def test_a_spec_that_does_not_fit_the_result_is_fixed_on_the_retry(con):
     assert r.kind == "answer" and "value column 'revenue' is not in the result" in llm.sent[2][2]
 
 
+def test_a_reply_cut_off_is_a_failed_attempt_never_a_crash(con):
+    """2026-11-29: Groq's 400 'max completion tokens reached before a valid document' ended the evaluation run."""
+    from agent.llm import BadReply
+    llm = FakeLLM([SQL_ROUTE, BadReply("no complete JSON reply"), spec()])
+    r = Agent(con, llm, write=False).ask("Revenue of every company in 2023")
+    assert r.kind == "answer" and "was cut off" in llm.sent[2][2]
+    llm = FakeLLM([SQL_ROUTE, BadReply("x"), BadReply("x")])
+    r = Agent(con, llm, write=False).ask("Revenue of every company in 2023")
+    assert r.kind == "ask_back"
+
+
+def test_the_scorer_records_an_error_and_goes_on(con):
+    from evaluation.score import score
+    qs = [{"id": "X1", "level": "easy", "question": "q1", "history": [], "kind": "decline", "template": None,
+           "params": {}, "gold_sql": None, "ordered": False},
+          {"id": "X2", "level": "easy", "question": "q2", "history": [], "kind": "decline", "template": None,
+           "params": {}, "gold_sql": None, "ordered": False}]
+    calls = []
+
+    def agent(q, h):
+        calls.append(q)
+        if q == "q1":
+            raise RuntimeError("Groq 500")
+        return {"kind": "decline"}
+    saved = []
+    res = score(agent, con, qs, after=lambda r: saved.append(len(r)))
+    assert calls == ["q1", "q2"] and res[0]["error"].startswith("RuntimeError") and res[1]["ok"] and saved == [1, 2]
+
+
 def test_the_model_saying_the_data_cannot_answer_is_a_decline(con):
     llm = FakeLLM([SQL_ROUTE, {"sql": None, "why": "employee numbers are not in the data"}])
     r = Agent(con, llm, write=False).ask("Which company has the most employees?")
@@ -98,6 +127,14 @@ def test_parse_and_spec_checks():
     bad = level2.Spec("x", "", "name", "name", None, {"v": "furlongs"}, "bar")
     probs = level2.spec_problems(bad, pd.DataFrame({"name": ["a"], "v": [1.0]}))
     assert any("not a number" in p for p in probs) and any("unknown units" in p for p in probs)
+
+
+def test_a_series_equal_to_the_label_is_dropped():
+    """S12, 2026-11-30: label and series both company_id made every key 'ID|ID'; the right figures scored as wrong."""
+    import pandas as pd
+    s = level2.Spec("x", "", "company_id", "equity_to_assets", "company_id", {}, "bar")
+    df = pd.DataFrame({"company_id": ["A"], "fiscal_year": [2023], "equity_to_assets": [0.06]})
+    assert level2.spec_problems(s, df) == [] and s.series is None
 
 
 def test_a_value_without_a_unit_is_read_from_its_name_and_a_group_result_says_why_no_sources(con):

@@ -38,7 +38,7 @@ def test_the_interface_in_greek(make):
     # the small-capitals labels in Greek capitals carry no accents (2026-11-29)
     assert "ΔΟΚΙΜΑΣΤΕ" in text and "ΜΟΝΟ ΓΙΑ ΕΝΗΜΕΡΩΣΗ" in text and "Examples" not in text
     assert "ΆΣ" not in text and "Ή " not in text
-    assert at.chat_input[0].placeholder.startswith("Ρωτήστε τον")
+    assert at.chat_input[0].placeholder.startswith("Ρωτήστε το Folio")
     assert any("Νέα συζήτηση" in b.label for b in at.button)
     assert any("Σύγκρινε τα έσοδα" in b.label for b in at.button)                 # a Greek example question
 

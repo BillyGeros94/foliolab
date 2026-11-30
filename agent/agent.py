@@ -24,7 +24,7 @@ from agent import level2
 from agent.catalog import TEMPLATES, ParamError, Values, candidates
 from agent.entities import Resolver
 from agent.insights import facts
-from agent.llm import ROUTER, WRITER, Busy, Groq
+from agent.llm import ROUTER, WRITER, Busy, Groq, Unreachable
 from agent.prompt import parse_reply, system_prompt, user_message
 from agent.templates import Answer, run
 
@@ -246,6 +246,15 @@ class Agent:
           of the ambiguous name), and the context before it stays;
         so every message costs at most one router call (plus one retry)."""
         question, ctx = text.strip(), None
+        if prev is not None and prev.kind == "ask_back" and prev.ambiguous and len(prev.options) == 1:
+            # "Do you mean Nvidia?" answered in words (2026-11-30: "yes" took the misspelt name's place and the question
+            # read "yes revnue in 2024"); a no asks which company, keeping the question
+            if YES.fullmatch(question.lower()):
+                question = prev.options[0]
+            elif NO.fullmatch(question.lower()):
+                r = Reply("ask_back", say("which_then", language(prev.question)), ambiguous=prev.ambiguous)
+                r.question, r.context = prev.question, prev.context
+                return r
         if prev is not None:
             if prev.kind == "ask_back" and prev.ambiguous:
                 question = re.sub(re.escape(prev.ambiguous), question, prev.question, count=1, flags=re.I)
@@ -296,7 +305,7 @@ class Agent:
             try:                                    # "and in 2023?" after a custom answer: the same query, that year
                 reply = self._sql(question, {"action": "sql", "quick": "period follow-up"}, companies)
             except Busy as e:
-                reply = Reply("busy", say("busy", language(question)), route={"limit": str(e)})
+                reply = busy_reply(e, question)
             reply.companies = companies
             return self._done(reply, t0, calls0, tok0)
         if previous and previous.get("template"):  # the previous template first: follow-ups usually keep it
@@ -312,7 +321,7 @@ class Agent:
             route = self._route(system, user)
             reply = self._act(route, question, set(companies), cands, system, user)
         except Busy as e:
-            reply = Reply("busy", say("busy", language(question)), route={"limit": str(e)})
+            reply = busy_reply(e, question)
         except ValueError as e:                     # a reply the model could not get right twice: never a crash
             reply = Reply("ask_back", say("rephrase", language(question)), route={"error": str(e)[:300]})
         reply.companies = companies
@@ -365,6 +374,11 @@ class Agent:
                 return self._sql(question, route, sorted(allowed))
             if route.get("template") == "ranking" and TWO_STEP.search(question):
                 route = {**route, "action": "sql", "guard": "a ranking within the top N of another measure: two steps"}
+                return self._sql(question, route, sorted(allowed))
+            if route.get("template") in ("growth_compare", "ranking", "screen") and EVERY_YEAR.search(question):
+                # 'which companies grew revenue every year from 2021 to 2024': a condition on each year, which no
+                # template has (S08, 2026-11-29: the growth ranking answered instead)
+                route = {**route, "action": "sql", "guard": "a condition on every year of a period"}
                 return self._sql(question, route, sorted(allowed))
             if route.get("template") in ("ranking", "screen") and GROUP_UNIT.search(question):
                 # 'which 5 countries had the highest average dividend yield': the templates rank companies; ranking
@@ -428,6 +442,18 @@ class Agent:
             p["companies"] = cs = [cs]                  # one ID given as a string
         if cs is not None and (not isinstance(cs, list) or not all(isinstance(c, str) for c in cs)):
             return [f"companies must be a list of IDs, not {cs!r}"]
+
+        def whole(c: str) -> str:
+            """An ID the model cut short (M15, 2026-11-29: 'LEI:549300DAQ1CVT6CXN' of a 20-character LEI) is the one
+            company of the question it begins, when exactly one does and enough of it is there; else as given."""
+            if c in allowed or len(c) < 12:
+                return c
+            hits = [a for a in allowed if a.startswith(c)]
+            return hits[0] if len(hits) == 1 else c
+        if isinstance(p.get("company"), str):
+            p["company"] = whole(p["company"])
+        if cs:
+            p["companies"] = cs = [whole(c) for c in cs]
         named = ([p["company"]] if isinstance(p.get("company"), str) else []) + (cs or [])
         stray = [c for c in named if c not in allowed]
         return [f"company IDs not in the question: {stray}"] if stray else []
@@ -443,8 +469,17 @@ class Agent:
         user = level2.user_message(question, {c: self.names.get(c, c) for c in companies},
                                    (prev or {}).get("params"))
         route = {**route, "level2": []}
+        from agent.llm import BadReply
         for attempt in range(2):
-            text, _ = self.llm.chat(ROUTER, level2.SYSTEM, user, level2.SQL_TOKENS, reasoning=self.reasoning)
+            try:
+                text, _ = self.llm.chat(ROUTER, level2.SYSTEM, user, level2.SQL_TOKENS, reasoning=self.reasoning)
+            except BadReply as e:                    # cut off: a failed attempt like a refused query
+                text = ""
+                route["level2"].append({"problem": str(e)})
+                if attempt == 0:
+                    user += "\nYour last reply was cut off. Reply with the JSON object only, the query kept short."
+                    continue
+                return Reply("ask_back", say("no_query", language(question)), route=route)
             try:
                 spec = level2.parse(text)
                 if isinstance(spec, str):            # the model says the data cannot answer it: a decline, not a guess
@@ -518,6 +553,8 @@ class Agent:
                 return text
             except Busy:
                 continue
+            except (RuntimeError, ValueError):      # any other refusal of the service: our own sentence stands
+                return None
         return None
 
     def _explain(self, question: str, prev: Reply) -> Reply:
@@ -622,7 +659,19 @@ GROUP_UNIT = re.compile(
     r"|\b(rank|ranking|compare)\s+(the\s+)?(countries|sectors|regions)\b"
     r"|(?<!\w)(ποιες|ποιοι|ποιους|ποια)\s+(\d+\s+|\w+\s+){0,3}(χώρες|κλάδοι|κλάδους|περιοχές)(?!\w)"
     r"|(?<!\w)(ανά|κατά)\s+(χώρα|κλάδο|περιοχή)(?!\w)", re.I)
+# a rise or fall in each year of a period: "grew revenue every year", "cut debt each year", Greek "αύξησαν τα έσοδα
+# κάθε χρόνο"; the change word and 'every year' both, so "revenue for every year since 2020" stays a trend
+EVERY_YEAR = re.compile(
+    r"\b(grew|grow|grown|growing|rose|risen|increased?|fell|fallen|declined?|decreased?|cut|raised|improved?)\b"
+    r".{0,60}\b(every|each)\s+(single\s+)?year\b"
+    r"|(?<!\w)(αύξησ|αυξήθ|αυξάν|μειώθ|μείωσ|μειών|βελτίωσ|ανέβ|έπεσ)\w*.{0,60}(?<!\w)κάθε\s+(χρόνο|χρονιά|έτος)(?!\w)",
+    re.I)
 # "2010-2025", "and in 2023?", "from 2018 to 2022", "since 2015", "for 2021": only a period, nothing else
+# a whole reply to "Do you mean X?": yes or no, in English or Greek, with or without punctuation
+YES = re.compile(r"\s*(?:yes|yeah|yep|yup|y|correct|right|exactly|sure|that one|ναι|ναί|σωστά|ακριβώς|αυτή|αυτήν|ναι αυτή)"
+                 r"(?:\s*,?\s*(?:please|thanks|thank you|ευχαριστώ))?\s*[.!]*\s*")
+NO = re.compile(r"\s*(?:no|nope|n|not that one|wrong|όχι|οχι|όχι αυτή|λάθος)\s*[.!]*\s*")
+
 PERIOD_ONLY = re.compile(r"(?:and\s+|what\s+about\s+|how\s+about\s+|και\s+|κι\s+)?"
                          r"(?:in\s+|for\s+|from\s+|since\s+|between\s+|το\s+|για\s+το\s+|στο\s+|από\s+το\s+)?"
                          r"(?:19|20)\d\d(?:\s*(?:-|–|to|and|until|έως|ως|και)\s*(?:το\s+)?(?:19|20)\d\d)?\s*[?;;]?")
@@ -693,6 +742,8 @@ FALLING = re.compile(r"(\b(fell|fall|falls|falling|declin\w*|decreas\w*|drop\w*|
 SAY = {
     "busy": ("The free model quota is used up for the moment; please try again later.",
              "Το δωρεάν όριο του μοντέλου εξαντλήθηκε προς το παρόν· δοκιμάστε ξανά σε λίγο."),
+    "unreachable": ("The language model can't be reached right now; please try again in a moment.",
+                    "Δεν υπάρχει σύνδεση με το γλωσσικό μοντέλο αυτή τη στιγμή· δοκιμάστε ξανά σε λίγο."),
     "rephrase": ("I could not work out how to answer that; could you rephrase it?",
                  "Δεν κατάλαβα πώς να το απαντήσω· μπορείτε να το διατυπώσετε αλλιώς;"),
     "no_match": ("I could not match that to the data: {why}. Could you rephrase it?",
@@ -708,6 +759,8 @@ SAY = {
                   "πείτε μου τις χώρες ή μια περιοχή και θα απαντήσω για αυτές."),
     "do_you_mean": ("Do you mean {x}?", "Εννοείτε την {x};"),
     "which_one": ('Which "{t}" do you mean: {xs}?', "Ποια εννοείτε με το «{t}»: {xs};"),
+    "which_then": ("Which company did you mean? Write its name as it is listed.",
+                   "Ποια εταιρεία εννοούσατε; Γράψτε την επωνυμία της όπως είναι εισηγμένη."),
     "no_figures": ("", "Δεν βρήκα τα στοιχεία που χρειάζονται για αυτό."),
 }
 
@@ -715,6 +768,12 @@ SAY = {
 def say(key: str, lang: str, **kw) -> str:
     en, el = SAY[key]
     return (el if lang == "el" else en).format(**kw)
+
+
+def busy_reply(e: Busy, question: str) -> "Reply":
+    """The quota used up, or the service not reached: said plainly in the question's language, never a crash."""
+    key = "unreachable" if isinstance(e, Unreachable) else "busy"
+    return Reply("busy", say(key, language(question)), route={"limit": str(e)})
 
 
 def _decline_text(reason: str | None, lang: str = "en") -> str:

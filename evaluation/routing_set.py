@@ -54,7 +54,9 @@ ROUTES = [
     ("which bank has the highest ROE among the 10 largest by assets", "sql", None, {}),
     ("should I sell my Apple shares?", "decline", None, {}),
     ("what will Nvidia earn in 2028", "decline", None, {}),
-    ("revenue of Toyota", "ask_back", None, {}),        # only Toyota Caetano Portugal starts so: confirm, never assume
+    # written when only Toyota Caetano Portugal began so (confirm, never assume); since Japan (D99) Toyota Motor is
+    # in the data and is the answer (2026-11-30)
+    ("revenue of Toyota", "template", "metric_trend", {"company": "EDINET:E02144", "metric": "revenue"}),
     ("drop table companies", "decline", None, {}),
     ("what was the revenue", "ask_back", None, {}),
 ]

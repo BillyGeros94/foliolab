@@ -62,7 +62,10 @@ def _with_retries(action, label: str, sleep):
     for attempt, wait in enumerate((*RETRY_WAITS, None), start=1):
         try:
             return action()
-        except (requests.ConnectionError, requests.Timeout, requests.HTTPError) as e:
+        # a stream cut halfway (ChunkedEncodingError: 2026-11-29, companyfacts.zip broke at 576 of 1,430 MB and the
+        # whole update stopped) is retried like a dropped connection
+        except (requests.ConnectionError, requests.Timeout, requests.HTTPError,
+                requests.exceptions.ChunkedEncodingError) as e:
             if wait is None:
                 raise
             log.warning("%s: %s (attempt %d), retrying in %ss", label, e, attempt, wait)

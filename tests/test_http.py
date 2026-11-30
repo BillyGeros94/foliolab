@@ -67,6 +67,22 @@ def test_download_gives_up_after_all_retries(tmp_path):
     assert not list(tmp_path.iterdir())          # nothing half-written left behind
 
 
+def test_a_stream_cut_halfway_is_retried(tmp_path):
+    """2026-11-29: companyfacts.zip broke at 576 of 1,430 MB (ChunkedEncodingError) and the update stopped."""
+    class Broken(FakeResponse):
+        def iter_content(self, n):
+            yield b"half"
+            raise requests.exceptions.ChunkedEncodingError("Connection broken: IncompleteRead")
+
+    class Session(FakeSession):
+        def get(self, url, **kw):
+            self.calls += 1
+            return Broken(200) if self.calls == 1 else FakeResponse(200)
+    dest, waits = tmp_path / "companyfacts.zip", []
+    assert http.download(Session([]), "u", dest, sleep=waits.append) == "downloaded"
+    assert dest.read_bytes() == b"zipdata" and waits == [5]          # the whole file, never the half
+
+
 def test_download_403_stops_without_retry(tmp_path):
     session = FakeSession([403, 200])
     with pytest.raises(http.AccessDenied):

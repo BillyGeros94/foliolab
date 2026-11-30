@@ -36,6 +36,8 @@ numbers: never answer from memory, never compute. Reply with one JSON object:
  "plans": null or [up to 3 {"template": name, "params": {...}}], "ask": question or null,
  "decline_reason": "advice"|"forecast"|"not_in_data"|"off_topic"|"unsafe" or null}
 - template: a candidate template that fits exactly. Use only company IDs from "companies"; never invent one.
+  "companies" are already identified for you: "asked_as" is the name the question used for that company (ΟΠΑΠ is
+  Allwyn AG); never ask the reader for an ID.
   A question asking for several things at once ("revenue, market value and profit of Apple and Microsoft") =
   action "template" with "plans": one plan per thing, up to 3 (template and params as above).
 - sql: the data can answer but no candidate fits: two steps (one measure of the top N by ANOTHER measure, e.g.
@@ -106,7 +108,16 @@ def system_prompt(vals: Values, cands: tuple) -> str:
 
 def user_message(question: str, res, names: dict, cands: list[str], previous: dict | None) -> str:
     """What varies per question: the question and what our code resolved."""
-    msg = {"question": question, "companies": [{"id": c, "name": names.get(c, c)} for c in res.companies]}
+    from agent.entities import GREEK_COMMON
+    msg = {"question": question, "companies": []}
+    for c in res.companies:
+        e = {"id": c, "name": names.get(c, c)}
+        # the name a Greek used for it, when the filed name differs (G02, 2026-11-29: 'ΟΠΑΠ' and 'Allwyn AG' were not
+        # read as one company, and the model asked for an ID)
+        said = [k for k, v in GREEK_COMMON.items() if v == c and k in question]
+        if said:
+            e["asked_as"] = max(said, key=len)
+        msg["companies"].append(e)
     if res.ambiguous:
         msg["ambiguous_names"] = [a["text"] for a in res.ambiguous]
     if res.unknown:

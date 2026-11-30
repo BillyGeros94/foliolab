@@ -49,7 +49,9 @@ DIALOGUES = {
         ("and Microsoft?", {"kind": "answer", "params": {"company": MSFT}}),
     ],
     "typos and casual words": [
-        ("nvidea revnue in 2024", {"kind": "answer", "template": "metric_trend", "params": {"company": NVDA}}),
+        # a short one-word typo is confirmed, never assumed (D107, 2026-11-29: "Nestle" was answered as Neste Oyj)
+        ("nvidea revnue in 2024", {"kind": "ask_back"}),
+        ("yes", {"kind": "answer", "template": "metric_trend", "params": {"company": NVDA}}),
         ("hows microsfot doing", {"kind": "answer", "template": {"company_snapshot", "metric_trend"}}),
     ],
     "Greek": [

@@ -95,6 +95,62 @@ def test_quota_used_up_is_said_plainly(con):
     assert r.kind == "busy" and "try again" in r.text
 
 
+def test_yes_to_do_you_mean_answers_and_no_asks_which(con):
+    """2026-11-30: "yes" to "Do you mean Nvidia?" took the misspelt name's place: "yes revnue in 2024"."""
+    from agent.agent import Reply
+    prev = Reply("ask_back", "Do you mean Alpha?", options=["Alpha"], ambiguous="Alpah")
+    prev.question = "Alpah revenue 2023"
+    for yes in ["yes", "Yes.", "yes please", "ναι", "Σωστά"]:
+        llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2023, to_year=2023)])
+        r = Agent(con, llm, write=False).follow(yes, prev)
+        assert r.kind == "answer" and r.question == "Alpha revenue 2023", yes
+    llm = FakeLLM([])
+    no = Agent(con, llm, write=False).follow("no", prev)
+    assert no.kind == "ask_back" and "Which company" in no.text and llm.sent == []
+    greek = Reply("ask_back", "Εννοείτε την Alpha;", options=["Alpha"], ambiguous="Alpah")
+    greek.question = "Τα έσοδα της Alpah το 2023"
+    assert "Ποια εταιρεία" in Agent(con, FakeLLM([]), write=False).follow("όχι", greek).text
+    # after the no, the name typed in its place completes the same question
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2023, to_year=2023)])
+    r = Agent(con, llm, write=False).follow("Alpha", no)
+    assert r.kind == "answer" and r.question == "Alpha revenue 2023"
+
+
+def test_a_dropped_connection_is_retried_then_said_never_a_crash(con):
+    """2026-11-30: a connection reset from Groq crashed the routing run; in the app it would have been an error page."""
+    import requests
+    from agent.llm import Groq, Unreachable
+
+    class Resp:
+        status_code, headers, text = 200, {}, ""
+
+        def json(self):
+            return {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+
+    class Session:
+        def __init__(self, script):
+            self.script, self.calls = list(script), 0
+
+        def post(self, *a, **kw):
+            self.calls += 1
+            x = self.script.pop(0)
+            if isinstance(x, Exception):
+                raise x
+            return x
+
+    reset = requests.ConnectionError("Connection aborted.")
+    g = Groq(key="k", session=Session([reset, Resp()]))
+    g._sleep = lambda s: None
+    assert g.chat("m", "s", "u", 10)[0] == "ok"                       # one drop: tried again, answered
+    down = Groq(key="k", session=Session([reset, requests.Timeout(), reset]))
+    down._sleep = lambda s: None
+    with pytest.raises(Unreachable):
+        down.chat("m", "s", "u", 10)
+    for q, word in [("Alpha revenue", "reached"), ("Τα έσοδα της Alpha", "σύνδεση")]:
+        r = Agent(con, FakeLLM([Unreachable("x")]), write=False).ask(q)
+        assert r.kind == "busy" and word in r.text, q
+
+
 def test_writer_numbers_must_be_in_the_table(con):
     llm = FakeLLM([route("compare_companies", companies=["A", "B"], metric="revenue", from_year=2023, to_year=2023),
                    "Alpha's revenue was EUR 999.9 bn, far above Beta.",             # an invented number

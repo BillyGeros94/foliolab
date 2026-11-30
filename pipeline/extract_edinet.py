@@ -21,6 +21,9 @@ decimals, dimensions.
   * capex and dividends as positive payments (metric_definitions.csv), from the cash-flow lines that EDINET signs
     by direction (-134,196m for a payment).
 - A value '－' (none) or text is not a figure.
+- D106 (the cloud keeps no report CSVs): every report extracted is recorded in data/processed/edinet_extracted.csv
+  with a stamp of this file's code; an update reads only the reports not recorded. A new code stamp re-extracts
+  every report, and stops (exit 1) when their CSVs are not here: never facts from older code beside newer ones.
 
 Run from the repo root:  python -m pipeline.extract_edinet
 """
@@ -31,6 +34,7 @@ import logging
 import re
 import sys
 from datetime import date
+from pathlib import Path
 
 import pandas as pd
 
@@ -194,25 +198,69 @@ def latest_per_year(manifest: pd.DataFrame) -> pd.DataFrame:
     return m.sort_values(["edinet_code", "period_end"]).reset_index(drop=True)
 
 
+EXTRACTED = Path("data/processed/edinet_extracted.csv")   # D106: every report read (here: paths.py is a build rule)
+
+
+def code_stamp() -> str:
+    """This file's code, hashed: facts extracted by other code are extracted again."""
+    import hashlib
+    return hashlib.sha256(Path(__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:16]
+
+
 def main(argv: list[str] | None = None) -> int:
     logs.setup()
     reps = chosen_reports(paths.EDINET_RAW / "lists", paths.EDINET_RAW / "reports")
-    manifest = []
+    stamp = code_stamp()
+    if not EXTRACTED.exists() and paths.EDINET_MANIFEST.exists() and reps.empty:
+        # facts extracted before, no record of them and no report CSVs here (a cloud copy pushed before the record
+        # existed): extracting nothing would write an empty manifest. Stop: the record is made where the CSVs are.
+        log.error("no %s and no report CSVs, but a manifest exists: run this step once where the reports are kept",
+                  EXTRACTED)
+        return 1
+    done = pd.read_csv(EXTRACTED, dtype=str) if EXTRACTED.exists() else pd.DataFrame(columns=["doc_id", "stamp"])
+    old = pd.read_csv(paths.EDINET_MANIFEST, dtype=str) if paths.EDINET_MANIFEST.exists() and len(done) else pd.DataFrame()
+    if len(done) and (done.stamp != stamp).any():
+        missing = set(done.doc_id) - set(reps.docID)
+        if missing:
+            log.error("the extraction code changed (stamp %s) and %d recorded reports have no CSV here: re-extract them "
+                      "where the reports are kept (python -m pipeline.fetch_edinet, then this step)", stamp, len(missing))
+            return 1
+        log.info("the extraction code changed: every report is extracted again")
+        done, old = done.iloc[0:0], pd.DataFrame()
+    # a recorded report whose facts file is gone is read again (when its CSV is here)
+    have = set(done.doc_id)
+    if len(old):
+        gone = old[[not Path(f).exists() for f in old.file]]
+        have -= set(gone.doc_id)
+        old = old[~old.doc_id.isin(gone.doc_id)]
+    latest = {(r.edinet_code, r.period_end): r.submitted for r in old.itertuples()} if len(old) else {}
+    manifest, record = [], []
     for r in reps.itertuples():
+        if r.docID in have:
+            continue
         t = read_table(open(r.file, "rb").read())
         facts, c = report_facts(t)
         end = c["current"][1]
+        record.append({"doc_id": r.docID, "stamp": stamp})
         if end is None:
             log.warning("%s %s: no fiscal year end in the cover data, not extracted", r.edinetCode, r.docID)
             continue
+        if str(latest.get((r.edinetCode, end.isoformat()), "")) > str(r.submitDateTime):
+            continue                            # a later report of that year is already the year's facts
         out = paths.EDINET_FACTS / r.edinetCode / f"{end.isoformat()}.parquet"
         out.parent.mkdir(parents=True, exist_ok=True)
         write_parquet(facts, out, index=False)
+        latest[(r.edinetCode, end.isoformat())] = r.submitDateTime
         manifest.append({"edinet_code": r.edinetCode, "sec_code": str(r.secCode)[:4] if isinstance(r.secCode, str) else "", "doc_id": r.docID,
                          "doc_type": r.docTypeCode, "period_end": end.isoformat(), "submitted": r.submitDateTime,
                          "standard": c["standard"], "consolidated": c["consolidated"], "facts": len(facts),
                          "file": out.as_posix()})
-    m = latest_per_year(pd.DataFrame(manifest)) if manifest else pd.DataFrame()
+    log.info("reports read: %d new, %d already extracted", len(record), len(have))
+    if record:
+        write_csv(pd.concat([done, pd.DataFrame(record)], ignore_index=True), EXTRACTED, index=False)
+    new = pd.DataFrame(manifest)
+    both = pd.concat([old, new], ignore_index=True) if len(old) else new
+    m = latest_per_year(both) if len(both) else pd.DataFrame()
     write_csv(m, paths.EDINET_MANIFEST, index=False)
     log.info("extracted %d reports of %d companies (%s) -> %s", len(m), m.edinet_code.nunique() if len(m) else 0,
              m.standard.value_counts().to_dict() if len(m) else {}, paths.EDINET_MANIFEST)

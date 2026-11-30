@@ -56,7 +56,7 @@ class Memo:
         if not p.exists():
             return _h(str(p), "missing")
         st = p.stat()
-        k = _h(str(p), st.st_size, st.st_mtime_ns, extra)
+        k = _h(Path(p).as_posix(), st.st_size, st.st_mtime_ns, extra)   # D106: the same key on Windows and Linux
         v = self.d.get(k) or compute()
         self.used[k] = v
         return v
@@ -218,9 +218,9 @@ def dart_part(inp: Inputs, corps: list[str]) -> str:
     files = []
     for r in rows[1:]:
         p = Path(r[-1]) if r and r[-1].endswith(".parquet") else None
-        if p is not None:
+        if p is not None:                       # D106: paths written with '/', so Windows and Linux agree
             st = p.stat() if p.exists() else None
-            files.append((str(p), st.st_size, st.st_mtime_ns) if st else (str(p), "missing"))
+            files.append((p.as_posix(), st.st_size, st.st_mtime_ns) if st else (p.as_posix(), "missing"))
     return _h(rows, files, inp.dart_map)
 
 
@@ -230,9 +230,9 @@ def edinet_part(inp: Inputs, codes: list[str]) -> str:
     files = []
     for r in rows[1:]:
         p = Path(r[-1]) if r and r[-1].endswith(".parquet") else None
-        if p is not None:
+        if p is not None:                       # D106: paths written with '/', so Windows and Linux agree
             st = p.stat() if p.exists() else None
-            files.append((str(p), st.st_size, st.st_mtime_ns) if st else (str(p), "missing"))
+            files.append((p.as_posix(), st.st_size, st.st_mtime_ns) if st else (p.as_posix(), "missing"))
     return _h(rows, files, inp.edinet_map)
 
 

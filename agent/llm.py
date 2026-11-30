@@ -26,6 +26,19 @@ class Busy(RuntimeError):
     """The free quota is used up for now: the agent says so, plainly. The message names Groq's limit."""
 
 
+class Unreachable(Busy):
+    """The model service could not be reached (connection reset, timeout, 5xx) after short retries (2026-11-30: a
+    connection reset crashed the routing run). A Busy, so every caller already answers instead of crashing; the agent
+    says it in its own words."""
+
+
+NET_WAITS = (2, 5)        # seconds between attempts when the connection fails
+
+
+class BadReply(ValueError):
+    """The model's reply was cut off before a whole JSON object: like an unreadable reply (a ValueError)."""
+
+
 def _limit_text(body: str) -> str:
     """Which limit a 429 names: 'tokens per day (TPD): Limit 200000, Used ...' (the account name left out)."""
     m = re.search(r"on (tokens|requests) per (minute|day) \((\w+)\): Limit (\d+), Used (\d+), Requested (\d+)", body)
@@ -81,7 +94,7 @@ class Groq:
         if json_mode:
             body["response_format"] = {"type": "json_object"}
         for attempt in range(2):
-            r = self.s.post(URL, headers={"Authorization": f"Bearer {self._key}"}, json=body, timeout=60)
+            r = self._post(body)
             self._note(model, r.headers)
             if r.status_code == 429:
                 self.last_limit = _limit_text(r.text)
@@ -93,6 +106,10 @@ class Groq:
                 continue
             if r.status_code == 429:
                 raise Busy(self.last_limit)
+            if r.status_code == 400 and "json_validate_failed" in r.text:
+                # the model ran out of room before a whole JSON reply (2026-11-29, the evaluation run): a failed
+                # attempt the caller retries or turns into a question back, never a crash
+                raise BadReply(f"no complete JSON reply within {max_tokens} tokens")
             if r.status_code >= 400:
                 raise RuntimeError(f"Groq {r.status_code}: {r.text[:300]}")
             d = r.json()
@@ -106,6 +123,21 @@ class Groq:
             m[2] += u.get("completion_tokens", 0)
             return d["choices"][0]["message"].get("content") or "", u
         raise Busy("the free quota for this model is used up for now")
+
+    def _post(self, body: dict) -> requests.Response:
+        """One request; a dropped connection, a timeout or a server error (5xx) is tried again twice, then Unreachable."""
+        for wait in (*NET_WAITS, None):
+            try:
+                r = self.s.post(URL, headers={"Authorization": f"Bearer {self._key}"}, json=body, timeout=60)
+                if r.status_code < 500:
+                    return r
+                why = f"Groq {r.status_code}"
+            except (requests.ConnectionError, requests.Timeout) as e:
+                why = type(e).__name__
+            if wait is None:
+                raise Unreachable(f"the model service could not be reached ({why})")
+            self._sleep(wait)
+        raise AssertionError("unreachable")
 
     def _note(self, model, h):
         rem, reset = h.get("x-ratelimit-remaining-tokens"), h.get("x-ratelimit-reset-tokens")

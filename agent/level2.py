@@ -21,7 +21,7 @@ from agent.sql_guard import Sandbox, SqlError
 from agent.templates import Answer, money, year_sources
 
 TEMPLATE = "custom_query"          # the Answer's template name: the writer's shape and the app's layout key on it
-SQL_TOKENS = 1200                  # the reply's reserved length (reasoning included)
+SQL_TOKENS = 2000                  # the reply's reserved length (reasoning included; 1,200 was cut off, 2026-11-29)
 UNITS = ("eur", "percent", "multiple", "count", "year", "text", "number")
 CHARTS = ("bar", "line", "none")
 MAX_BARS = 30
@@ -120,7 +120,10 @@ def parse(text: str) -> Spec | str:
 def _repair(s: Spec, df: pd.DataFrame) -> None:
     """A spec naming columns the result does not have, when the result leaves no doubt: exactly one text column and
     one number column are the label and the value (2026-11-29: the spec said 'country', the query 'label'). Units given
-    for the named column follow it."""
+    for the named column follow it. A series equal to the label is no series (S12, 2026-11-30: both 'company_id', every
+    key read 'ID|ID' and the right figures scored as wrong)."""
+    if s.series and s.series == s.label:
+        s.series = None
     if df.empty or (s.label in df.columns and s.value in df.columns) or s.series or len(df.columns) != 2:
         return
     num = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
@@ -145,6 +148,10 @@ def spec_problems(s: Spec, df: pd.DataFrame) -> list[str]:
         out.append(f"value column {s.value!r} is not a number")
     if s.series and s.series not in df.columns:
         out.append(f"series column {s.series!r} is not in the result")
+    # a unit given to a text column changes nothing (S11, 2026-11-29: {'label': 'string'} refused a right query);
+    # only a number's unit must be one we know
+    s.units = {k: ("text" if v in ("string", "str", "name", "label", "category") else v) for k, v in s.units.items()
+               if k not in df.columns or pd.api.types.is_numeric_dtype(df[k])}
     bad = {k: v for k, v in s.units.items() if v not in UNITS}
     if bad:
         out.append(f"unknown units {bad}; use {', '.join(UNITS)}")

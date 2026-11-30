@@ -84,8 +84,12 @@ class Sandbox:
 
     def __init__(self, source: duckdb.DuckDBPyConnection):
         self.con = duckdb.connect(":memory:")
+        # every company once (2026-11-29, S10: a join on canonical_id counted a company with two IDs twice): the
+        # copies hold only canonical companies, so no join the model writes can double one
+        only = {"companies": " WHERE company_id = canonical_id",
+                "company_years": " WHERE company_id IN (SELECT company_id FROM companies WHERE company_id = canonical_id)"}
         for t in TABLES:
-            self.con.register("copy_source", source.execute(f"SELECT * FROM {t}").df())
+            self.con.register("copy_source", source.execute(f"SELECT * FROM {t}{only.get(t, '')}").df())
             self.con.execute(f"CREATE TABLE {t} AS SELECT * FROM copy_source")
             self.con.unregister("copy_source")
         for setting in ("SET python_enable_replacements = false", "SET enable_external_access = false",
