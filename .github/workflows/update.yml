@@ -32,8 +32,9 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
+          cache-dependency-path: requirements*.txt
       - name: Install
-        run: pip install -r requirements.txt
+        run: pip install -r requirements-pipeline.txt    # the app's packages and the pipeline's (D113)
       - name: Pull the data
         run: python tools/hf_sync.py pull
       - name: Update

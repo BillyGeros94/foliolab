@@ -1,0 +1,6 @@
+-r requirements.txt
+yfinance==1.8.0
+lxml==5.4.0                  # arelle-release needs lxml < 6 (the laptop runs 5.4.0)
+arelle-release==2.37.21
+pytest==9.2.0
+pyflakes==4.1.0
