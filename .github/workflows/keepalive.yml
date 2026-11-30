@@ -1,5 +1,5 @@
 # Streamlit Community Cloud puts an app to sleep after days without visits: a headless browser opens it every 3
-# hours, as for the three demos (2026-11-20). Playwright is installed here only, never in the app.
+# hours, as for the three demos. Playwright is installed here only, never in the app.
 name: keepalive
 
 on:
