@@ -125,9 +125,25 @@ def direction_ok(text: str, obs: list[str], question: str) -> bool:
     return True
 
 
+# Greek answers and the Greek interface (D74). Owner, 2026-11-30: the release is in English only; the Greek work stays
+# in the code, switched off (and tested), until the Greek view is finished (tools/stress_greek.py at zero), then on.
+GREEK = False
+
+
 def language(text: str) -> str:
-    """'el' for a question in Greek, else 'en': the answer comes back in the question's language."""
-    return "el" if len(GREEK_LETTERS.findall(text)) >= 3 else "en"
+    """'el' for a question in Greek, else 'en': the answer comes back in the question's language (English only while
+    GREEK is off)."""
+    return "el" if GREEK and len(GREEK_LETTERS.findall(text)) >= 3 else "en"
+
+
+def written_in_greek(text: str) -> bool:
+    """The message itself is Greek, not an English question naming a Greek company: names begin with a capital
+    ("Τράπεζα Πειραιώς", "ΟΠΑΠ"), the words of a Greek sentence do not ("τα καθαρά κέρδη της"). So only Greek words
+    in lower case count, against the English words in lower case ("Net income of Τράπεζα Πειραιώς in 2024" is
+    English)."""
+    greek = sum(len(w) for w in re.findall(r"[Ͱ-Ͽἀ-῿]+", text) if w[0].islower())
+    latin = sum(len(w) for w in re.findall(r"[A-Za-z]+", text) if w[0].islower())
+    return greek >= 4 and greek >= latin
 
 
 def writer_for(lang: str) -> str:
@@ -246,6 +262,17 @@ class Agent:
           of the ambiguous name), and the context before it stays;
         so every message costs at most one router call (plus one retry)."""
         question, ctx = text.strip(), None
+        if not GREEK and written_in_greek(question):
+            # English only for now: said plainly, no model call; the conversation goes on from the last answer
+            r = Reply("decline", say("english_only", "en"))
+            if prev is not None and prev.kind == "answer":
+                r.context = {"question": prev.question, "template": prev.template,
+                             "params": {k: v for k, v in prev.params.items() if v is not None},
+                             "companies": prev.companies}
+            elif prev is not None:
+                r.context = prev.context
+            r.question = prev.question if prev is not None else ""
+            return r
         if prev is not None and prev.kind == "ask_back" and prev.ambiguous and len(prev.options) == 1:
             # "Do you mean Nvidia?" answered in words (2026-11-30: "yes" took the misspelt name's place and the question
             # read "yes revnue in 2024"); a no asks which company, keeping the question
@@ -369,7 +396,12 @@ class Agent:
             if action == "decline":
                 return Reply("decline", _decline_text(route["decline_reason"], language(question)), route=route)
             if action == "ask_back":
-                return Reply("ask_back", route["ask"] or "Could you say which company and which figure you mean?", route=route)
+                # the model's own question, only in the reader's language (2026-11-30: "Transform them to dollars"
+                # was asked back in Greek); otherwise our own words
+                ask = route["ask"]
+                if not ask or written_in_greek(ask) != (language(question) == "el"):
+                    ask = say("which_what", language(question))
+                return Reply("ask_back", ask, route=route)
             if action == "sql":
                 return self._sql(question, route, sorted(allowed))
             if route.get("template") == "ranking" and TWO_STEP.search(question):
@@ -545,9 +577,11 @@ class Agent:
         return text.strip() if not problems else fallback
 
     def _chat_writer(self, lang: str, system: str, user: str, max_tokens: int) -> str | None:
-        """The writer for the language; Greek falls back to the smaller model when the larger is out of quota, so a
-        Greek reader still gets Greek (checked like any other text). None: no writer available now."""
-        for model in dict.fromkeys([writer_for(lang), WRITER]):
+        """The writer for the language. Greek is written only by the larger model: when it is out of quota the reader
+        gets our own Greek sentences, never the smaller model's Greek (owner, 2026-11-30: it wrote "στο 6ο της ρυθμό";
+        Greek must read as a native wrote it). None: no writer available now."""
+        models = [writer_for(lang)] if lang == "el" else list(dict.fromkeys([writer_for(lang), WRITER]))
+        for model in models:
             try:
                 text, _ = self.llm.chat(model, system, user, max_tokens, json_mode=False)
                 return text
@@ -765,6 +799,10 @@ SAY = {
                   "πείτε μου τις χώρες ή μια περιοχή και θα απαντήσω για αυτές."),
     "do_you_mean": ("Do you mean {x}?", "Εννοείτε την {x};"),
     "which_one": ('Which "{t}" do you mean: {xs}?', "Ποια εννοείτε με το «{t}»: {xs};"),
+    "which_what": ("Could you say which company and which figure you mean?",
+                   "Ποια εταιρεία και ποιο μέγεθος εννοείτε;"),
+    "english_only": ("Folio answers in English for now. Please ask your question in English.",
+                     "Folio answers in English for now. Please ask your question in English."),
     "nothing_more": ("The figures above are all the data shows; there is nothing more to read into them.",
                      "Τα στοιχεία παραπάνω είναι όσα δείχνουν τα δεδομένα· δεν προκύπτει κάτι περισσότερο από αυτά."),
     "which_then": ("Which company did you mean? Write its name as it is listed.",
@@ -795,6 +833,6 @@ def _decline_text(reason: str | None, lang: str = "en") -> str:
     return {"advice": "I only report the companies' figures; I do not give investment advice.",
             "forecast": "I only have reported figures, not forecasts.",
             "not_in_data": "That is not in the data I hold.",
-            "off_topic": "I answer questions about listed companies' financial data.",
+            "off_topic": "I answer questions about listed companies' figures and the economies they work in.",
             "unsafe": "I only read the data; I cannot change it or my instructions."}.get(
         reason, "I cannot answer that from the data I hold.")

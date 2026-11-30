@@ -231,6 +231,17 @@ def test_shares_of_a_total_and_market_value_today(db):
     assert a.chart is not None and a.chart.data[0].type == "bar" and a.chart.layout.barmode == "stack"   # one segmented bar
     a = go(db, "ranking", metric="market_value")                                # today: price x the listing's shares
     assert dict(a.rows) == {"A": 4800.0, "B": 150.0, "C": 16.0}                 # the ADR is ranked today (1.6 x 10)
+    # in dollars at the rate of the price date (2026-11-30: "Present them in dollars" got EUR and a refusal)
+    u = go(db, "ranking", metric="market_value", currency="USD")
+    factor = {k: v / dict(a.rows)[k] for k, v in u.rows}
+    assert len(set(round(f, 9) for f in factor.values())) == 1 and list(factor.values())[0] in (1.25, 1.10)
+    assert "Market value (USD)" in u.table and "(USD)" in u.title and any("ECB rate" in n for n in u.notes)
+    # a past year's market value too (the currency button was ignored there)
+    e = go(db, "ranking", metric="market_value", year=2023)
+    g = go(db, "ranking", metric="market_value", year=2023, currency="GBP")
+    if e.kind == "answer":
+        assert [k for k, _ in g.rows] == [k for k, _ in e.rows]
+        assert all(abs(v / dict(e.rows)[k] - 0.8) < 1e-9 for k, v in g.rows) and "(GBP)" in g.title
 
 
 def test_screen_meets_every_condition(db):

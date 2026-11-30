@@ -36,6 +36,18 @@ def test_a_short_one_word_typo_is_asked_a_long_one_found(r):
     assert r.resolve("Microsfot revenue").companies == ["CIK:2"]               # 9 letters: no other name that close
 
 
+def test_a_greek_function_word_is_never_a_company():
+    """2026-11-30: "Κέρδη ανά μετοχή της Nvidia" also found ANA Holdings ("ανά" = per)."""
+    con = duckdb.connect()
+    con.execute("CREATE TABLE aliases (company_id VARCHAR, alias VARCHAR, kind VARCHAR)")
+    con.executemany("INSERT INTO aliases VALUES (?, ?, ?)", [("CIK:3", "Nvidia", "name"), ("J:1", "ANA", "name"),
+                                                             ("J:1", "ANA Holdings Inc.", "name")])
+    con.execute("CREATE TABLE companies AS SELECT company_id, first(alias) AS name FROM aliases GROUP BY 1")
+    r = Resolver(con)
+    assert r.resolve("Κέρδη ανά μετοχή της Nvidia από το 2020").companies == ["CIK:3"]
+    assert r.resolve("ANA revenue 2024").companies == ["J:1"]          # the English word is still the company
+
+
 def test_a_ratio_abbreviation_is_not_the_rest_of_a_name(r):
     """Routing set, 2026-11-30: "what's Shell's P/E" read "Shell P" as an unknown name and lost Shell."""
     for q in ["what's Nvidia's P/E", "Nvidia P/E vs Microsoft P/B", "EV/EBITDA of Nvidia"]:

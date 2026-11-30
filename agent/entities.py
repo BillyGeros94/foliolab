@@ -56,6 +56,14 @@ telecom insurance real estate property industrial industrials materials mining f
 target block match global international general national new one two three four five ten hellenic
 """.split())
 
+# Greek function words in Latin letters (as latin() writes them): written in Greek, one alone is never a company's name
+# (2026-11-30: "Κέρδη ανά μετοχή της Nvidia" also found ANA Holdings)
+GREEK_FUNCTION = set("""
+ana kai ki tis tou ton tin ti to ta tous i o oi se me gia apo pros os sto sti stin sta stis stous ston kata meta
+choris eos mechri alla oti an na tha pos poso posa poios poia poio poies poioi pou den mi mou sou mas sas einai itan
+enan mia ena ena dyo pio poly ligo kathe olo oles oloi ola etsi omos ostoso kai epi para ypo
+""".split())
+
 RATIO_ABBR = re.compile(r"(?<![A-Za-z])(?:P/E|P/B|P/S|P/FCF|EV/EBITDA|EV/EBIT|EV/Sales)(?![A-Za-z])", re.I)
 
 TICKER_STOP = {"US", "UK", "EU", "EUR", "USD", "GBP", "EPS", "ROE", "CEO", "CFO", "GDP", "FY", "IPO", "ESG", "AI", "IT",
@@ -341,6 +349,7 @@ class Resolver:
                 raw_used.update(norm(tok).split())
         words = norm(question, legal=False).split()
         used = [w in raw_used for w in words]
+        greek_words = {norm(w, legal=False) for w in re.findall(r"[Ͱ-Ͽἀ-῿]+", question)}
         # word positions followed by a comma or semicolon: a list ("HSBC, Barclays and BNP"), not one name
         breaks, n = set(), 0
         for part in re.split(r"[,;]", question)[:-1]:
@@ -359,6 +368,8 @@ class Resolver:
                     for j in range(i, i + size):
                         used[j] = True
                     continue
+                if size == 1 and span_words[0] in GREEK_FUNCTION and span_words[0] in greek_words:
+                    continue                              # "ανά" (per) is not ANA Holdings; "και" not a ticker
                 if size == 1 and span_words[0] in GROUP_WORDS:
                     continue                              # "Nordic", "Baltic": a group; "Nordic Semiconductor" a company
                 if all(w in COMMON for w in span_words):

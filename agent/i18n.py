@@ -28,6 +28,9 @@ LABELS = {   # tile labels (agent/compose.py) and metric names
     "General government gross debt (% of GDP)": "Δημόσιο χρέος (% ΑΕΠ)",
 }
 SCALE = {"tn": "τρισ.", "bn": "δισ.", "m": "εκ.", "k": "χιλ."}
+CURRENCY_WORDS = {"EUR": "ευρώ", "USD": "δολάρια"}   # in running Greek text; other codes stay after the number
+CURRENCY_CODES = ("EUR|USD|GBP|CHF|SEK|DKK|NOK|PLN|JPY|KRW|CNY|HKD|CAD|AUD|TWD|ISK|CZK|HUF|RON|BGN|TRY|ILS|INR|BRL|"
+                  "MXN|SGD|ZAR|NZD")
 
 
 def ui(word: str, lang: str) -> str:
@@ -123,6 +126,22 @@ CELLS = {**SECTORS, **PLACES, "European (ESEF)": "Ευρωπαϊκή (ESEF)", "J
          "Korea (DART)": "Κορέα (DART)", "restated in a later report": "αναθεωρήθηκε σε μεταγενέστερη έκθεση",
          "computed from other lines": "υπολογίστηκε από άλλες γραμμές"}
 PHRASES.update(METRICS_MORE)
+# the macro indicators by the short names readers see (agent.catalog.SHORT_INDICATORS, 2026-11-30)
+PHRASES.update({
+    "GDP growth (%)": "Ανάπτυξη ΑΕΠ (%)", "Inflation (%)": "Πληθωρισμός (%)", "Unemployment (%)": "Ανεργία (%)",
+    "Government debt (% of GDP)": "Δημόσιο χρέος (% ΑΕΠ)",
+    "Central government debt (% of GDP)": "Χρέος κεντρικής κυβέρνησης (% ΑΕΠ)",
+    "Current account (% of GDP)": "Ισοζύγιο τρεχουσών συναλλαγών (% ΑΕΠ)",
+    "Exports (% of GDP)": "Εξαγωγές (% ΑΕΠ)", "Imports (% of GDP)": "Εισαγωγές (% ΑΕΠ)",
+    "Exchange rate (local currency per USD)": "Συναλλαγματική ισοτιμία (τοπικό νόμισμα ανά USD)",
+    "GDP per person, PPP (international $)": "ΑΕΠ κατά κεφαλήν σε ΙΑΔ (διεθνή $)",
+    "GDP per person (USD)": "ΑΕΠ κατά κεφαλήν (USD)", "GDP (USD)": "ΑΕΠ (USD)",
+    "Investment (% of GDP)": "Επενδύσεις (% ΑΕΠ)", "Lending rate (%)": "Επιτόκιο δανεισμού (%)",
+    "Stock market value (% of GDP)": "Χρηματιστηριακή αξία (% ΑΕΠ)",
+    "Non-performing loans (% of loans)": "Μη εξυπηρετούμενα δάνεια (% των δανείων)",
+    "Private credit (% of GDP)": "Πιστώσεις προς τον ιδιωτικό τομέα (% ΑΕΠ)",
+    "Real interest rate (%)": "Πραγματικό επιτόκιο (%)",
+})
 PHRASES.update({k: v for k, v in HEADERS.items() if k not in PHRASES})
 PHRASES.update({k: v for k, v in PLACES.items() if not k.startswith("the ")})
 # metric names inside sentences ("net income / revenue"): the same words in lower case
@@ -361,12 +380,13 @@ def figure(fig, lang: str):
     if lang != "el" or fig is None:
         return fig
     if fig.layout.title and fig.layout.title.text:
-        title = fig.layout.title.text
+        title = fig.layout.title.text.replace("<br>", " ")          # whole, then wrapped again in Greek
         # the peer benchmark's title (2026-11-30: "Eurobank S.A.: equity to assets against banks in Ελλάδα, fiscal 2025")
         m = re.fullmatch(r"(.+?): (.+) against (.+), fiscal (\d{4})", title)
         if m:
             title = f"{m.group(1)}: {m.group(2)} σε σύγκριση με {group(m.group(3))}, χρήση {m.group(4)}"
-        fig.layout.title.text = phrase(title, lang)
+        from agent.charts import wrap_title
+        fig.layout.title.text = wrap_title(phrase(title, lang))
     for ax in [k for k in fig.layout if str(k).startswith(("xaxis", "yaxis"))]:
         a = fig.layout[ax]
         if a.title and a.title.text:
@@ -399,6 +419,13 @@ def digits(text: str, lang: str) -> str:
             return m.group(0)
         return whole.replace(",", ".") + ("," + dec[1:] if dec else "")
     text = re.sub(r"(?<![\d.,])(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?(?![\d])", num, text)
+    # amounts as Greek writes them (2026-11-30: "EUR 4,6 bn" in a Greek note): "4,6 δισ. ευρώ"; other currencies keep
+    # their code after the number
+    def amount(m):
+        cur, n, sc = m.group(1), m.group(2), m.group(3)
+        return f"{n}{' ' + SCALE[sc] if sc else ''} {CURRENCY_WORDS.get(cur, cur)}"
+    text = re.sub(rf"\b({CURRENCY_CODES})\s?([-+−]?\d[\d.]*(?:,\d+)?)(?![\d%])(?:\s?(tn|bn|m|k)\b)?", amount, text)
+    text = re.sub(r"(\d)\s?(tn|bn)\b", lambda m: f"{m.group(1)} {SCALE[m.group(2)]}", text)
     return re.sub(r"(?<!\w)([Σσ]?[Ττ]η)\s+(?=[αεηιουωάέήίόύώΑΕΗΙΟΥΩΆΈΉΊΌΎΏκπτξψΚΠΤΞΨ]|μπ|ντ|γκ|τσ|τζ)",
                   lambda m: m.group(1) + "ν ", text)
 

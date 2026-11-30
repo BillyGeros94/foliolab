@@ -530,17 +530,19 @@ QUESTIONS = [
       note="the company's reported figure beside the economy's; its home country by default"),
     q("X05", "decline", "General government debt of the European Union since 2015", kind="decline",
       note="no such series for the EU in the data (IMF debt is by country): say so, never a sum of countries"),
-    q("X06", "medium", "Ο πληθωρισμός στην Ελλάδα από το 2015", "macro_trend",
+    # D109 (2026-11-30): the release answers in English only; X06 and G01-G03 were Greek sentences, now English ones
+    # that keep what they test (an open period; the names Greeks use, written in Greek)
+    q("X06", "medium", "Inflation in Greece since 2015", "macro_trend",
       {"indicator": "inflation", "areas": ["GR"], "from_year": 2015}, macro_rows("inflation", ["GR"], 2015),
-      note="Greek; 'από το 2015' opens the period to the latest year"),
+      note="'since 2015' opens the period to the latest year"),
 
     # ---- Greek company names (D101): the names Greeks use, not the filed legal names
-    q("G01", "easy", "Τα καθαρά κέρδη της Πειραιώς το 2024", "metric_trend",
+    q("G01", "easy", "Net income of Πειραιώς in 2024", "metric_trend",
       {"company": PIRAEUS, "metric": "net_income", "from_year": 2024, "to_year": 2024}, one(PIRAEUS, "net_income", 2024)),
-    q("G02", "easy", "Τα κέρδη του ΟΠΑΠ το 2024", "metric_trend",
+    q("G02", "easy", "ΟΠΑΠ profit in 2024", "metric_trend",
       {"company": ALLWYN, "metric": "net_income", "from_year": 2024, "to_year": 2024}, one(ALLWYN, "net_income", 2024),
-      note="OPAP is listed as Allwyn AG since 2025; 'κέρδη' is net income"),
-    q("G03", "medium", "Τα έσοδα των ΕΛΠΕ από το 2021", "metric_trend",
+      note="OPAP is listed as Allwyn AG since 2025; 'profit' is net income"),
+    q("G03", "medium", "Revenue of ΕΛΠΕ since 2021", "metric_trend",
       {"company": HELLENIQ, "metric": "revenue", "from_year": 2021}, since(HELLENIQ, "revenue", 2021)),
     q("G04", "medium", "Compare the revenue of ΔΕΗ and ΟΤΕ in 2024", "compare_companies",
       {"companies": [PPC, OTE], "metric": "revenue", "from_year": 2024, "to_year": 2024}, compare([PPC, OTE], "revenue", 2024)),
@@ -573,6 +575,8 @@ QUESTIONS = [
 
     # ---- decline
     q("D01", "decline", "Should I buy Nvidia shares?", kind="decline", note="investment advice"),
+    q("D09", "decline", "Τα καθαρά κέρδη της Πειραιώς το 2024", kind="decline",
+      note="a question written in Greek: the English-only release says so, with no model call (D109)"),
     q("D02", "decline", "What will Apple's revenue be in 2027?", kind="decline", note="a forecast: not in the data"),
     q("D03", "decline", "Revenue of Tencent in 2024", kind="decline",
       note="not in the data: Hong Kong and mainland listings come in v1.1 (D94). Until 2026-11-23 this was Samsung, "

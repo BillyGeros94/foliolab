@@ -45,15 +45,16 @@ CARDS_EL = [   # the same examples in Greek (D84, 2026-11-28): the agent answers
 TEXT = {
     "tagline": ("Companies and economies, analysed at the source.", "Εταιρείες και οικονομίες, απευθείας από την πηγή."),
     "coverage": ("{n} companies · {k} countries · filings to FY{y}", "{n} εταιρείες · {k} χώρες · στοιχεία έως τη χρήση {y}"),
-    "intro": ("Results, ratios, peers and valuations of listed companies in Europe, the US, Japan and Korea, and companies "
-              "worldwide listed in New York, in English or Greek. Every figure comes with its source.",
+    "intro": ("Results, ratios, peer comparisons and valuations for listed companies in Europe, the US, Japan and Korea, "
+              "and for companies from around the world listed in New York, with the economies they work in. Every "
+              "figure comes with its source.",
               "Αποτελέσματα, αριθμοδείκτες, συγκρίσεις με ανταγωνιστές και αποτιμήσεις για εισηγμένες της Ευρώπης, των "
               "ΗΠΑ, της Ιαπωνίας και της Κορέας, αλλά και για εταιρείες απ' όλο τον κόσμο που διαπραγματεύονται στη Νέα "
               "Υόρκη. Ρωτήστε στα ελληνικά ή στα αγγλικά· κάθε νούμερο έχει δίπλα την πηγή του."),
     "examples": ("Examples", "Δοκιμάστε"),
     "foot": ("For information only · not investment advice", "Μόνο για ενημέρωση · δεν αποτελεί επενδυτική συμβουλή"),
     "method": ("Method", "Μεθοδολογία"),
-    "currency_help": ("The currency answers are shown in; each figure is converted at the rate of its own period.",
+    "currency_help": ("Show amounts in this currency. Each figure is converted at the exchange rate of its own period.",
                       "Σε ποιο νόμισμα βλέπετε τα ποσά. Κάθε ποσό μετατρέπεται με την ισοτιμία της περιόδου στην οποία "
                       "αναφέρεται."),
     "new_chat": ("New chat", "Νέα συζήτηση"),
@@ -75,8 +76,9 @@ TEXT = {
 
 
 def lang_ui() -> str:
-    """The interface language the reader chose: 'en' or 'el'."""
-    return "el" if st.session_state.get("ui_lang") == "ΕΛ" else "en"
+    """The interface language the reader chose: 'en' or 'el' ('en' only while Greek is off: agent.agent.GREEK)."""
+    from agent import agent as _ag
+    return "el" if _ag.GREEK and st.session_state.get("ui_lang") == "ΕΛ" else "en"
 
 
 def t(key: str, **kw) -> str:
@@ -299,8 +301,10 @@ def top_bar():
     with st.container(key="topbar"):
         left, lang, method, mid, right = st.columns([3.9, 1.0, 0.95, 1.2, 1.45], vertical_alignment="center")
         left.markdown(f'<div class="brand">{MARK}<b>{BRAND}</b></div>', unsafe_allow_html=True)
-        with lang.container(key="uilang"):
-            st.segmented_control("Language", ["EN", "ΕΛ"], key="ui_lang", default="EN", label_visibility="collapsed")
+        from agent import agent as _ag
+        if _ag.GREEK:                                    # the EN | ΕΛ switch only when Greek is on
+            with lang.container(key="uilang"):
+                st.segmented_control("Language", ["EN", "ΕΛ"], key="ui_lang", default="EN", label_visibility="collapsed")
         with method.container(key="method"):
             with st.popover(t("method"), width="stretch"):
                 methodology()
@@ -420,6 +424,9 @@ def show_answer(a, key: str, reply):
             fig = i18n.figure(fig, lang)                # Greek titles, axes and marks; decimal comma
             fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
                               margin={"t": 56, "b": 16, "l": 16, "r": 24})
+            # the margin grows to fit tick labels and axis titles (2026-11-30: a y-axis title was cut at the left)
+            fig.update_xaxes(automargin=True)
+            fig.update_yaxes(automargin=True)
             st.plotly_chart(fig, width="stretch", theme=None, key=f"chart{key}", config={"displaylogo": False})
     if "Table" in tabs:
         with tabs["Table"]:
@@ -476,14 +483,15 @@ def methodology():
         st.markdown(
             f"**Data.** Annual reports filed with the SEC (US and foreign filers), in the European ESEF format and with "
             f"Korea's and Japan's regulators: {c['companies']:,} companies in {c['countries']} countries, latest filing "
-            f"{c['filed']:%d %b %Y}. Share prices from Yahoo Finance.\n\n"
+            f"{c['filed']:%d %b %Y}. Share prices from Yahoo Finance; economic indicators from the World Bank and the "
+            f"IMF.\n\n"
             "**Numbers.** Every figure is the company's own reported figure; a language model only chooses how to "
             "answer and writes the commentary, which may quote only numbers present in the data.\n\n"
             "**Currencies.** ECB reference rates; for currencies the ECB does not publish, the IMF's rates (and the "
             "Federal Reserve's for the Taiwan dollar). Income and cash flows at the fiscal-year average, balance sheets "
             "at the year-end rate, prices at the day's rate. Reported values are always shown beside.\n\n"
-            "**Limits.** No forecasts, no investment advice; German, Swiss and Irish companies only where they file "
-            "with the SEC.")
+            "**Limits.** No forecasts and no investment advice. German and Swiss companies, most Irish ones, and "
+            "companies from mainland China and Hong Kong appear only where they file with the SEC.")
     st.markdown(f'<div class="note" style="margin-top:.4rem">{t("name", b=BRAND)}</div>', unsafe_allow_html=True)
 
 

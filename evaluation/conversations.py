@@ -54,9 +54,15 @@ DIALOGUES = {
         ("yes", {"kind": "answer", "template": "metric_trend", "params": {"company": NVDA}}),
         ("hows microsfot doing", {"kind": "answer", "template": {"company_snapshot", "metric_trend"}}),
     ],
-    "Greek": [
-        ("Ποια ήταν τα έσοδα της Apple το 2024;", {"kind": "answer", "template": "metric_trend", "params": {"company": APPLE}}),
-        ("Ποιες είναι οι μεγαλύτερες ελληνικές τράπεζες;", {"kind": {"answer", "ask_back"}}),
+    # D109: the release answers in English only; a question in Greek is told so and the conversation goes on
+    "a question in Greek, then in English": [
+        ("Ποια ήταν τα έσοδα της Apple το 2024;", {"kind": "decline"}),
+        ("What was Apple's revenue in 2024?", {"kind": "answer", "template": "metric_trend", "params": {"company": APPLE}}),
+        ("and Microsoft?", {"kind": "answer", "template": {"metric_trend", "compare_companies"}}),
+    ],
+    "Greek names in English questions": [
+        ("Net income of Τράπεζα Πειραιώς in 2024", {"kind": "answer", "template": "metric_trend"}),
+        ("Which are the largest Greek banks?", {"kind": {"answer", "ask_back"}}),
     ],
     "two steps go to SQL": [
         ("which bank has the highest ROE among the 10 largest european banks by assets", {"kind": "sql"}),

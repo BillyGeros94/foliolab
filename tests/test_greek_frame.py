@@ -90,7 +90,7 @@ def test_custom_answer_names_its_number_for_the_reader():
 
 def test_the_agents_own_replies_follow_the_question():
     from agent.agent import SAY, say
-    assert all(el and el != en for en, el in SAY.values())
+    assert all(el and el != en for k, (en, el) in SAY.items() if k != "english_only")   # that one is English by design
     assert say("no_query", "el").startswith("Δεν μπόρεσα") and say("no_query", "en").startswith("I could not")
     assert say("undefined", "el", g="emerging markets") .startswith("Ποιες χώρες εννοείτε")
 
@@ -136,8 +136,9 @@ def test_the_peer_chart_and_its_note_in_greek():
                     "Eurobank S.A.: equity to assets against banks in Greece, fiscal 2025", "Equity to assets",
                     percent=True)
     fig = i18n.figure(fig, "el")
-    assert fig.layout.title.text == ("Eurobank S.A.: ίδια κεφάλαια προς ενεργητικό σε σύγκριση με τράπεζες (Ελλάδα), "
-                                     "χρήση 2025")
+    assert fig.layout.title.text.replace("<br>", " ") == (
+        "Eurobank S.A.: ίδια κεφάλαια προς ενεργητικό σε σύγκριση με τράπεζες (Ελλάδα), χρήση 2025")
+    assert fig.layout.title.text.count("<br>") == 1             # a long title on two lines
     assert fig.layout.annotations[0].text == "διάμεσος"
     assert fig.layout.xaxis.tickformat == ".1%"               # 9.8% to 11.7%: one decimal, never 10%, 10%, 10%
     note = i18n.note("Peers: 5 banks in Greece with an equity to assets for fiscal 2025.", "el")

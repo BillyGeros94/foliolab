@@ -9,6 +9,7 @@ Colour only where it tells series apart: one series is drawn in ink ("single"), 
 """
 
 import math
+import re
 
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -51,16 +52,68 @@ def scale(values) -> tuple[float, str]:
     return 1.0, ""
 
 
+TITLE_LINE = 64             # characters on one title line before it breaks (a plotly title never wraps by itself)
+PANEL_TITLE = 22            # a side title of one of two stacked panels: the panel is short
+
+
+def wrap_title(title: str, width: int = TITLE_LINE) -> str:
+    """A long title on two lines, broken at the most natural place near the middle: after ':' or '·', before
+    ' with ', ' by ', ' against ', else at a comma or a space (2026-11-30 sweep: titles of 124-136 characters ran off
+    the chart on a phone)."""
+    title = (title or "").replace("<br>", " ")
+    if len(title) <= width:
+        return title
+    mid = len(title) / 2
+    cands = []
+    for rx, keep_left in ((r": ", True), (r" · ", True), (r" (?=with |by |against |where )", False), (r", ", True),
+                          (r" ", False)):
+        for m in re.finditer(rx, title):
+            # never inside an amount: "EUR | 100.0", "100.0 | m", "10.0 | %" (2026-11-30: "below EUR 100.0<br>m")
+            if re.search(r"(\d|\b[A-Z]{3})$", title[:m.start()]) and re.match(r"[\d(]|(m|bn|tn|k|x|pp)\b", title[m.end():]):
+                continue
+            if re.search(r"\d$", title[:m.start()]) and re.match(r"(m|bn|tn|k|x|pp|%)\b", title[m.end():]):
+                continue
+            cut = m.end() if keep_left else m.start()
+            cands.append((abs(cut - mid) + (0 if rx != r" " else 8), m.start(), m.end()))
+    if not cands:
+        return title
+    _, s, e = min(cands)
+    left = title[:s].rstrip() + (title[s:e].strip() if title[s:e].strip() in (":", ",") else "")   # "·" goes: the line breaks there
+    right = title[e:].lstrip()
+    # a part still too long is broken again (a title of 130+ characters: three lines)
+    return "<br>".join(wrap_title(x, width) if len(x) > width * 1.25 else x for x in (left, right))
+
+
+def axis_title(name: str, scale_word: str) -> str:
+    """An axis title with its scale inside the brackets: "Profit before tax (GBP)" + "bn" -> "Profit before tax
+    (GBP bn)", "Operating cash flow" + "m" -> "Operating cash flow (m)" (2026-11-30: "... (GBP) bn", "... flow m")."""
+    if not scale_word:
+        return name
+    if name.endswith(")") and "(" in name:
+        return f"{name[:-1]} {scale_word})"
+    return f"{name} ({scale_word})"
+
+
 def _layout(fig: go.Figure, title: str, mode: str, legend: bool, height: int = 420) -> go.Figure:
     t = THEMES[mode]
+    title = wrap_title(title)
+    lines = title.count("<br>")                # a long title takes more room above the plot
+    # a legend of long names wraps to several rows and grew up over the title (2026-11-30): then it goes below the
+    # plot, with room made for its rows
+    names = [tr.name for tr in fig.data if tr.name and tr.showlegend is not False]
+    rows = math.ceil(sum(len(n) + 5 for n in names) / 70) if legend and names else 0
+    below = legend and rows > 1
+    leg = ({"orientation": "h", "x": 0, "xref": "container", "y": 0, "yref": "container", "yanchor": "bottom"}
+           if below else {"orientation": "h", "x": 0, "y": 1.0, "yanchor": "bottom"})
     fig.update_layout(
         title={"text": title, "x": 0, "xref": "container", "xanchor": "left", "pad": {"l": 12},
                "font": {"size": 16, "color": t["ink"]}},
         font={"family": FONT, "color": t["ink2"], "size": 13},
-        paper_bgcolor=t["surface"], plot_bgcolor=t["surface"], height=height,
-        margin={"l": 12, "r": 24, "t": 72 if legend else 52, "b": 8},
+        paper_bgcolor=t["surface"], plot_bgcolor=t["surface"], height=height + 22 * lines + (22 * rows if below else 0),
+        margin={"l": 12, "r": 24, "t": (72 if legend and not below else 52) + 22 * lines,
+                "b": 8 + (22 * rows + 36 if below else 0)},
         showlegend=legend,
-        legend={"orientation": "h", "x": 0, "y": 1.0, "yanchor": "bottom", "font": {"color": t["ink2"]}, "title": None},
+        legend={**leg, "font": {"color": t["ink2"]}, "title": None},
         hoverlabel={"bgcolor": t["surface"], "bordercolor": t["axis"], "font": {"family": FONT, "color": t["ink"]}},
         barcornerradius=4, bargap=0.4, bargroupgap=0.12)
     axis = {"gridcolor": t["grid"], "gridwidth": 1, "linecolor": t["axis"], "zerolinecolor": t["axis"],
@@ -79,14 +132,34 @@ def _colours(names: list[str], mode: str) -> dict:
     return {n: s[i] for i, n in enumerate(names)}
 
 
-def _ticks(percent: bool, div: float, values=None):
-    """Tick labels; percentages get decimals when the values lie close together (2026-11-30: Greek banks' equity to
-    assets, 9.8% to 11.7%, read 10%, 10%, 10%, 10%, 11%, ...)."""
+def _ticks(percent: bool, div: float, values=None, pad: bool = False, fixed: bool = False):
+    """Tick labels with as many decimals as the values' spread needs, so two neighbouring ticks never read the same
+    (2026-11-30 sweep: "10%, 10%, 10%, 11%", "79%, 79%, 80%", "22.8, 22.9, 22.9"). pad=True (lines and dots, never
+    bars, whose length must start at zero): an almost flat set of values gets a range of ±5% around it, else plotly
+    zooms in until eight ticks all read "5.3"."""
+    vals = [v if percent else v / div for v in (values or []) if v is not None and math.isfinite(v)]
+    out: dict = {}
+    if not pad and vals:                 # bars: the axis runs from zero, so the spread counts zero (one bar of -0.9%)
+        vals = vals + [0.0]
+    span = max(vals) - min(vals) if len(vals) > 1 else None
+    if pad and vals:
+        mid, big = (max(vals) + min(vals)) / 2, max(abs(v) for v in vals)
+        if span is None or span < 0.01 * big:
+            half = max(big * 0.05, (span or 0), 1e-9)
+            out["range"] = [mid - half, mid + half]
+            span = 2 * half
+    if span is None or span == 0:
+        span = 1.0
+    # about six ticks over the spread: as many decimals as one step needs (0.07% to 0.09% needs three)
+    step = (span * (100 if percent else 1)) / 6
+    need = max(0, min(4, math.ceil(-math.log10(step)))) if step > 0 else 1
     if percent:
-        vals = [v for v in (values or []) if v is not None]
-        span = max(vals) - min(vals) if len(vals) > 1 else 1
-        return {"tickformat": ".0%" if span >= 0.06 else ".1%" if span >= 0.006 else ".2%"}
-    return {"tickformat": ",.1f"} if div != 1 else {"tickformat": ",~g"}
+        out["tickformat"] = f".{need}%"
+    elif div != 1 or fixed:                  # scaled amounts, or a published indicator: at least one decimal
+        out["tickformat"] = f",.{max(1, need)}f"
+    else:                                    # one number of decimals on the whole axis (was "2.5, 2, 1.5, 1")
+        out["tickformat"] = f",.{need}f"
+    return out
 
 
 def line(series: dict, title: str, y_title: str, percent: bool = False, mode: str = "light",
@@ -107,7 +180,7 @@ def line(series: dict, title: str, y_title: str, percent: bool = False, mode: st
             marker={"size": 8, "color": colours[name], "line": {"width": 2, "color": THEMES[mode]["surface"]}},
             hovertemplate=f"<b>{name}</b><br>%{{x}}: %{{y:{'.1%' if percent else ',.2f'}}}{' ' + suffix if suffix else ''}<extra></extra>"))
     _layout(fig, title, mode, legend=len(series) > 1)
-    fig.update_yaxes(title_text=f"{y_title} {suffix}".strip(), **_ticks(percent, div))
+    fig.update_yaxes(title_text=axis_title(y_title, suffix), **_ticks(percent, div, vals, pad=True))
     fig.update_xaxes(title_text=x_title, type="date" if dates else "category")
     fig.update_layout(hovermode="x unified" if len(series) > 1 else "closest")
     t = THEMES[mode]
@@ -142,7 +215,7 @@ def slope(series: dict, title: str, y_title: str, percent: bool = False, mode: s
             marker={"size": 9, "color": colours[name], "line": {"width": 2, "color": THEMES[mode]["surface"]}},
             hovertemplate=f"<b>{name}</b><br>%{{x}}: %{{y:{'.1%' if percent else ',.2f'}}}{' ' + suffix if suffix else ''}<extra></extra>"))
     _layout(fig, title, mode, legend=len(series) > 1)
-    fig.update_yaxes(title_text=f"{y_title} {suffix}".strip(), **_ticks(percent, div))
+    fig.update_yaxes(title_text=axis_title(y_title, suffix), **_ticks(percent, div, vals, pad=True))
     fig.update_xaxes(type="category", showgrid=False)
     fig.update_layout(margin={"l": 64, "r": 64})
     return fig
@@ -200,10 +273,11 @@ def trend_marks(points: list[tuple[str, float]], fmt=None, words: tuple = PROFIT
 
 
 def bars(items: list[tuple[str, float]], title: str, x_title: str, percent: bool = False, mode: str = "light",
-         horizontal: bool = True, colour_by: list[str] | None = None) -> go.Figure:
+         horizontal: bool = True, colour_by: list[str] | None = None, multiple: bool = False) -> go.Figure:
     """items: [(label, value)] in display order (a ranking: first = top). One colour unless colour_by names
-    each bar's series (then a legend)."""
-    div, suffix = (1.0, "") if percent else scale([v for _, v in items])
+    each bar's series (then a legend). multiple=True: values are multiples (P/E, liabilities to equity), labelled
+    "43.7x"; whole numbers (a count of companies) are labelled without decimals."""
+    div, suffix = (1.0, "") if percent or multiple else scale([v for _, v in items])
     labels = [k for k, _ in items]
     vals = [None if v is None else v / div for _, v in items]
     t = THEMES[mode]
@@ -218,11 +292,25 @@ def bars(items: list[tuple[str, float]], title: str, x_title: str, percent: bool
         fig.add_trace(_bar(labels, vals, t["single"], "", horizontal, fmt, suffix))
     height = max(200, 30 * len(items) + 110) if horizontal else 420
     _layout(fig, title, mode, legend=bool(colour_by) and len(set(colour_by)) > 1, height=height)
+    whole = not percent and not multiple and div == 1 and all(v is None or float(v).is_integer() for _, v in items)
     if len(items) <= MAX_LABELLED:
-        fig.update_traces(texttemplate=f"%{{{'x' if horizontal else 'y'}:{'.1%' if percent else ',.1f'}}}",
+        lab = ".1%" if percent else ",.0f" if whole else ",.1f"
+        fig.update_traces(texttemplate=f"%{{{'x' if horizontal else 'y'}:{lab}}}" + ("x" if multiple else ""),
                           textposition="outside", textfont={"color": t["ink2"], "size": 12})
         fig.update_layout(margin={"r": 64})
-    vax = {"title_text": f"{x_title} {suffix}".strip(), **_ticks(percent, div)}
+    vax = {"title_text": axis_title(x_title, suffix), **_ticks(percent, div, [v for _, v in items])}
+    if len(items) <= MAX_LABELLED:
+        # room for the labels beyond each bar's end, on the negative side too: a label of a negative bar sat on the
+        # company's name (2026-11-30)
+        vs = [v for v in vals if v is not None]
+        if vs:
+            lo, hi = min(min(vs), 0.0), max(max(vs), 0.0)
+            pad = 0.2 * ((hi - lo) or abs(hi) or 1.0)
+            vax["range"] = [lo - (pad if lo < 0 else 0), hi + (pad if hi > 0 else 0)]
+    if multiple:
+        vax["ticksuffix"] = "x"
+    if whole:
+        vax["tickformat"] = ",d"
     if horizontal:
         fig.update_xaxes(**vax)
         fig.update_yaxes(autorange="reversed", type="category", showgrid=False)
@@ -251,7 +339,8 @@ def grouped_bars(groups: list[str], series: dict, title: str, y_title: str, perc
                              marker={"color": cols[name], "line": {"width": 0}},
                              hovertemplate=f"<b>{name}</b><br>%{{x}}: %{{y:{fmt}}}{' ' + suffix if suffix else ''}<extra></extra>"))
     _layout(fig, title, mode, legend=len(series) > 1)
-    fig.update_yaxes(title_text=f"{y_title} {suffix}".strip(), **_ticks(percent, div))
+    fig.update_yaxes(title_text=axis_title(y_title, suffix),
+                     **_ticks(percent, div, [v for vs in series.values() for v in vs]))
     fig.update_xaxes(type="category", showgrid=False)
     return fig
 
@@ -272,13 +361,13 @@ def bars_and_line(x: list, bar_values: list, bar_name: str, line_values: list, l
                              hovertemplate=f"<b>{line_name}</b><br>%{{x}}: %{{y:.1%}}<extra></extra>"), row=2, col=1)
     _layout(fig, title, mode, legend=False, height=520)       # each panel's axis title names it
     fig.update_xaxes(type="category", showgrid=False)
-    fig.update_yaxes(title_text=f"{bar_name} {suffix}".strip(), tickformat=",.1f", row=1, col=1)
-    fig.update_yaxes(title_text=line_name, tickformat=".0%", row=2, col=1)
+    fig.update_yaxes(title_text=axis_title(bar_name, suffix), **_ticks(False, div, bar_values), row=1, col=1)
+    fig.update_yaxes(title_text=line_name, **_ticks(True, 1.0, line_values, pad=True), row=2, col=1)
     return fig
 
 
 def two_panels(x: list, top: list, top_name: str, bottom: list, bottom_name: str, title: str, top_percent: bool = False,
-               top_bars: bool = True, bottom_suffix: str = "", mode: str = "light") -> go.Figure:
+               top_bars: bool = True, bottom_suffix: str = "", mode: str = "light", bottom_amount: bool = False) -> go.Figure:
     """A company's figure above and an economy's indicator below, sharing the years (D92: two small charts, never two
     y-axes). The top is an amount (bars, scaled to k/m/bn) or a ratio (a line, as a percentage); the bottom is the
     indicator as its source publishes it (5.2 = 5.2%: the suffix only labels it)."""
@@ -294,14 +383,23 @@ def two_panels(x: list, top: list, top_name: str, bottom: list, bottom_name: str
         fig.add_trace(go.Scatter(x=x, y=ys, name=top_name, mode="lines+markers", line={"width": 2, "color": t["single"]},
                                  marker={"size": 8, "color": t["single"], "line": {"width": 2, "color": t["surface"]}},
                                  hovertemplate=f"<b>{top_name}</b><br>%{{x}}: %{{y:{fmt}}}<extra></extra>"), row=1, col=1)
-    fig.add_trace(go.Scatter(x=x, y=bottom, name=bottom_name, mode="lines+markers", line={"width": 2, "color": t["ink"]},
+    # an amount (GDP in USD) scaled like the top: was "30,000,000,000,000.0" (2026-11-30)
+    bdiv, bsuf = scale(bottom) if bottom_amount else (1.0, "")
+    fig.add_trace(go.Scatter(x=x, y=[None if v is None else v / bdiv for v in bottom], name=bottom_name,
+                             mode="lines+markers", line={"width": 2, "color": t["ink"]},
                              marker={"size": 8, "color": t["ink"], "line": {"width": 2, "color": t["surface"]}},
-                             hovertemplate=f"<b>{bottom_name}</b><br>%{{x}}: %{{y:,.2f}}{bottom_suffix}<extra></extra>"),
+                             hovertemplate=f"<b>{bottom_name}</b><br>%{{x}}: %{{y:,.2f}}{' ' + bsuf if bsuf else ''}"
+                                           f"{bottom_suffix}<extra></extra>"),
                   row=2, col=1)
     _layout(fig, title, mode, legend=False, height=540)         # each panel's axis title names it
     fig.update_xaxes(type="category", showgrid=False)
-    fig.update_yaxes(title_text=f"{top_name} {suffix}".strip(), tickformat=".0%" if top_percent else ",.1f", row=1, col=1)
-    fig.update_yaxes(title_text=bottom_name, tickformat=",.1f", row=2, col=1)
+    # each panel's side title on two lines when long: a panel is short, a long title ran into the chart's (2026-11-30)
+    fig.update_yaxes(title_text=wrap_title(axis_title(top_name, suffix), PANEL_TITLE),
+                     **_ticks(top_percent, 1.0 if top_percent else div, top, pad=not top_bars), row=1, col=1)
+    # the indicator as published (5.2 = 5.2%): numbers with the decimals its spread needs, "%" after them
+    fig.update_yaxes(title_text=wrap_title(axis_title(bottom_name, bsuf), PANEL_TITLE),
+                     ticksuffix="%" if bottom_suffix.strip() == "%" else "",
+                     **_ticks(False, bdiv, bottom, pad=True, fixed=True), row=2, col=1)
     return fig
 
 
@@ -351,7 +449,7 @@ def strip(points: list[tuple[str, float]], highlight: str, median: float, title:
                   annotation_position="top", annotation_font={"color": t["ink2"], "size": 12})
     _layout(fig, title, mode, legend=False, height=240)
     fig.update_yaxes(visible=False, range=[-1, 1.2])
-    fig.update_xaxes(title_text=f"{x_title} {suffix}".strip(), **_ticks(percent, div, [v for _, v in points]))
+    fig.update_xaxes(title_text=axis_title(x_title, suffix), **_ticks(percent, div, [v for _, v in points], pad=True))
     return fig
 
 
@@ -373,9 +471,11 @@ def scatter(points: list[tuple[str, float, float]], title: str, x_title: str, y_
         hovertemplate=f"<b>%{{text}}</b><br>{x_title}: %{{x:{fx}}}{' ' + xs_suffix if xs_suffix else ''}"
                       f"<br>{y_title}: %{{y:{fy}}}{' ' + ys_suffix if ys_suffix else ''}<extra></extra>"))
     _layout(fig, title, mode, legend=False, height=480)
-    fig.update_xaxes(title_text=f"{x_title} {xs_suffix}".strip(), type="log" if log_x else "linear",
-                     **({"dtick": 1, "tickformat": ",~g"} if log_x else _ticks(x_percent, xdiv)))
-    fig.update_yaxes(title_text=f"{y_title} {ys_suffix}".strip(), **_ticks(y_percent, ydiv))
+    fig.update_xaxes(title_text=axis_title(x_title, xs_suffix), type="log" if log_x else "linear",
+                     **({"dtick": 1, "tickformat": ",~g"} if log_x else _ticks(x_percent, xdiv, xs, pad=True)))
+    # a range cut to leave outliers out (the template's choice): the ticks' decimals follow the range drawn
+    shown_y = list(y_range) if y_range else [p[2] for p in points]
+    fig.update_yaxes(title_text=axis_title(y_title, ys_suffix), **_ticks(y_percent, ydiv, shown_y, pad=not y_range))
     if y_range:
         fig.update_yaxes(range=[y_range[0] / ydiv, y_range[1] / ydiv])
     return fig

@@ -248,9 +248,9 @@ class Values:
                    currencies=one("SELECT DISTINCT currency FROM fx_rates") | {"EUR"},
                    years=con.execute("SELECT min(fiscal_year), max(fiscal_year) FROM figures").fetchone(),
                    companies=one("SELECT company_id FROM companies WHERE company_id = canonical_id"),
-                   indicators={r[0]: (r[1], r[2]) for r in con.execute(
+                   indicators={r[0]: (SHORT_INDICATORS.get(r[0], r[1]), r[2]) for r in con.execute(
                        "SELECT indicator, name, unit FROM macro_indicators").fetchall()} if macro else {},
-                   areas=dict(con.execute("SELECT area, name FROM macro_areas").fetchall()) if macro else {},
+                   areas={a: " ".join(str(n).split()) for a, n in con.execute("SELECT area, name FROM macro_areas").fetchall()} if macro else {},
                    macro_years=con.execute("SELECT min(year), max(year) FROM macro").fetchone() if macro else (None, None))
 
     def unit(self, measure: str) -> str:
@@ -371,8 +371,36 @@ def _conditions(v, vals: Values, bad):
             t = x * SCALES[unit]
         else:
             return bad(f"{m}: per-share figures and share counts are not screened")
-        out.append({"measure": m, "op": op, "value": x, "unit": unit, "threshold": t})
+        c2 = {"measure": m, "op": op, "value": x, "unit": unit, "threshold": t}
+        if c2 not in out:                 # the same condition twice is one (2026-11-30 sweep: "above 1 bn and above 1 bn")
+            out.append(c2)
     return out
+
+
+# The names a reader sees for the macro indicators (titles, headers, sentences); the source's full name and code stay in
+# the database and in each answer's source note (2026-11-30 sweep: "Official exchange rate (local currency per US$
+# period average)" made a chart title of 150 characters).
+SHORT_INDICATORS = {
+    "central_government_debt_pct_gdp": "Central government debt (% of GDP)",
+    "current_account_pct_gdp": "Current account (% of GDP)",
+    "exports_pct_gdp": "Exports (% of GDP)",
+    "fx_per_usd": "Exchange rate (local currency per USD)",
+    "gdp_growth": "GDP growth (%)",
+    "gdp_per_capita_ppp": "GDP per person, PPP (international $)",
+    "gdp_per_capita_usd": "GDP per person (USD)",
+    "gdp_usd": "GDP (USD)",
+    "government_debt_pct_gdp": "Government debt (% of GDP)",
+    "imports_pct_gdp": "Imports (% of GDP)",
+    "inflation": "Inflation (%)",
+    "investment_pct_gdp": "Investment (% of GDP)",
+    "lending_rate": "Lending rate (%)",
+    "market_cap_pct_gdp": "Stock market value (% of GDP)",
+    "npl_ratio": "Non-performing loans (% of loans)",
+    "population": "Population",
+    "private_credit_pct_gdp": "Private credit (% of GDP)",
+    "real_interest_rate": "Real interest rate (%)",
+    "unemployment": "Unemployment (%)",
+}
 
 
 def validate(template: str, params: dict, vals: Values) -> dict:

@@ -116,6 +116,38 @@ def test_yes_to_do_you_mean_answers_and_no_asks_which(con):
     assert r.kind == "answer" and r.question == "Alpha revenue 2023"
 
 
+def test_english_only_release_says_so_to_a_greek_question(con, monkeypatch):
+    """Owner, 2026-11-30: the release is English only; a question in Greek is told so, with no model call, and the
+    conversation goes on; an English question naming a Greek company is answered in English."""
+    from agent import agent as ag_mod
+    monkeypatch.setattr(ag_mod, "GREEK", False)
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2023, to_year=2023),
+                   route("metric_trend", company="A", metric="revenue", from_year=2022, to_year=2022)])
+    ag = Agent(con, llm, write=False)
+    r1 = ag.follow("Alpha revenue 2023")
+    r2 = ag.follow("Ποια ήταν τα έσοδα της Alpha το 2023;", r1)
+    assert r2.kind == "decline" and r2.text.startswith("Folio answers in English") and llm.usage.calls == 1
+    r3 = ag.follow("and in 2022?", r2)                                # the conversation goes on from the answer
+    assert r3.kind == "answer" and r3.template == "metric_trend"
+    assert ag_mod.language("revenue of ΟΠΑΠ") == "en" and not ag_mod.written_in_greek("revenue of ΟΠΑΠ")
+    for english in ["Net income of Τράπεζα Πειραιώς in 2024", "Compare the revenue of ΔΕΗ and ΟΤΕ in 2024",
+                    "Ελληνικά Πετρέλαια revenue", "Τράπεζα Κύπρου ROE"]:
+        assert not ag_mod.written_in_greek(english), english
+    for greek in ["Τα καθαρά κέρδη της Πειραιώς το 2024", "Τι σημαίνει αυτό;", "Ποια ήταν τα έσοδα της Apple το 2024;",
+                  "και το 2023;", "ναι"]:
+        assert ag_mod.written_in_greek(greek) or greek == "ναι", greek
+
+
+def test_a_question_back_is_always_in_the_readers_language(con):
+    """2026-11-30: "Transform them to dollars" was asked back in Greek."""
+    ask = {"action": "ask_back", "template": None, "params": {}, "decline_reason": None,
+           "ask": "Παρακαλώ διευκρινίστε ποια δεδομένα θέλετε να μετατραπούν σε δολάρια."}
+    r = Agent(con, FakeLLM([ask]), write=False).ask("Transform them to dollars")
+    assert r.kind == "ask_back" and r.text == "Could you say which company and which figure you mean?"
+    ok = dict(ask, ask="Which figures should I convert to dollars?")
+    assert Agent(con, FakeLLM([ok]), write=False).ask("Transform them to dollars").text == ok["ask"]
+
+
 def test_a_dropped_connection_is_retried_then_said_never_a_crash(con):
     """2026-11-30: a connection reset from Groq crashed the routing run; in the app it would have been an error page."""
     import requests
@@ -359,13 +391,15 @@ def test_claims_are_checked_and_greek_advice_is_caught():
     assert numbers_ok("τα έσοδα μειώθηκαν 25,7 %", ["-25.7%"])                    # a fall in Greek words
 
 
-def test_greek_falls_back_to_the_smaller_writer_when_the_larger_is_out_of_quota(con):
+def test_greek_is_never_written_by_the_smaller_model(con):
+    """Owner, 2026-11-30: when the larger writer is out of quota, our own Greek sentences, not the smaller model's
+    Greek ("στο 6ο της ρυθμό")."""
     from agent.llm import Busy
     llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2023, to_year=2023),
-                   Busy("tokens per day"), "Τα έσοδα της Alpha το 2023 ήταν EUR 320.0."])
+                   Busy("tokens per day"), "Τα έσοδα της Alpha ήταν ρυθμό EUR 320.0."])
     r = Agent(con, llm).ask("Ποια ήταν τα έσοδα της Alpha το 2023;")
-    assert [m for m, _, _ in llm.sent][1:] == ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
-    assert r.text == "Τα έσοδα της Alpha το 2023 ήταν EUR 320.0."
+    assert [m for m, _, _ in llm.sent][1:] == ["openai/gpt-oss-120b"]          # the smaller model is never asked
+    assert r.kind == "answer" and "ρυθμό" not in r.text and "Έσοδα" in r.text
 
 
 def test_the_readers_display_currency_applies_unless_another_is_asked(con):

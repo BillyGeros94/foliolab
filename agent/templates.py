@@ -14,6 +14,7 @@ Conventions (docs/agent_design.md):
 - nothing is filled in: a missing figure is a note ("Airbus reports no operating income"), never a guess.
 """
 
+import re
 from dataclasses import dataclass, field
 
 import duckdb
@@ -86,6 +87,33 @@ def run(con: duckdb.DuckDBPyConnection, vals: Values, template: str, params: dic
                            f"data from " + ", ".join(names.get(m, m) for m in missing) + ".")
     # a missing number is None, never NaN (a P/E in a loss year, a figure without a rate): one rule for every template
     a.rows = [(k, None if v is None or (isinstance(v, float) and v != v) else v) for k, v in a.rows]
+    return tidy(a)
+
+
+def _empty(v) -> bool:
+    return v is None or (isinstance(v, float) and v != v) or (isinstance(v, str) and v.strip() in ("", "-"))
+
+
+def tidy(a: Answer) -> Answer:
+    """What every answer shows, cleaned once (2026-11-30 sweep): no negative zero ("-0.0%"); a Notes column with
+    nothing in it is left out (four templates showed an empty one); text without doubled spaces."""
+    if not a.table.empty:
+        t = a.table.copy()
+        for c in t.columns:
+            if t[c].map(lambda v: isinstance(v, str)).any():
+                t[c] = t[c].map(lambda v: nozero(v) if isinstance(v, str) else v)
+        if "Notes" in t and len(t) and t["Notes"].map(_empty).all():
+            t = t.drop(columns=["Notes"])
+        # any other column with no value at all (a bank's P/S, a company without dividends, an indicator the source
+        # has not published for those years): left out, and said, so the reader knows it was asked and is missing
+        if len(t) > 1:
+            for c in list(t.columns[1:]):
+                if c != TREND and t[c].map(_empty).all():
+                    t = t.drop(columns=[c])
+                    a.notes.append(f"{c}: no figures in the data for these years.")
+        a.table = t
+    a.text = re.sub(r" {2,}", " ", nozero(a.text or ""))
+    a.notes = list(dict.fromkeys(re.sub(r" {2,}", " ", nozero(n)) for n in a.notes))
     return a
 
 
@@ -151,16 +179,25 @@ def comparable(con, measures, year, where) -> tuple[str, list[str]]:
     return " AND ".join(c for _, c in conds), notes
 
 
-def money(v, cur: str, unit: str = "currency") -> str:
+_NEG_ZERO = re.compile(r"(?<![\d.])[-−](0(?:\.0+)?)(?![\d.])")
+
+
+def nozero(s: str) -> str:
+    """A value that rounds to zero is written without a sign: "-0.0%" -> "0.0%" (2026-11-30 sweep)."""
+    return _NEG_ZERO.sub(r"\1", s)
+
+
+def money(v, cur: str | None, unit: str = "currency") -> str:
     if v is None or pd.isna(v):
         return "-"
     if unit == "shares":
         div, s = charts.scale([v])
-        return f"{v / div:,.2f} {s} shares".replace("  ", " ")
+        return nozero(f"{v / div:,.2f} {s} shares".replace("  ", " "))
+    cur = cur or ""                         # never the word "None" (2026-11-30 sweep: "None 589.3 bn")
     if unit == "currency_per_share":
-        return f"{cur} {v:,.2f}"
+        return nozero(f"{cur} {v:,.2f}".strip())
     div, s = charts.scale([v])
-    return f"{cur} {v / div:,.1f} {s}".strip()
+    return nozero(f"{cur} {v / div:,.1f} {s}".strip())
 
 
 def measure_text(v, vals: Values, m: str) -> str:
@@ -168,16 +205,16 @@ def measure_text(v, vals: Values, m: str) -> str:
         return "-"
     u = vals.unit(m)
     if u == "percent":
-        return f"{v:.1%}"
+        return nozero(f"{v:.1%}")
     if u == "multiple":
-        return f"{v:.2f}x" if m in RATIOS else f"{v:.1f}"
+        return nozero(f"{v:.2f}x" if m in RATIOS else f"{v:.1f}")
     return money(v, "EUR", u)
 
 
 def ratio_text(v, ratio: str) -> str:
     if v is None or pd.isna(v):
         return "-"
-    return f"{v:.1%}" if RATIOS[ratio].percent else f"{v:.2f}x"
+    return nozero(f"{v:.1%}" if RATIOS[ratio].percent else f"{v:.2f}x")
 
 
 def sources(con, pairs) -> pd.DataFrame:
@@ -491,15 +528,28 @@ def ranking(con, vals, p, mode):
     if year is None:
         return no_data("ranking", p, lab, f"No {group} have a {lab.lower()} in the data.")
     ok, left_out = comparable(con, [m], year, where)
-    sql = f"""SELECT y.company_id, c.name, c.sector, c.industry, y.{col} AS v FROM company_years y {GROUP_JOIN}
+    sql = f"""SELECT y.company_id, c.name, c.sector, c.industry, y.{col} AS v, y.price_date AS d FROM company_years y {GROUP_JOIN}
               WHERE y.fiscal_year = {year} AND y.{col} IS NOT NULL AND {ok} AND {where}
               ORDER BY v {'DESC' if order == 'desc' else 'ASC'}, y.company_id LIMIT {n}"""
     df = con.execute(sql).df()
-    title = f"The {len(df)} {group} with the {word} {lab.lower()}, fiscal {year}"
+    # a market value in another currency, at the ECB rate of each company's price date (2026-11-30: the currency
+    # button was ignored for a ranking by a past year's market value); the order is the same in any currency
+    cur = (p.get("currency") or "EUR") if m == "market_value" else "EUR"
+    conv_note = []
+    if cur != "EUR" and not df.empty:
+        rates = [con.execute(f"""SELECT per_eur FROM fx_rates WHERE currency = {q(cur)} AND date <= DATE '{d:%Y-%m-%d}'
+                                 ORDER BY date DESC LIMIT 1""").fetchone() if pd.notna(d) else None for d in df.d]
+        if all(r is not None for r in rates):
+            df["v"] = [v * r[0] for v, r in zip(df.v, rates)]
+            conv_note = [f"Converted from EUR at the ECB rate of each company's price date ({cur} per EUR)."]
+        else:
+            conv_note, cur = [f"No exchange rate for {cur} at every price date: shown in EUR."], "EUR"
+    shown = (lambda v: money(v, cur)) if m == "market_value" else (lambda v: measure_text(v, vals, m))
+    title = f"The {len(df)} {group} with the {word} {lab.lower()}{f' ({cur})' if m == 'market_value' else ''}, fiscal {year}"
     if df.empty:
         return no_data("ranking", p, title, f"No {group} have a {lab.lower()} for fiscal {year}.", sql)
-    notes = (newest_note(con, col, where, year) if not p["year"] else []) + [measure_note(vals, m)] + left_out
-    table = pd.DataFrame({"Rank": range(1, len(df) + 1), "Company": df.name, lab: [measure_text(v, vals, m) for v in df.v]})
+    notes = (newest_note(con, col, where, year) if not p["year"] else []) + [measure_note(vals, m)] + left_out + conv_note
+    table = pd.DataFrame({"Rank": range(1, len(df) + 1), "Company": df.name, lab: [shown(v) for v in df.v]})
     if not p.get("sector"):                         # across sectors, the reader sees which kind of company leads
         table["Sector"] = df.sector.fillna("-").tolist()
     if m in ("net_margin", "operating_margin") and order == "desc":
@@ -507,16 +557,19 @@ def ranking(con, vals, p, mode):
         if gains >= max(2, len(df) // 3):
             notes.append(f"{gains} of the {len(df)} are property or investment companies, whose profit includes "
                          "revaluation and investment gains.")
-    chart = charts.bars(list(zip(df.name, df.v)), title, lab, percent=vals.unit(m) == "percent", mode=mode)
+    chart = charts.bars(list(zip(df.name, df.v)), title, lab, percent=vals.unit(m) == "percent",
+                        multiple=vals.unit(m) == "multiple" and m in RATIOS, mode=mode)
     text = (f"The {word} {lab.lower()} among {group} in fiscal {year}: "
-            + ", ".join(f"{r.name} ({measure_text(r.v, vals, m)})" for r in df.head(3).itertuples()) + (" and others" if len(df) > 3 else "") + ".")
+            + ", ".join(f"{r.name} ({shown(r.v)})" for r in df.head(3).itertuples()) + (" and others" if len(df) > 3 else "") + ".")
     return Answer("ranking", p | {"n": n, "order": order, "year": year}, title, table=table,
                   rows=list(zip(df.company_id, df.v)), chart=chart, sources=year_sources(con, df.company_id, [year]),
                   notes=notes, sql=[sql], text=text)
 
 
 def _ranking_today(con, vals, p, n, order, where, group, word, mode):
-    """Market value today: the latest price x the listing's own share count (ADRs and share classes included)."""
+    """Market value today: the latest price x the listing's own share count (ADRs and share classes included); in
+    another currency at the ECB rate of the price date (2026-11-30: "Present them in dollars" got EUR and a refusal)."""
+    cur = p.get("currency") or "EUR"
     sql = f"""SELECT c.company_id, c.name, c.market_value AS v, c.market_value_date AS d FROM companies c
               JOIN countries k ON k.country = c.country
               WHERE c.market_value IS NOT NULL AND {where}
@@ -525,17 +578,27 @@ def _ranking_today(con, vals, p, n, order, where, group, word, mode):
     if df.empty:
         return no_data("ranking", p, "Market value", f"No market values for {group}.", sql)
     when = df.d.max()
-    title = f"The {len(df)} {word} {group} by market value (EUR), {when:%d %b %Y}"
-    table = pd.DataFrame({"Rank": range(1, len(df) + 1), "Company": df.name,
-                          "Market value (EUR)": [money(v, "EUR") for v in df.v], "Price date": df.d.astype(str)})
     notes = ["Market value = the latest month-end share price x the shares the listing stands for (all classes)."]
+    if cur != "EUR":
+        rate = con.execute(f"""SELECT per_eur, date FROM fx_rates WHERE currency = {q(cur)} AND date <= DATE '{when:%Y-%m-%d}'
+                               ORDER BY date DESC LIMIT 1""").fetchone()
+        if rate is None:
+            cur = "EUR"
+            notes.append(f"No exchange rate for {p['currency']} at that date: shown in EUR.")
+        else:
+            df["v"] = df.v * rate[0]
+            notes.append(f"Converted from EUR at the ECB rate of {rate[1]:%d %b %Y}: {rate[0]:,.4g} {cur} per EUR.")
+    title = f"The {len(df)} {word} {group} by market value ({cur}), {when:%d %b %Y}"
+    table = pd.DataFrame({"Rank": range(1, len(df) + 1), "Company": df.name,
+                          f"Market value ({cur})": [money(v, cur) for v in df.v], "Price date": df.d.astype(str)})
     if p["show_share"]:
         _add_share(con, df, table, where, notes, "market_value", today=True)
-    chart = _share_chart(df, p, title, mode) or charts.bars(list(zip(df.name, df.v)), title, "Market value (EUR)", mode=mode)
+    chart = _share_chart(df, p, title, mode) or charts.bars(list(zip(df.name, df.v)), title, f"Market value ({cur})",
+                                                            mode=mode)
     text = (f"The {word} {group} by market value on {when:%d %b %Y}: "
-            + ", ".join(f"{r.name} ({money(r.v, 'EUR')})" for r in df.head(3).itertuples()) + (" and others" if len(df) > 3 else "") + ".")
-    return Answer("ranking", p | {"n": n, "order": order}, title, table=table, rows=list(zip(df.company_id, df.v)),
-                  chart=chart, notes=notes, sql=[sql], text=text)
+            + ", ".join(f"{r.name} ({money(r.v, cur)})" for r in df.head(3).itertuples()) + (" and others" if len(df) > 3 else "") + ".")
+    return Answer("ranking", p | {"n": n, "order": order, "currency": None if cur == "EUR" else cur}, title, table=table,
+                  rows=list(zip(df.company_id, df.v)), chart=chart, notes=notes, sql=[sql], text=text)
 
 
 def _ranking_metric(con, vals, p, n, order, where, group, word, mode):
@@ -633,14 +696,19 @@ def screen(con, vals, p, mode):
     df = con.execute(sql).df()
     rule = " and ".join(f"{label(vals, c['measure']).lower()} {OP_TEXT[c['op']]} "
                         f"{measure_text(c['threshold'], vals, c['measure'])}" for c in conds)
-    title = f"{group[0].upper() + group[1:]} with {rule}, fiscal {year}"
+    Group = group[0].upper() + group[1:]
+    # three conditions or more make a title of 150+ characters: the title counts them, a note lists them (2026-11-30)
+    many = len(conds) >= 3
+    title = (f"{Group} meeting {len(conds)} conditions, fiscal {year}" if many else
+             f"{Group} with {rule}, fiscal {year}")
     if df.empty:
         return no_data("screen", p, title, f"No {group} meet {rule} in fiscal {year}.", sql)
     screened = con.execute(f"""SELECT count(*) FROM company_years y {GROUP_JOIN} WHERE y.fiscal_year = {year}
                                AND {" AND ".join(f"y.{cy_col(c['measure'])} IS NOT NULL" for c in conds)} AND {where}""").fetchone()[0]
     shown = df.head(n)
-    notes = [f"{len(df)} of the {screened} {group} with all the figures for fiscal {year} meet the conditions"
-             + (f"; the first {n} shown, by {label(vals, sort).lower()}." if len(df) > n else ".")]
+    notes = ([f"The conditions: {rule}."] if many else []) + \
+        [f"{len(df)} of the {screened} {group} with all the figures for fiscal {year} meet the conditions"
+         + (f"; the first {n} shown, by {label(vals, sort).lower()}." if len(df) > n else ".")]
     notes += [measure_note(vals, m) for m in measures if m in MARKET][:1] + left_out
     table = pd.DataFrame({"Company": shown.name, **{label(vals, m): [measure_text(v, vals, m) for v in shown[m]] for m in measures}})
     if len({c["measure"] for c in conds}) >= 2 and len(df) >= 3:
@@ -649,8 +717,10 @@ def screen(con, vals, p, mode):
         chart = charts.scatter(list(zip(every.name, every[x], every[y])), title, label(vals, x), label(vals, y),
                                vals.unit(x) == "percent", vals.unit(y) == "percent", mode)
     else:
-        chart = charts.bars(list(zip(shown.name, shown[sort])), title, label(vals, sort),
-                            percent=vals.unit(sort) == "percent", mode=mode)
+        chart = charts.bars(list(zip(shown.name, shown[sort])), title,
+                            label(vals, sort) + (" (EUR)" if vals.unit(sort) == "currency" else ""),
+                            percent=vals.unit(sort) == "percent",
+                            multiple=vals.unit(sort) == "multiple" and sort in RATIOS, mode=mode)
     text = (f"{len(df)} {group} meet {rule} in fiscal {year}: "
             + ", ".join(shown.name.head(5)) + (" and others" if len(df) > 5 else "") + ".")
     return Answer("screen", p | {"year": year, "sort_by": sort, "order": order, "n": n}, title, table=table,
@@ -681,7 +751,10 @@ def group_trend(con, vals, p, mode):
               GROUP BY 1 ORDER BY 1"""
     df = con.execute(sql).df()
     lab = label(vals, m)
-    title = f"{group[0].upper() + group[1:]}: {stat} {lab.lower()}{' (EUR)' if unit == 'currency' else ''}, {frm}-{to}"
+    # "total total assets" (2026-11-30 sweep): a total of a figure already called a total is named once
+    what = lab.lower() if stat == "total" and lab.lower().startswith("total ") else f"{stat} {lab.lower()}"
+    What = what[0].upper() + what[1:]
+    title = f"{group[0].upper() + group[1:]}: {what}{' (EUR)' if unit == 'currency' else ''}, {frm}-{to}"
     if df.empty or df.n.iloc[0] < 3:
         return no_data("group_trend", p, title, f"Fewer than 3 {group} report {lab.lower()} in every year {frm}-{to}; "
                        "a shorter span may have more.", sql)
@@ -692,11 +765,11 @@ def group_trend(con, vals, p, mode):
         notes.append("A total in EUR moves with exchange rates as well as with the figures.")
     years = [str(y) for y in df.fiscal_year]
     chart = charts.line({f"{stat.capitalize()} of {members} companies": list(zip(years, df.v))}, title,
-                        f"{stat.capitalize()} {lab.lower()}", percent=unit == "percent", mode=mode)
-    table = pd.DataFrame({"Fiscal year": years, f"{stat.capitalize()} {lab.lower()}": [measure_text(v, vals, m) for v in df.v],
+                        What + (" (EUR)" if unit == "currency" else ""), percent=unit == "percent", mode=mode)
+    table = pd.DataFrame({"Fiscal year": years, What: [measure_text(v, vals, m) for v in df.v],
                           "Companies": df.n})
     a, b = df.v.iloc[0], df.v.iloc[-1]
-    text = f"{stat.capitalize()} {lab.lower()} of {members} {group}: {measure_text(b, vals, m)} in fiscal {to}"
+    text = f"{What} of {members} {group}: {measure_text(b, vals, m)} in fiscal {to}"
     if unit == "currency" and a and a > 0:
         text += f", {b / a - 1:+.1%} since {frm}"
     elif unit == "percent":
@@ -800,7 +873,8 @@ def ratio_trend(con, vals, p, mode):
                           lab: [ratio_text(rs[k], ratio) for k in keys]})
     present = [c for c in cids if any(k[0] == c for k in rs)]
     if frm == to:
-        chart = charts.bars([(nm[c], rs.get((c, to))) for c in present], title, lab, percent=r.percent, mode=mode)
+        chart = charts.bars([(nm[c], rs.get((c, to))) for c in present], title, lab, percent=r.percent,
+                            multiple=not r.percent, mode=mode)
     else:
         years = [str(y) for y in range(min(y for _, y in rs), to + 1)]
         chart = charts.line({nm[c]: [(y, rs.get((c, int(y)))) for y in years] for c in present}, title, lab,
@@ -867,9 +941,10 @@ def growth_compare(con, vals, p, mode):
         reason = (" ".join(notes[1:]) if named else
                   f"No {peer_text(p, con)} have a positive {lab.lower()} in {frm} and a figure for {to}.")
         return no_data("growth_compare", p, title, reason + " " + notes[0], sql)
-    table = pd.DataFrame({"Company": df.name, f"Fiscal {frm}": [money(v, c) for v, c in zip(df.v_from, df.currency)],
-                          f"Fiscal {to}": [money(v, c) for v, c in zip(df.v_to, df.currency)],
-                          kind.capitalize(): [f"{g:+.1%}" for g in df.growth]})
+    u = unit_kind(vals, metric)                 # shares and per-share figures are no amount of money
+    table = pd.DataFrame({"Company": df.name, f"Fiscal {frm}": [money(v, c, u) for v, c in zip(df.v_from, df.currency)],
+                          f"Fiscal {to}": [money(v, c, u) for v, c in zip(df.v_to, df.currency)],
+                          kind.capitalize(): [nozero(f"{g:+.1%}") for g in df.growth]})
     chart = charts.bars(list(zip(df.name, df.growth)), title, kind.capitalize(), percent=True, mode=mode)
     yearly = _yearly_growth(con, metric, df.iloc[0], frm, to) if named and len(p["companies"]) == 1 and yrs > 1 else None
     if yearly is not None:          # one company over several years: each year's growth, the average in the headline
@@ -1181,6 +1256,8 @@ def macro_value(v, unit: str) -> str:
     if unit == "people":
         div, s = charts.scale([v])
         return f"{v / div:,.1f} {s} people".replace("  ", " ")
+    if unit == "LCU per USD":                        # the World Bank's "local currency units"
+        return f"{v:,.2f} per USD"
     return f"{v:,.2f} {unit}"
 
 
@@ -1298,10 +1375,11 @@ def company_vs_macro(con, vals, p, mode):
     fmt_c = (lambda v: ratio_text(v, measure)) if is_ratio else (lambda v: money(v, cur, unit_kind(vals, measure)))
     table = pd.DataFrame({"Year": [str(y) for y in years], f"{nm[cid]}: {lab}": [fmt_c(comp.get(y)) for y in years],
                           f"{vals.areas[area]}: {iname}": [macro_value(mac.get(y), unit) for y in years]})
-    chart = charts.two_panels([str(y) for y in years], [comp.get(y) for y in years], f"{nm[cid]}: {lab}",
-                              [mac.get(y) for y in years], f"{vals.areas[area]}: {iname}", title,
+    chart = charts.two_panels([str(y) for y in years], [comp.get(y) for y in years], lab,             # the chart title names the company and the area
+                              [mac.get(y) for y in years], iname, title,
                               top_percent=is_ratio and RATIOS[measure].percent, top_bars=not is_ratio,
-                              bottom_suffix="%" if unit == "%" else "", mode=mode)
+                              bottom_suffix="%" if unit == "%" else "", mode=mode,
+                              bottom_amount=unit in ("USD", "intl $", "people"))
     ly = max(comp)
     text = (f"{nm[cid]}'s {lab.lower()} in fiscal {ly}: {fmt_c(comp[ly])}"
             + (f"; {vals.areas[area]}, {iname} in {ly}: {macro_value(mac[ly], unit)}." if ly in mac else

@@ -14,6 +14,7 @@ that the answer does not already hold, except a change between two of its own nu
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from agent import analytics
@@ -86,6 +87,11 @@ def layout(a, vals, names: dict, lang: str = "en") -> Layout:
     except Exception:                     # noqa: BLE001 - tiles are a bonus: never break the answer for them
         lay = Layout()
     lay.tiles = lay.tiles[:MAX_TILES]
+    # a change that rounds to zero has no sign and no arrow (2026-11-30 sweep: "-0.0 pp since 2018")
+    from agent.templates import nozero
+    flat = re.compile(r"^[+−-]?0(?:\.0+)?(?:%| pp)?(?:\s|$)")
+    lay.tiles = [Tile(x.label, nozero(x.value), nozero(x.change),
+                      0 if flat.match(nozero(x.change).lstrip("+")) else x.direction) for x in lay.tiles]
     if lang == "el":
         from agent import i18n
         lay.tiles = [Tile(i18n.label(x.label, "el"), i18n.greek_number(x.value), i18n.greek_number(x.change), x.direction)
@@ -187,7 +193,8 @@ def _snapshot(a, p, rows, vals, names):
     tiles = []
     for m in ("revenue", "net_income", "total_assets"):
         if d.get(m) is not None and m in vals.metrics:
-            tiles.append(Tile(vals.metrics[m][0], money(d[m], "EUR")))
+            # the answer's currency (2026-11-30 sweep: yen amounts labelled "EUR 160.5 tn")
+            tiles.append(Tile(vals.metrics[m][0], money(d[m], p.get("currency") or "EUR")))
     if d.get("revenue") and d.get("net_income") is not None and d["revenue"] > 0:
         tiles.append(Tile("Net margin", f"{d['net_income'] / d['revenue']:.1%}"))
     # D95: the common-size chart (the year's lines as % of revenue) beside the table; the table still leads
