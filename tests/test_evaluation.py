@@ -74,3 +74,21 @@ def test_a_refusal_never_scores_a_template(tiny):
            "gold_sql": "SELECT k, v FROM t", "ordered": False, "history": []}]
     r = sc.score(sc.stub_agent, tiny, qs)[0]
     assert r["template_ok"] is False and r["answer_ok"] is False
+
+
+def test_quota_refusals_are_not_run_never_wrong(tiny):
+    """2026-12-01: 41 of 57 questions refused for the day's quota were scored wrong (28%). Now not run, left out of
+    the score and listed for --only; after BUSY_STOP refusals in a row the rest are not asked."""
+    qs = [{"id": f"Q{i}", "level": "decline", "question": f"q{i}", "kind": "decline", "template": None, "params": {},
+           "gold_sql": None, "ordered": False, "history": []} for i in range(6)]
+    asked = []
+
+    def agent(question, history):
+        asked.append(question)
+        return {"kind": "decline"} if question == "q0" else {"kind": "busy"}
+    rs = sc.score(agent, tiny, qs)
+    assert asked == ["q0", "q1", "q2", "q3"]                      # three refusals in a row, then the day is spent
+    assert sc.not_run(rs) == ["Q1", "Q2", "Q3", "Q4", "Q5"]
+    text = sc.report(rs)
+    assert "100%" in text and "not run (the quota): 5" in text and "--only Q1 Q2 Q3 Q4 Q5" in text
+    assert sc.failures(rs) == ""

@@ -54,7 +54,11 @@ euro euros eur dollar dollars usd pound pounds gbp currency
 european europe greek greece us usa american british uk tech technology energy oil gas pharma healthcare utilities retail
 telecom insurance real estate property industrial industrials materials mining financial financials consumer
 target block match global international general national new one two three four five ten hellenic
+every ever always never often again still within without across among per whose whether instead
+rise rose risen rising fall fell fallen falling increase increased decrease decreased change changed higher lower
 """.split())
+# ("every" was read as a typo of Evergy, 2026-12-01: "Which Greek companies grew revenue every year from 2021 to 2024"
+# was asked back "Do you mean Evergy?" before the model saw it)
 
 # Greek function words in Latin letters (as latin() writes them): written in Greek, one alone is never a company's name
 # (2026-11-30: "Κέρδη ανά μετοχή της Nvidia" also found ANA Holdings)

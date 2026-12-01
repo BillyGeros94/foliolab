@@ -27,6 +27,7 @@ ALIASES = [
     ("LEI:IW", "Italian Wine Brands S.p.A.", "name"),
     ("LEI:G", "ΕΘΝΙΚΗ ΤΡΑΠΕΖΑ ΤΗΣ ΕΛΛΑΔΟΣ Α.Ε.", "filed_name"), ("LEI:PE", "Petrolia SE", "name"),
     ("LEI:EL", "HELLENiQ ENERGY Holdings S.A.", "name"), ("LEI:EL", "Ελληνικά Πετρέλαια", "reviewed"),
+    ("CIK:6", "Evergy, Inc.", "name"),
 ]
 
 
@@ -80,10 +81,12 @@ def test_typos_find_the_company(r, q, want):
     "Novo Nordisk net income in Danish kroner",             # kroner is not Kroger
     "Basic EPS of Apple",                                   # basic is not Basic-Fit
     "Which grew fastest: Apple or Microsoft?",              # fastest is not FactSet
+    "Which Greek companies grew revenue every year from 2021 to 2024?",     # every is not Evergy (2026-12-01)
 ])
 def test_words_never_become_wrong_companies(r, q):
-    got = set(ids(r, q))
-    assert not got & {"LEI:E", "LEI:T", "LEI:W", "CIK:3", "LEI:B", "CIK:4"}
+    x = r.resolve(q)
+    got = set(x.companies) | {c for a in x.ambiguous for c, _ in a["candidates"]}
+    assert not got & {"LEI:E", "LEI:T", "LEI:W", "CIK:3", "LEI:B", "CIK:4", "CIK:6"}
 
 
 def test_ambiguous_asks_back(r):

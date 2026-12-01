@@ -26,6 +26,7 @@ import duckdb
 from evaluation.questions import QUESTIONS
 
 SERVING = Path("data/serving.duckdb")
+BUSY_STOP = 3                                   # refused for the quota this many times in a row: the day is spent
 RUNS = Path("data/checks/eval_runs")          # private: every run of the real agent
 TOLERANCE = 0.02
 from agent.catalog import TEMPLATES as _CATALOG  # noqa: E402
@@ -85,12 +86,24 @@ def score(agent, con: duckdb.DuckDBPyConnection, questions: list[dict] = QUESTIO
     """after(results): called after each question (the groq run saves its log there, so a crash loses nothing). An
     exception in one question is recorded as its answer ('error') and the run goes on (2026-11-29: one Groq error
     ended a run and lost every answer before it)."""
-    out = []
+    out, busy_in_a_row = [], 0
     for qn in questions:
+        if busy_in_a_row >= BUSY_STOP:
+            # the day's quota is spent: the rest are not asked (each would be one more refused call)
+            out.append({"id": qn["id"], "level": qn["level"], "not_run": True})
+            continue
         try:
             a = agent(qn["question"], qn["history"])
         except Exception as e:                       # noqa: BLE001 - scored as wrong, named, never the end of the run
             a = {"kind": "error", "error": f"{type(e).__name__}: {str(e)[:200]}"}
+        if a.get("kind") == "busy":
+            # not answered for the quota (2026-12-01: 41 of 57 counted wrong, the score 28%): not run, never wrong
+            busy_in_a_row += 1
+            out.append({"id": qn["id"], "level": qn["level"], "not_run": True})
+            if after:
+                after(out)
+            continue
+        busy_in_a_row = 0
         r = {"id": qn["id"], "level": qn["level"], "kind_ok": a.get("kind") == qn["kind"],
              "template_ok": None, "params_ok": None, "answer_ok": None}
         if qn["kind"] == "answer":
@@ -110,7 +123,14 @@ def score(agent, con: duckdb.DuckDBPyConnection, questions: list[dict] = QUESTIO
     return out
 
 
+def not_run(results: list[dict]) -> list[str]:
+    """The questions the quota left unasked: run them later with --only, never scored."""
+    return [r["id"] for r in results if r.get("not_run")]
+
+
 def report(results: list[dict]) -> str:
+    skipped = not_run(results)
+    results = [r for r in results if not r.get("not_run")]
     lines = [f"{'level':10} {'questions':>9} {'right kind':>10} {'template':>9} {'numbers':>8} {'overall':>8}"]
     levels = list(dict.fromkeys(r["level"] for r in results)) + ["all"]
     for lv in levels:
@@ -124,6 +144,9 @@ def report(results: list[dict]) -> str:
     if rs and "ok_values" in rs[0]:
         lines.append(f"overall with numbers matched by value only (any keys): "
                      f"{100 * sum(r['ok_values'] for r in rs) / len(rs):.0f}% - the comparison's fair measure for SQL")
+    if skipped:
+        lines.append(f"not run (the quota): {len(skipped)} - scored on the {len(results)} asked; the rest later with "
+                     f"--only {' '.join(skipped)}")
     return "\n".join(lines)
 
 
@@ -151,7 +174,8 @@ def template_oracle(con: duckdb.DuckDBPyConnection):
 
 
 def failures(results: list[dict]) -> str:
-    bad = [r for r in results if not r["ok"] or r["template_ok"] is False or r["params_ok"] is False]
+    bad = [r for r in results if not r.get("not_run") and (not r["ok"] or r["template_ok"] is False
+                                                           or r["params_ok"] is False)]
     return "\n".join(f"  {r['id']}: kind {r['kind_ok']}, template {r['template_ok']}, params {r['params_ok']}, "
                      f"numbers {r['answer_ok']}" for r in bad)
 
