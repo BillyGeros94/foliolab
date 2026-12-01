@@ -185,6 +185,10 @@ header[data-testid="stHeader"] button, header[data-testid="stHeader"] a { pointe
 .st-key-askbox [data-testid="stChatInput"] { border-radius: 16px !important; border: 1px solid var(--ink) !important;
   box-shadow: 0 1px 0 var(--line), 0 10px 30px -18px rgba(0,0,0,.35); }
 .st-key-askbox [data-testid="stChatInput"] textarea { font-size: 1.02rem; padding-top: .9rem; padding-bottom: .9rem; }
+/* a phone: the hint wraps to two lines and the box kept one (the second line was cut, 2026-12-01) */
+@media (max-width: 640px) {
+  .st-key-askbox [data-testid="stChatInput"] textarea { min-height: 4.6rem !important; font-size: .98rem; }
+}
 .stats { display: grid; grid-template-columns: repeat(4, 1fr); margin: 1.6rem 0 2.6rem;
   border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .stat { padding: .8rem 1rem .85rem 0; border-right: 1px solid var(--line); }
