@@ -591,3 +591,13 @@ def test_a_multiple_in_words_must_be_in_the_data():
     # the reader's own word may be answered: "Is it twice as large?" -> "No, ... 1.7 times"
     assert unstated_multiple("It is not twice as large: 1.7 times.", sources + obs + ["Is ASML twice as large?"]) is None
     assert unstated_multiple("Revenue doubled from 2020 to 2024.", ["Revenue rose 102% (it doubled)"]) is None
+
+
+def test_a_note_finding_nothing_over_rows_is_refused():
+    """S08, 2026-12-01: "No Greek company can be confirmed to have grown revenue every year" over a table of 36."""
+    from agent.agent import note_problems
+    bad = "No Greek company can be confirmed to have grown revenue every year from 2021 to 2024."
+    assert any("nothing was found" in p for p in note_problems(bad, [bad], [], "q", rows=36))
+    assert not any("nothing was found" in p for p in note_problems(bad, [bad], [], "q", rows=0))   # an empty answer
+    ok = "Alpha leads; no other company comes close to its revenue."
+    assert not any("nothing was found" in p for p in note_problems(ok, [ok], [], "q", rows=10))

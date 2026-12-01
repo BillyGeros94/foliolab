@@ -499,7 +499,9 @@ class Agent:
             if c in allowed or len(c) < 12:
                 return c
             hits = [a for a in allowed if a.startswith(c)]
-            return hits[0] if len(hits) == 1 else c
+            if len(hits) == 1:
+                return hits[0]
+            return nearest_id(c, allowed) or c
         if isinstance(p.get("company"), str):
             p["company"] = whole(p["company"])
         if cs:
@@ -583,7 +585,7 @@ class Agent:
         text = self._chat_writer(language(question), WRITER_SYSTEM, user, tokens)
         if text is None:
             return fallback if n > 1 else plain
-        problems = note_problems(text, sources, obs, question)
+        problems = note_problems(text, sources, obs, question, rows=len(ans.rows or []))
         retried = False
         if problems and n > 1:                           # once more, told what was wrong: a right note beats the fallback
             again = self._chat_writer(language(question), WRITER_SYSTEM, user + "\nYour last note was refused: "
@@ -591,7 +593,7 @@ class Agent:
                                       "observations' numbers exactly as written, and no stock phrases.", tokens)
             if again is not None:
                 retried, text = True, again
-                problems = note_problems(text, sources, obs, question)
+                problems = note_problems(text, sources, obs, question, rows=len(ans.rows or []))
         self.last_write = {"text": text, "accepted": not problems, "observations": obs, "retried": retried,
                            "problems": problems}
         return text.strip() if not problems else fallback
@@ -753,11 +755,14 @@ NUM = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
 DASHES = str.maketrans({"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2212": "-"})
 
 
-def note_problems(text: str, sources: list[str], obs: list[str], question: str) -> list[str]:
-    """Why a writer's note cannot be shown, in words the writer can act on; empty: it can."""
+def note_problems(text: str, sources: list[str], obs: list[str], question: str, rows: int = 0) -> list[str]:
+    """Why a writer's note cannot be shown, in words the writer can act on; empty: it can. rows: how many rows the
+    answer holds (a note saying nothing was found, over rows, is refused)."""
     if not text or not text.strip():
         return ["it was empty"]
     out = []
+    if rows and NOTHING_FOUND.search(text):
+        out.append(f"it says nothing was found, but the answer lists {rows} rows: state what they show")
     bad = unchecked_numbers(text, sources)
     if bad:
         out.append("numbers not in the data: " + ", ".join(bad[:5]))
@@ -772,6 +777,32 @@ def note_problems(text: str, sources: list[str], obs: list[str], question: str) 
     if m:
         out.append(f"a multiple in words ('{m}') the observations do not state: use their 'N times' figure")
     return out
+
+
+def nearest_id(c: str, allowed) -> str | None:
+    """A company ID the model garbled while copying it (M15, 2026-12-01: 'LEI:549300DAQ1CVT1CVT6CXN342', then
+    'LEI:549300DAQ1CVT6CXN6' for LEI:549300DAQ1CVT6CXN342) is the question's company whose ID is clearly nearest:
+    the same kind of ID, at most 6 characters off, and at most half as far as any other. Only the companies the
+    question names are candidates, so a garble can never become a company the reader did not ask about."""
+    from rapidfuzz.distance import Levenshtein
+    kind = c.split(":", 1)[0] + ":"
+    ds = sorted((Levenshtein.distance(c, a), a) for a in allowed if a.startswith(kind))
+    if not ds or ds[0][0] > 6:
+        return None
+    if len(ds) > 1 and ds[1][0] < 2 * ds[0][0] + 1:
+        return None
+    return ds[0][1]
+
+
+# a note that finds nothing (S08, 2026-12-01: "No Greek company can be confirmed to have grown revenue every year from
+# 2021 to 2024" over a table of 36 that had); "no other company" (a ranking's leader) is not this
+NOTHING_FOUND = re.compile(
+    r"\b(cannot|can ?not|could not|couldn't) be (confirmed|found|identified|determined)\b"
+    r"|\b(could|can) ?not (find|identify|confirm)\b"
+    r"|\bno\s+(?!other\b)(\w+\s+){0,2}(compan(y|ies)|banks?|firms?|countries|sectors)\s+"
+    r"(can|could|was|were|did|is|are|has|have|had|grew|meets?|met|qualif\w*|shows?|showed)\b"
+    r"|\bnone of the (\w+\s+){0,2}(compan(y|ies)|banks|firms|countries|sectors)\b"
+    r"|\bno (results?|matches|data)\b", re.I)
 
 
 # "double", "twice", "half": a size compared in words the number check cannot see (2026-11-30: "ASML ... more than

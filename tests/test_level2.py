@@ -191,3 +191,16 @@ def test_values_match_ignores_keys_never_numbers():
     assert values_match([("Apple", 20.0), ("Microsoft", 10.0)], gold)
     assert not values_match([("Apple", 20.0), ("Microsoft", 11.0)], gold)
     assert not values_match([("Apple", 20.0)], gold)
+
+
+def test_an_empty_column_and_the_reply_formats_own_names_are_not_refusals(con):
+    """S07, 2026-12-01: the right query returned label, value and NULL AS series; the spec named 'sector' and
+    'median_operating_margin'; the answer was refused. Now the empty column is dropped and label / value are used."""
+    sql = ("SELECT c.sector AS label, median(y.net_margin) AS value, NULL AS series FROM company_years y "
+           "JOIN companies c USING (company_id) WHERE y.fiscal_year = 2023 AND y.net_margin IS NOT NULL "
+           "GROUP BY c.sector ORDER BY value DESC LIMIT 1")
+    llm = FakeLLM([SQL_ROUTE, spec(sql, label="sector", value="median_net_margin", series="series",
+                                   units={"median_net_margin": "percent"})])
+    r = Agent(con, llm, write=False).ask("Which sector had the highest median net margin in 2023?")
+    assert r.kind == "answer" and len(r.rows) == 1 and llm.usage.calls == 2            # no retry, no question back
+    assert "series" not in r.answer.table.columns and r.answer.table.iloc[0, 1].endswith("%")

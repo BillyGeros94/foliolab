@@ -124,6 +124,16 @@ def _repair(s: Spec, df: pd.DataFrame) -> None:
     key read 'ID|ID' and the right figures scored as wrong)."""
     if s.series and s.series == s.label:
         s.series = None
+    if s.series and s.series not in df.columns:
+        s.series = None            # an empty series column was dropped (answer): there is no series
+    # the reply format's own names: a spec naming another column, the result holding 'label' / 'value' (S07,
+    # 2026-12-01: the spec said 'sector', the right query returned label, value and an empty series; refused)
+    if s.label not in df.columns and "label" in df.columns:
+        s.label = "label"
+    if s.value not in df.columns and "value" in df.columns:
+        if s.value in s.units:
+            s.units["value"] = s.units.pop(s.value)
+        s.value = "value"
     if df.empty or (s.label in df.columns and s.value in df.columns) or s.series or len(df.columns) != 2:
         return
     num = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
@@ -212,6 +222,10 @@ def _title_ok(title: str, question: str, sql: str) -> bool:
 def answer(con: duckdb.DuckDBPyConnection, sandbox: Sandbox, s: Spec, question: str, names: dict) -> Answer:
     """Run a checked spec and build the answer: raises SqlError on a refused query or a spec that does not fit."""
     df = sandbox.run(s.sql)
+    # a column empty in every row ("NULL AS series") says nothing: dropped, never the value (S07, 2026-12-01)
+    empty = [c for c in df.columns if c != s.value and not df.empty and df[c].isna().all()]
+    if empty and len(df.columns) - len(empty) >= 2:
+        df = df.drop(columns=empty)
     problems = spec_problems(s, df)
     if problems:
         raise SqlError("; ".join(problems))

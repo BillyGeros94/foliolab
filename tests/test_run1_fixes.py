@@ -104,3 +104,17 @@ def test_the_router_is_told_the_name_the_question_used():
     res = Resolution(companies=["LEI:213800M4NRGFJCI34834"])
     m = json.loads(user_message("Τα κέρδη του ΟΠΑΠ το 2024", res, {"LEI:213800M4NRGFJCI34834": "Allwyn AG"}, [], None))
     assert m["companies"] == [{"id": "LEI:213800M4NRGFJCI34834", "name": "Allwyn AG", "asked_as": "ΟΠΑΠ"}]
+
+
+def test_a_garbled_id_is_the_question_company_clearly_nearest():
+    """M15, 2026-12-01: the model copied Novo Nordisk's LEI with four letters doubled, then with its end garbled."""
+    from agent.agent import Agent, nearest_id
+    novo = "LEI:549300DAQ1CVT6CXN342"
+    ag = Agent.__new__(Agent)
+    for garbled in ("LEI:549300DAQ1CVT1CVT6CXN342", "LEI:549300DAQ1CVT6CXN6"):
+        route = {"action": "template", "template": "metric_trend", "params": {"company": garbled, "metric": "net_income"}}
+        assert ag._check(route, {novo}, ["metric_trend"]) == [] and route["params"]["company"] == novo
+    assert nearest_id("CIK:549300DAQ1CVT6CXN342", {novo}) is None              # another kind of ID: never
+    assert nearest_id("LEI:213800ABCDEFGHIJKL99", {novo}) is None              # far from every one: refused
+    twins = {"LEI:549300DAQ1CVT6CXN342", "LEI:549300DAQ1CVT6CXN399"}
+    assert nearest_id("LEI:549300DAQ1CVT6CXN3", twins) is None                 # two as near: not guessed
