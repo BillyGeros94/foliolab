@@ -15,6 +15,7 @@ four curated tables, which our code checks, runs under locks and turns into an a
 
 import json
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import date
@@ -220,6 +221,8 @@ class Reply:
     extra: list = field(default_factory=list)        # more answers, when one question asked for several things
     lead: str = ""                                   # the reader asked for a block first ("show me the table"): 'table'
     interprets: "Reply | None" = None                # an interpretation: the answer it is about
+    currency_asked: str | None = None                # a currency the conversation named in words ('USD'), for follow-ups
+    button: str = "EUR"                              # the display currency set when this reply was made
 
     @property
     def answers(self) -> list:
@@ -253,6 +256,8 @@ class Agent:
         from agent import i18n
         i18n.keep_names(self.names.values())     # company names are never translated in the Greek frame
         self.currency = None
+        self.asked_now, self.carry = False, None   # this question names a currency; one the conversation named (follow)
+        self._lock = threading.RLock()             # one question at a time (follow)
         self.write = write
         self._cache: dict = {}
         self._sandbox = None                    # level 2's locked copy of the four tables, made on first use
@@ -267,6 +272,12 @@ class Agent:
         return self.follow(question, prev)
 
     def follow(self, text: str, prev: Reply | None = None, currency: str | None = None) -> Reply:
+        """One question at a time: the app shares one agent among its visitors, and a turn keeps its settings (the
+        currency, the previous turn) on it; two visitors at once could swap them (2026-12-01)."""
+        with self._lock:
+            return self._follow(text, prev, currency)
+
+    def _follow(self, text: str, prev: Reply | None = None, currency: str | None = None) -> Reply:
         """The next message of a conversation, given the last reply. The conversation is state, never replayed:
         - after an answer, the message may be a follow-up: that answer's template and parameters go with it;
         - after a clarifying question, the message completes the question asked back (joined to it, or put in place
@@ -306,12 +317,21 @@ class Agent:
                 ctx = prev.context
         if prev is not None and prev.kind == "answer" and prev.answers and EXPLAIN.match(question):
             return self._explain(question, prev)
-        self.currency = currency if currency and currency != "EUR" else None   # the reader's display currency
-        key = (question.lower(), json.dumps(ctx, sort_keys=True, default=str), self.currency)
+        # the currency (2026-12-01, the owner: "what if I alter it during a chat"): a currency the question names; else
+        # one an earlier question of this conversation named, while the button is unchanged; else the button. The
+        # router copies the previous turn's currency, so a changed button was ignored by a follow-up ("and BP?").
+        button = currency or "EUR"
+        self.currency = None if button == "EUR" else button             # the reader's display currency
+        self.asked_now = bool(CURRENCY_ASKED.search(question))
+        self.carry = (prev.currency_asked if prev is not None and prev.kind == "answer" and prev.button == button
+                      else None)
+        key = (question.lower(), json.dumps(ctx, sort_keys=True, default=str), self.currency, self.carry)
         if key in self._cache:
             return self._cache[key]
         reply = self._answer(question, ctx)
-        reply.question, reply.context = question, ctx
+        reply.question, reply.context, reply.button = question, ctx, button
+        if reply.kind == "answer":
+            reply.currency_asked = ((reply.params.get("currency") or "EUR") if self.asked_now else self.carry)
         if reply.kind != "busy":
             self._cache[key] = reply
         return reply
@@ -444,8 +464,10 @@ class Agent:
                 if key in seen:
                     continue        # two plans that normalise to the same answer: shown once (N15)
                 seen.add(key)
-                if self.currency and "currency" in TEMPLATES.get(plan.get("template"), {}).get("params", {}):
-                    plan["params"].setdefault("currency", self.currency)     # the display currency, unless asked otherwise
+                if "currency" in TEMPLATES.get(plan.get("template"), {}).get("params", {}) and not self.asked_now:
+                    # not named in this question: the conversation's named currency, else the button (see follow)
+                    want = self.carry or self.currency
+                    plan["params"]["currency"] = None if want in (None, "EUR") else want
                 issue = self._check(plan, allowed, cands)
                 if not issue:
                     try:
@@ -716,6 +738,12 @@ def _steer(plan: dict, question: str, today: date | None = None) -> dict:
 
 
 YEAR = re.compile(r"(?<!\d)(?:19|20)\d\d(?!\d)")
+# a currency the reader names: "in dollars", "in GBP", "Danish kroner", "Swiss francs", "€", "κορώνες" ("won" only as
+# Korea's: "which company won" is not a currency)
+CURRENCY_ASKED = re.compile(
+    r"\b(EUR|USD|GBP|CHF|SEK|DKK|NOK|PLN|JPY|KRW|euros?|dollars?|pounds?|sterling|yen|francs?|kron(a|e|er|or)|crowns?"
+    r"|zloty|zlotys)\b|[$£€¥]|\b(in|to|into)\s+won\b|\bkorean\s+won\b"
+    r"|(?<!\w)(ευρώ|δολάρι\w*|λίρ\w+|στερλίν\w*|γιεν|φράγκ\w+|κορών\w+|ζλότ\w+)(?!\w)", re.I)
 # a year that opens a period: "since 2020", "from 2020", "after 2020", "2020 onwards", Greek "από το 2020", "μετά το 2020"
 OPEN_START = re.compile(r"\b(since|from|after|starting|onwards?)\b|(?<!\w)(από|απο|μετά|μετα)(?!\w)", re.I)
 # the reader means the current year: "this year", "current year", "year to date", Greek "φέτος", "τρέχον έτος"

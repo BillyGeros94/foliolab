@@ -88,7 +88,8 @@ TEMPLATES = {
                      "European companies with P/E below 10 and a dividend yield above 5%"],
         "not_when": "simply the top N by one measure (ranking)",
         "params": {"conditions": ("conditions", True), "year": ("year", False), **GROUP,
-                   "sort_by": ("measure", False), "order": ("order", False), "n": ("n", False)},
+                   "sort_by": ("measure", False), "order": ("order", False), "n": ("n", False),
+                   "currency": ("currency", False)},
         "chart": "scatter of the first two measures (table when one)"},
     "group_trend": {
         "companies": (0, 0),
@@ -98,7 +99,7 @@ TEMPLATES = {
                      "how did US tech revenue grow overall?"],
         "not_when": "single companies (metric_trend, compare_companies); one year's ranking (ranking)",
         "params": {"metric": ("measure", True), "stat": ("stat", False), "from_year": ("year", False),
-                   "to_year": ("year", False), **GROUP},
+                   "to_year": ("year", False), **GROUP, "currency": ("currency", False)},
         "chart": "line"},
     "peer_benchmark": {
         "companies": (1, 1),
@@ -108,7 +109,8 @@ TEMPLATES = {
                      "Shell's P/E against European energy companies"],
         "not_when": "the company's own history (metric_trend, ratio_trend); several named companies "
                     "(compare_companies)",
-        "params": {"company": ("company", True), "metric": ("measure", True), "year": ("year", False), **GROUP},
+        "params": {"company": ("company", True), "metric": ("measure", True), "year": ("year", False), **GROUP,
+                   "currency": ("currency", False)},
         "chart": "all peers as dots on one axis, the company highlighted, the median marked"},
     "ratio_trend": {
         "companies": (1, MAX_COMPANIES),
@@ -150,7 +152,8 @@ TEMPLATES = {
         "answers": "Named companies' market value, P/E, P/B, price to sales and dividend yield at fiscal year ends.",
         "use_when": ["P/E of Apple and Microsoft", "Is ASML expensive against its book value?", "Shell's dividend yield"],
         "not_when": "the share price itself (price_history); the cheapest of a group (ranking or screen)",
-        "params": {"companies": ("companies", True), "from_year": ("year", False), "to_year": ("year", False)},
+        "params": {"companies": ("companies", True), "from_year": ("year", False), "to_year": ("year", False),
+                   "currency": ("currency", False)},
         "chart": "table"},
     "filing_source": {
         "companies": (1, 1),

@@ -419,3 +419,35 @@ def test_a_start_before_the_data_is_answered_from_the_first_year_held(db):
     assert a.kind == "answer" and a.params["from_year"] == 2020
     assert a.notes[0].startswith("You asked from 2015; the data starts in 2020") and "starts in 2020" in a.text
     assert "_asked_from" not in a.params
+
+
+def test_group_answers_follow_the_display_currency(db):
+    """2026-12-01 (the owner: "check the currency button in general"): group totals, peer benchmarks and valuation
+    showed EUR whatever the button said. Each company-year is converted at its own period's rate; without a rate for
+    every one, the answer stays in EUR and says so; a screen keeps EUR (one scale) and says so."""
+    a = go(db, "group_trend", metric="revenue", from_year=2022, to_year=2023, currency="GBP")
+    assert dict(a.rows) == {"2022": pytest.approx((240 + 60 + 8 + 8) * 0.8), "2023": pytest.approx((320 + 72 + 16 + 10) * 0.8)}
+    assert "(GBP)" in a.title and "GBP" in a.table.iloc[0, 1] and any("Shown in GBP" in n for n in a.notes)
+    a = go(db, "peer_benchmark", company="A", metric="revenue", year=2023, region="Europe", currency="GBP")
+    assert dict(a.rows) == {"A": pytest.approx(256.0), "median": pytest.approx(24.0), "rank": 1}
+    assert "GBP" in a.table.iloc[0, 1] and a.params["currency"] == "GBP"
+    a = go(db, "valuation", companies=["A"], from_year=2023, to_year=2023, currency="GBP")
+    assert "Market value (GBP)" in a.table.columns and a.table["Market value (GBP)"].iloc[0].startswith("GBP")
+    assert a.rows == go(db, "valuation", companies=["A"], from_year=2023, to_year=2023).rows   # P/E: no currency
+    a = go(db, "screen", conditions=[{"measure": "revenue", "op": ">", "value": 20, "unit": ""}], year=2023,
+           currency="GBP")
+    assert any("in EUR, one scale" in n for n in a.notes)
+
+
+def test_a_valued_company_gets_no_contradicting_share_note(db):
+    """2026-12-01, the stress sweep: Ryanair's market values (the serving step reads its ADS ratio, D103) came with
+    "no valuation - its listed share stands for 2.13 reported shares". The listing check now only explains a
+    company with no market value."""
+    con, _ = db
+    con.execute("UPDATE companies SET listed_shares = 47.0 WHERE company_id = 'A'")       # an ADR-like listing: 2.13
+    try:
+        a = go(db, "valuation", companies=["A", "C"], from_year=2022, to_year=2023)
+        assert "A|2023" in dict(a.rows) and not any(n.startswith("Alpha: no valuation") for n in a.notes)
+        assert any("Gamma ADR: no valuation" in n for n in a.notes)                      # no market value: explained
+    finally:
+        con.execute("UPDATE companies SET listed_shares = 100.0 WHERE company_id = 'A'")

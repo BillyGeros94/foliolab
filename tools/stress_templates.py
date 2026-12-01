@@ -145,7 +145,7 @@ EDGE = [   # (template, params, what must happen): 'answer', 'no_data', 'param_e
     ("compare_companies", {"companies": ["CIK:320193"], "metric": "revenue"}, "param_error"),
     ("price_history", {"companies": ["CIK:320193"], "from_date": "2024-02-30"}, "param_error"),
     ("price_history", {"companies": ["CIK:320193", "CIK:789019"], "from_date": "2026-11-01", "frequency": "daily"}, "answer"),
-    ("valuation", {"companies": ["CIK:1038683"]}, "no_data"),                       # Ryanair: an ADR
+    ("valuation", {"companies": ["CIK:1038683"]}, "answer"),    # Ryanair: an ADR, valued per share by its reviewed ratio (D103)
     ("peer_benchmark", {"company": "LEI:5299009N55YRQC69CN08", "metric": "customer_deposits"}, "no_data"),
     ("coverage", {"country": "GR"}, "answer"),
     ("coverage", {}, "answer"),

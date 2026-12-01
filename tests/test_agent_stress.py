@@ -160,4 +160,6 @@ def test_any_parameters_are_refused_cleanly_or_run(con):
             continue
         assert a.kind in ("answer", "no_data") and isinstance(a.text, str)
         ran += 1
-    assert ran > 100 and refused > 1000                      # most random values are invalid: refused cleanly
+    # most random values are invalid: refused cleanly. 80 run, not 100: four templates took a currency (2026-12-01),
+    # one more field a random value can make invalid (99 ran on seed 13); the test is that none crashed
+    assert ran > 80 and refused > 1000

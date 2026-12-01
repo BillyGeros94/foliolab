@@ -351,7 +351,7 @@ QUESTIONS = [
            AND y.operating_margin IS NOT NULL AND c.sector IS NOT NULL
          GROUP BY c.sector HAVING count(*) >= 10 ORDER BY value DESC LIMIT 1""",
       ordered=True, note="groups compared"),
-    q("S08", "sql", "Which Greek companies grew revenue every year from 2021 to 2024, and by how much in total?", None, {},
+    q("S08", "sql", "Which Greek companies grew revenue every year from 2021 to 2024, and by what percentage in total?", None, {},
       """WITH s AS (SELECT y.company_id, y.fiscal_year, y.revenue_eur AS r FROM company_years y JOIN companies c USING (company_id)
                     WHERE c.country = 'GR' AND c.company_id = c.canonical_id AND y.fiscal_year BETWEEN 2021 AND 2024
                       AND y.revenue_eur > 0),

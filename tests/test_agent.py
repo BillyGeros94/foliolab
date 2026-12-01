@@ -601,3 +601,24 @@ def test_a_note_finding_nothing_over_rows_is_refused():
     assert not any("nothing was found" in p for p in note_problems(bad, [bad], [], "q", rows=0))   # an empty answer
     ok = "Alpha leads; no other company comes close to its revenue."
     assert not any("nothing was found" in p for p in note_problems(ok, [ok], [], "q", rows=10))
+
+
+def test_the_currency_button_changed_in_a_conversation(con):
+    """2026-12-01 (the owner: "what if I alter it during a chat"): the router copies the previous turn's currency, so
+    a changed button was ignored by a follow-up. Now: a currency the question names; else one an earlier question
+    named, while the button is unchanged; else the button."""
+    trend = dict(company="A", metric="revenue", from_year=2023, to_year=2023)
+    llm = FakeLLM([route("metric_trend", **trend), route("metric_trend", **trend, currency="GBP"),
+                   route("metric_trend", **trend, currency="USD"), route("metric_trend", **trend, currency="USD"),
+                   route("metric_trend", **trend, currency="USD")])
+    ag = Agent(con, llm, write=False)
+    r1 = ag.follow("Alpha revenue 2023", None, currency="GBP")
+    assert r1.params["currency"] == "GBP" and r1.currency_asked is None
+    r2 = ag.follow("and in 2023 again", r1, currency="EUR")          # the router kept GBP; the button says EUR
+    assert r2.params["currency"] in (None, "EUR")
+    r3 = ag.follow("show it in dollars", r2, currency="EUR")         # named in words: USD
+    assert r3.params["currency"] == "USD" and r3.currency_asked == "USD"
+    r4 = ag.follow("and for 2023 only", r3, currency="EUR")          # the button unchanged: the dollars stay
+    assert r4.params["currency"] == "USD"
+    r5 = ag.follow("and for 2023 alone", r4, currency="GBP")         # the button changed: it wins
+    assert r5.params["currency"] == "GBP" and r5.currency_asked is None

@@ -205,7 +205,7 @@ def money(v, cur: str | None, unit: str = "currency") -> str:
     return nozero(f"{cur} {v / div:,.1f} {s}".strip())
 
 
-def measure_text(v, vals: Values, m: str) -> str:
+def measure_text(v, vals: Values, m: str, cur: str = "EUR") -> str:
     if v is None or pd.isna(v):
         return "-"
     u = vals.unit(m)
@@ -213,7 +213,31 @@ def measure_text(v, vals: Values, m: str) -> str:
         return nozero(f"{v:.1%}")
     if u == "multiple":
         return nozero(f"{v:.2f}x" if m in RATIOS else f"{v:.1f}")
-    return money(v, "EUR", u)
+    return money(v, cur, u)
+
+
+def cy_amount(vals: Values, m: str, cur: str | None, y: str = "y") -> str:
+    """A company_years amount (stored in EUR) in the reader's currency, each company-year at its own period's rate:
+    a flow at the average of its fiscal year, a balance at its year end, a market value at its price date (as
+    amount_sql does for single companies). For group answers, which held EUR only until 2026-12-01 (the owner:
+    "check the currency button in general")."""
+    col = f"{y}.{cy_col(m)}"
+    if cur in (None, "EUR") or vals.unit(m) not in ("currency", "currency_per_share"):
+        return col
+    c = q(cur)
+    if m == "market_value":
+        return (f"({col} * (SELECT r.per_eur FROM fx_rates r WHERE r.currency = {c} AND r.date BETWEEN "
+                f"{y}.price_date - 10 AND {y}.price_date ORDER BY r.date DESC LIMIT 1))")
+    if vals.metrics.get(m, (None, "flow"))[1] == "flow":
+        return (f"({col} * (SELECT avg(r.per_eur) FROM fx_rates r WHERE r.currency = {c} AND r.date BETWEEN "
+                f"{y}.fiscal_year_end - 364 AND {y}.fiscal_year_end))")
+    return (f"({col} * (SELECT r.per_eur FROM fx_rates r WHERE r.currency = {c} AND r.date BETWEEN "
+            f"{y}.fiscal_year_end - 10 AND {y}.fiscal_year_end ORDER BY r.date DESC LIMIT 1))")
+
+
+def converted_note(cur: str) -> str:
+    return (f"Shown in {cur}: each company's figure converted from EUR at its own fiscal year's average rate (year-end "
+            "rate for balances, the price date's for market values).")
 
 
 def ratio_text(v, ratio: str) -> str:
@@ -715,6 +739,10 @@ def screen(con, vals, p, mode):
         [f"{len(df)} of the {screened} {group} with all the figures for fiscal {year} meet the conditions"
          + (f"; the first {n} shown, by {label(vals, sort).lower()}." if len(df) > n else ".")]
     notes += [measure_note(vals, m) for m in measures if m in MARKET][:1] + left_out
+    if p.get("currency") not in (None, "EUR") and any(vals.unit(x) in ("currency", "currency_per_share") for x in measures):
+        # thresholds and amounts stay in EUR: one scale for every company, whatever it reports in (2026-12-01)
+        notes.append(f"A screen tests and shows amounts in EUR, one scale for every company; your {p['currency']} "
+                     "setting applies to the other answers.")
     table = pd.DataFrame({"Company": shown.name, **{label(vals, m): [measure_text(v, vals, m) for v in shown[m]] for m in measures}})
     if len({c["measure"] for c in conds}) >= 2 and len(df) >= 3:
         x, y = conds[0]["measure"], conds[1]["measure"]
@@ -748,37 +776,49 @@ def group_trend(con, vals, p, mode):
     frm = p["from_year"] or to - 5
     k = to - frm + 1
     agg = {"total": "sum", "median": "median", "average": "avg"}[stat]
-    # the same companies every year: those with the measure in each year of the span
-    sql = f"""WITH g AS (SELECT y.company_id, y.fiscal_year, y.{col} AS v FROM company_years y {GROUP_JOIN}
-                         WHERE y.fiscal_year BETWEEN {frm} AND {to} AND y.{col} IS NOT NULL AND {where}),
-                   members AS (SELECT company_id FROM g GROUP BY 1 HAVING count(DISTINCT fiscal_year) = {k})
-              SELECT fiscal_year, {agg}(v) AS v, count(*) AS n FROM g JOIN members USING (company_id)
-              GROUP BY 1 ORDER BY 1"""
-    df = con.execute(sql).df()
+    cur = (p.get("currency") or "EUR") if unit in ("currency", "currency_per_share") else "EUR"
+
+    def query(cur):
+        # the same companies every year: those with the measure in each year of the span; v in the reader's currency
+        sql = f"""WITH g AS (SELECT y.company_id, y.fiscal_year, {cy_amount(vals, m, cur)} AS v FROM company_years y
+                             {GROUP_JOIN} WHERE y.fiscal_year BETWEEN {frm} AND {to} AND y.{col} IS NOT NULL AND {where}),
+                       members AS (SELECT company_id FROM g GROUP BY 1 HAVING count(DISTINCT fiscal_year) = {k})
+                  SELECT fiscal_year, {agg}(v) AS v, count(*) AS n, count(v) AS n_rate FROM g JOIN members USING (company_id)
+                  GROUP BY 1 ORDER BY 1"""
+        return sql, con.execute(sql).df()
+    sql, df = query(cur)
+    conv = []
+    if cur != "EUR" and (df.n_rate < df.n).any():
+        sql, df = query("EUR")                           # a company-year without a rate: the whole answer in EUR, said
+        conv, cur = [f"No {p['currency']} rate for every company's year: shown in EUR."], "EUR"
+    elif cur != "EUR":
+        conv = [converted_note(cur)]
     lab = label(vals, m)
     # "total total assets" (2026-11-30 sweep): a total of a figure already called a total is named once
     what = lab.lower() if stat == "total" and lab.lower().startswith("total ") else f"{stat} {lab.lower()}"
     What = what[0].upper() + what[1:]
-    title = f"{group[0].upper() + group[1:]}: {what}{' (EUR)' if unit == 'currency' else ''}, {frm}-{to}"
+    amount = unit in ("currency", "currency_per_share")
+    title = f"{group[0].upper() + group[1:]}: {what}{f' ({cur})' if amount else ''}, {frm}-{to}"
     if df.empty or df.n.iloc[0] < 3:
         return no_data("group_trend", p, title, f"Fewer than 3 {group} report {lab.lower()} in every year {frm}-{to}; "
                        "a shorter span may have more.", sql)
     members = int(df.n.iloc[0])
     notes = [f"The same {members} {group} in every year (those reporting {lab.lower()} for each year {frm}-{to}), so "
-             "companies joining the data are not counted as growth.", measure_note(vals, m)]
+             "companies joining the data are not counted as growth.", measure_note(vals, m)] + conv
     if unit == "currency" and stat == "total":
-        notes.append("A total in EUR moves with exchange rates as well as with the figures.")
+        notes.append(f"A total in {cur} moves with exchange rates as well as with the figures.")
     years = [str(y) for y in df.fiscal_year]
     chart = charts.line({f"{stat.capitalize()} of {members} companies": list(zip(years, df.v))}, title,
-                        What + (" (EUR)" if unit == "currency" else ""), percent=unit == "percent", mode=mode)
-    table = pd.DataFrame({"Fiscal year": years, What: [measure_text(v, vals, m) for v in df.v],
+                        What + (f" ({cur})" if amount else ""), percent=unit == "percent", mode=mode)
+    table = pd.DataFrame({"Fiscal year": years, What: [measure_text(v, vals, m, cur) for v in df.v],
                           "Companies": df.n})
     a, b = df.v.iloc[0], df.v.iloc[-1]
-    text = f"{What} of {members} {group}: {measure_text(b, vals, m)} in fiscal {to}"
+    text = f"{What} of {members} {group}: {measure_text(b, vals, m, cur)} in fiscal {to}"
     if unit == "currency" and a and a > 0:
         text += f", {b / a - 1:+.1%} since {frm}"
     elif unit == "percent":
         text += f", against {measure_text(a, vals, m)} in {frm}"
+    p = p | {"currency": None if cur == "EUR" else cur}
     return Answer("group_trend", p | {"stat": stat, "from_year": frm, "to_year": to}, title, table=table,
                   rows=list(zip(years, df.v)), chart=chart, notes=notes, sql=[sql], text=text + ".")
 
@@ -794,7 +834,16 @@ def peer_benchmark(con, vals, p, mode):
                                         AND {col} IS NOT NULL""").fetchone()[0]
     if year is None:
         return no_data("peer_benchmark", p, f"{name}: {lab}", f"{name} has no {lab.lower()} in the data.")
-    me = con.execute(f"""SELECT y.{col}, c.sector, c.country, k.region, c.is_bank FROM company_years y {GROUP_JOIN}
+    cur = (p.get("currency") or "EUR") if vals.unit(m) in ("currency", "currency_per_share") else "EUR"
+    conv = []
+    if cur != "EUR":
+        # a rate for every company-year of that fiscal year in the asked currency, else the answer in EUR, said
+        missing = con.execute(f"""SELECT count(*) FROM company_years y WHERE y.fiscal_year = {year}
+                                  AND y.{col} IS NOT NULL AND {cy_amount(vals, m, cur)} IS NULL""").fetchone()[0]
+        conv, cur = (([f"No {cur} rate for every company's year: shown in EUR."], "EUR") if missing
+                     else ([converted_note(cur)], cur))
+    amt = cy_amount(vals, m, cur)
+    me = con.execute(f"""SELECT {amt}, c.sector, c.country, k.region, c.is_bank FROM company_years y {GROUP_JOIN}
                          WHERE y.company_id = {q(cid)} AND y.fiscal_year = {year}""").fetchone()
     if me is None or me[0] is None:
         return no_data("peer_benchmark", p, f"{name}: {lab}", f"{name} has no {lab.lower()} for fiscal {year}.")
@@ -806,7 +855,7 @@ def peer_benchmark(con, vals, p, mode):
     for g in tries:
         g = {k: v for k, v in g.items() if v}
         where = peer_where(g)
-        sql = f"""SELECT y.company_id, c.name, y.{col} AS v FROM company_years y {GROUP_JOIN}
+        sql = f"""SELECT y.company_id, c.name, {amt} AS v FROM company_years y {GROUP_JOIN}
                   WHERE y.fiscal_year = {year} AND y.{col} IS NOT NULL AND {where} ORDER BY v DESC, y.company_id"""
         df = con.execute(sql).df()
         if len(df[df.company_id != cid]) >= MIN_PEERS or given:
@@ -823,13 +872,16 @@ def peer_benchmark(con, vals, p, mode):
     below = float((peers.v < value).mean())
     notes = [f"Peers: {len(peers)} {group} with a {lab.lower()} for fiscal {year}"
              + ("" if given else " (the company's own sector and region, widened when fewer than "
-                f"{MIN_PEERS} peers)") + ".", measure_note(vals, m)]
+                f"{MIN_PEERS} peers)") + ".", measure_note(vals, m)] + conv
     pct = vals.unit(m) == "percent"
-    chart = charts.strip(list(zip(df.name, df.v)), name, med, title, lab, percent=pct, mode=mode)
+    axis = lab + (f" ({cur})" if vals.unit(m) in ("currency", "currency_per_share") else "")
+    chart = charts.strip(list(zip(df.name, df.v)), name, med, title, axis, percent=pct, mode=mode)
     table = pd.DataFrame({"": [name, "Peers' median", "Rank", "Above this share of peers"],
-                          lab: [measure_text(value, vals, m), measure_text(med, vals, m), f"{rank} of {len(df)}", f"{below:.0%}"]})
-    text = (f"{name}'s {lab.lower()} in fiscal {year} is {measure_text(value, vals, m)} against a median of "
-            f"{measure_text(med, vals, m)} for {len(peers)} {group}: {rank} of {len(df)}, above {below:.0%} of them.")
+                          axis: [measure_text(value, vals, m, cur), measure_text(med, vals, m, cur),
+                                 f"{rank} of {len(df)}", f"{below:.0%}"]})
+    text = (f"{name}'s {lab.lower()} in fiscal {year} is {measure_text(value, vals, m, cur)} against a median of "
+            f"{measure_text(med, vals, m, cur)} for {len(peers)} {group}: {rank} of {len(df)}, above {below:.0%} of them.")
+    p = p | {"currency": None if cur == "EUR" else cur}
     return Answer("peer_benchmark", p | {"year": year} | g, title, table=table,
                   rows=[(cid, value), ("median", med), ("rank", rank)], chart=chart,
                   sources=year_sources(con, [cid], [year]), notes=notes, sql=[sql], text=text)
@@ -1144,12 +1196,24 @@ def valuation(con, vals, p, mode):
     if to is None:
         return no_data("valuation", p, "Valuation", "No figures to value these companies against.")
     frm = p["from_year"] or to - 4
-    sql = f"""SELECT company_id, fiscal_year, price_date, market_value, pe, pb, ps, dividend_yield
-              FROM company_years WHERE company_id IN ({ids(cids)}) AND fiscal_year BETWEEN {frm} AND {to}
+    cur = p.get("currency") or "EUR"
+    sql = f"""SELECT company_id, fiscal_year, price_date, market_value, {cy_amount(vals, 'market_value', cur)} AS mv,
+                     pe, pb, ps, dividend_yield
+              FROM company_years y WHERE company_id IN ({ids(cids)}) AND fiscal_year BETWEEN {frm} AND {to}
               ORDER BY fiscal_year, company_id"""
     df = con.execute(sql).df()
+    conv = []
+    if cur != "EUR":
+        if (df.market_value.notna() & df.mv.isna()).any():
+            df["mv"], conv, cur = df.market_value, [f"No {cur} rate at every price date: market values in EUR."], "EUR"
+        else:
+            conv = [f"Market values in {cur} at the exchange rate of each price date."]
     title = f"Valuation at fiscal year ends, {frm}-{to}" if frm != to else f"Valuation at the end of fiscal {to}"
-    _, notes = _shares_agree(con, cids, nm)
+    # the serving step checks each year's share count and reads the reviewed ADS ratios (D103), so a market value
+    # it gives stands; the listing check here only says why a company has none (2026-12-01: Ryanair's right
+    # values, 1 ADS = 2 shares, came with "no valuation - its listed share stands for 2.13 reported shares")
+    valued = set(df.company_id[df.market_value.notna()])
+    _, notes = _shares_agree(con, [c for c in cids if c not in valued], nm) if set(cids) - valued else (set(), [])
     for c in cids:
         gone = df[(df.company_id == c) & df.market_value.isna()]
         if c in set(df.company_id) and len(gone) and not any(nm[c] in n for n in notes):
@@ -1162,7 +1226,7 @@ def valuation(con, vals, p, mode):
                  "year's weighted shares; P/E only with a profit (and 1 or more), P/B only with positive equity; dividend "
                  "yield = dividends paid in the year / market value; all from the company's own report (IFRS or US GAAP).")
     table = pd.DataFrame({"Company": df.company_id.map(nm), "Fiscal year": df.fiscal_year.astype(str),
-                          "Market value (EUR)": [money(v, "EUR") for v in df.market_value],
+                          f"Market value ({cur})": [money(v, cur) for v in df.mv],
                           "P/E": [f"{v:.1f}" if pd.notna(v) else "-" for v in df.pe],
                           "P/B": [f"{v:.2f}" if pd.notna(v) else "-" for v in df.pb],
                           "P/S": [f"{v:.2f}" if pd.notna(v) else "-" for v in df.ps],
@@ -1171,9 +1235,10 @@ def valuation(con, vals, p, mode):
     text = f"At the end of fiscal {last.fiscal_year.iloc[0]}: " + ", ".join(
         f"{nm[r.company_id]} P/E {r.pe:.1f}" if pd.notna(r.pe) else f"{nm[r.company_id]} no P/E (a loss)"
         for r in last.itertuples()) + "."
-    return Answer("valuation", p | {"from_year": frm, "to_year": to}, title, table=table,
+    return Answer("valuation", p | {"from_year": frm, "to_year": to, "currency": None if cur == "EUR" else cur}, title,
+                  table=table,
                   rows=[(f"{c}|{y}", v) for c, y, v in zip(df.company_id, df.fiscal_year, df.pe)],
-                  sources=year_sources(con, df.company_id.unique(), df.fiscal_year.unique()), notes=notes, sql=[sql], text=text)
+                  sources=year_sources(con, df.company_id.unique(), df.fiscal_year.unique()), notes=notes + conv, sql=[sql], text=text)
 
 
 def _shares_agree(con, cids, nm) -> tuple[set, list]:

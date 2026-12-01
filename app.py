@@ -76,9 +76,11 @@ TEXT = {
     "next": ("Ask next", "Επόμενη ερώτηση"),
     "foot": ("For information only · not investment advice", "Μόνο για ενημέρωση · δεν αποτελεί επενδυτική συμβουλή"),
     "method": ("Method", "Μεθοδολογία"),
-    "currency_help": ("Show amounts in this currency. Each figure is converted at the exchange rate of its own period.",
+    "currency_help": ("Show amounts in this currency. Each figure is converted at the exchange rate of its own period. "
+                      "A change applies to your next answers; a currency named in a question comes first.",
                       "Σε ποιο νόμισμα βλέπετε τα ποσά. Κάθε ποσό μετατρέπεται με την ισοτιμία της περιόδου στην οποία "
-                      "αναφέρεται."),
+                      "αναφέρεται. Η αλλαγή ισχύει για τις επόμενες απαντήσεις· αν η ερώτηση ορίζει νόμισμα, "
+                      "ισχύει εκείνο."),
     "new_chat": ("New", "Νέα συζήτηση"),
     "ask": ("Ask {b} about a company, a country or a sector", "Ρωτήστε το {b} για μια εταιρεία, μια χώρα ή έναν κλάδο"),
     "limit": ("This session has reached its question limit. Please start a new session later.",

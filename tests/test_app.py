@@ -109,3 +109,22 @@ def test_browse_and_method_views(make):
     assert not at.exception
     assert at.session_state["view"] == "Ask" and len(at.session_state["messages"]) == 2      # asked and answered
     assert at.session_state["messages"][0]["text"].startswith(("Top 10 ", "GDP", "Inflation", "Unemployment"))
+
+
+def test_the_currency_button_through_the_app(make):
+    """2026-12-01 (the owner: "check the currency button ... what if I alter it during a chat"): the selectbox reaches
+    the agent; changed mid-chat, the next answer follows it while the earlier one keeps its own labelled currency."""
+    _make, _ = make
+    trend = dict(company="A", metric="revenue", from_year=2023, to_year=2023)
+    at = _make([route("metric_trend", **trend), route("metric_trend", **trend, currency="GBP")])
+    at.selectbox(key="currency").set_value("GBP").run()
+    at.chat_input[0].set_value("Alpha revenue 2023").run()
+    assert not at.exception
+    first = at.session_state["messages"][-1]["reply"]
+    assert first.params["currency"] == "GBP" and "GBP" in first.answer.table.columns[1]
+    at.selectbox(key="currency").set_value("USD").run()
+    at.chat_input[0].set_value("and in 2023 again").run()                 # the router copied GBP
+    assert not at.exception
+    second = at.session_state["messages"][-1]["reply"]
+    assert second.params["currency"] == "USD" and "USD" in second.answer.table.columns[1]
+    assert at.session_state["messages"][1]["reply"].params["currency"] == "GBP"     # the earlier answer unchanged
