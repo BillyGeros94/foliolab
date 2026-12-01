@@ -2,7 +2,8 @@
 use, context switches, chains of clarifications, several things at once, follow-ups after a refusal, typos, Greek,
 prompt injection. Each turn is checked on what it must do; the conversation is carried as the app carries it.
 
-Run:  python -m evaluation.conversations
+Run:  python -m evaluation.conversations            (all)
+      python -m evaluation.conversations "greek names"  (the dialogues whose names contain those words)
 """
 
 import sys
@@ -105,7 +106,10 @@ def main() -> int:
     from agent.llm import Groq
     ag = Agent(connect(), Groq(max_wait=120), write=False)
     turns = ok = busy = 0
+    only = [a.lower() for a in sys.argv[1:]]          # words from dialogue names: re-run just those
     for name, dialogue in DIALOGUES.items():
+        if only and not any(w in name.lower() for w in only):
+            continue
         print(f"== {name}")
         prev = None
         for text, want in dialogue:

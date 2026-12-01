@@ -58,8 +58,8 @@ def _check(r: requests.Response, url: str) -> None:
     r.raise_for_status()
 
 
-def _with_retries(action, label: str, sleep):
-    for attempt, wait in enumerate((*RETRY_WAITS, None), start=1):
+def _with_retries(action, label: str, sleep, waits: tuple[int, ...] = RETRY_WAITS):
+    for attempt, wait in enumerate((*waits, None), start=1):
         try:
             return action()
         # a stream cut halfway (ChunkedEncodingError: 2026-11-29, companyfacts.zip broke at 576 of 1,430 MB and the
@@ -84,9 +84,10 @@ def get_json(session: requests.Session, url: str, sleep: Sleep = time.sleep) -> 
 
 
 def download(session: requests.Session, url: str, dest: Path, refresh: bool = False,
-             sleep: Sleep = time.sleep) -> str:
+             sleep: Sleep = time.sleep, waits: tuple[int, ...] = RETRY_WAITS) -> str:
     """Download url to dest. Returns 'skipped', 'downloaded' or 'missing' (404).
-    refresh=True re-downloads files that change over time (e.g. daily FX rates)."""
+    refresh=True re-downloads files that change over time (e.g. daily FX rates). Shorter `waits` suit a source
+    with a second source behind it: no point spending minutes on the first."""
     if dest.exists() and not refresh:
         return "skipped"
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -105,4 +106,4 @@ def download(session: requests.Session, url: str, dest: Path, refresh: bool = Fa
             return "downloaded"
         finally:
             part.unlink(missing_ok=True)
-    return _with_retries(action, dest.name, sleep)
+    return _with_retries(action, dest.name, sleep, waits)

@@ -17,6 +17,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import date
 
 import duckdb
 
@@ -686,13 +687,20 @@ PROFIT = re.compile(r"\b(profits?|earnings)\b|κέρδ", re.I)
 OTHER_PROFIT = re.compile(r"before\s+tax|pre-?tax|operating|gross|ebit|προ\s+φόρων|λειτουργικ|μικτ", re.I)
 
 
-def _steer(plan: dict, question: str) -> dict:
+def _steer(plan: dict, question: str, today: date | None = None) -> dict:
     """Rules in code, so they hold whatever the model replies: a growth question about one company gets its growth
-    (the growth template), not the amounts; "profits" are net income unless the question names another profit."""
+    (the growth template), not the amounts; "profits" are net income unless the question names another profit; a
+    year the question never stated, this year or later, is dropped for the latest year the data holds."""
     template, p = plan.get("template"), dict(plan.get("params") or {})
     if p.get("metric") == "profit_before_tax" and PROFIT.search(question) and not OTHER_PROFIT.search(question):
         p["metric"] = "net_income"
     years = YEAR.findall(question)
+    # "Which are the largest Greek banks?" came back with year 2026 (run 3, 2026-12-01): no fiscal 2026 is reported
+    # yet, so the answer was "no banks report total assets for fiscal 2026". Without a year the template takes the
+    # latest year most companies have reported, and says so.
+    this_year = (today or date.today()).year
+    if isinstance(p.get("year"), int) and p["year"] >= this_year and not years and not THIS_YEAR.search(question):
+        p["year"] = None
     if p.get("from_year") is not None and p.get("to_year") is None and len(years) == 1 and \
             int(years[0]) == p["from_year"] and not OPEN_START.search(question):
         p["to_year"] = p["from_year"]             # "in 2024" is that year, not 2024 to the latest (S03)
@@ -708,6 +716,9 @@ def _steer(plan: dict, question: str) -> dict:
 YEAR = re.compile(r"(?<!\d)(?:19|20)\d\d(?!\d)")
 # a year that opens a period: "since 2020", "from 2020", "after 2020", "2020 onwards", Greek "από το 2020", "μετά το 2020"
 OPEN_START = re.compile(r"\b(since|from|after|starting|onwards?)\b|(?<!\w)(από|απο|μετά|μετα)(?!\w)", re.I)
+# the reader means the current year: "this year", "current year", "year to date", Greek "φέτος", "τρέχον έτος"
+THIS_YEAR = re.compile(r"\b(this|current)\s+(fiscal\s+)?year\b|\bytd\b|\byear\s+to\s+date\b"
+                       r"|(?<!\w)(φέτος|φετιν\w*|τρέχον\s+έτος|τρέχουσα\s+χρονιά)(?!\w)", re.I)
 
 
 # "the highest ROE among the 10 largest banks by assets", "equity ratio of the 5 biggest": a ranking inside a ranking

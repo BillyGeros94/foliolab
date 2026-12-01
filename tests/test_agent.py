@@ -444,6 +444,21 @@ def test_top_1_survives_an_extra_order(con):
     assert r.kind == "answer" and r.params["n"] == 1 and len(llm.sent) == 1        # no retry, the top 1 kept
 
 
+def test_unstated_current_year_is_dropped():
+    """Run 3 (2026-12-01): "Which are the largest Greek banks?" came back with year 2026 and no data for it."""
+    from datetime import date
+
+    from agent.agent import _steer
+    today = date(2026, 12, 1)
+    rank = {"template": "ranking", "params": {"metric": "total_assets", "country": "GR", "year": 2026}}
+    assert _steer(rank, "Which are the largest Greek banks?", today)["params"]["year"] is None
+    assert _steer(rank, "Largest Greek banks in 2026", today)["params"]["year"] == 2026          # stated: kept
+    assert _steer(rank, "Largest Greek banks this year", today)["params"]["year"] == 2026
+    assert _steer(rank, "Οι μεγαλύτερες τράπεζες φέτος", today)["params"]["year"] == 2026
+    past = {"template": "ranking", "params": {"metric": "revenue", "year": 2025}}
+    assert _steer(past, "by revenue instead", today)["params"]["year"] == 2025       # a past year (a follow-up): kept
+
+
 def test_rules_in_code_profits_and_growth():
     from agent.agent import _steer
     pbt = {"template": "metric_trend", "params": {"company": "A", "metric": "profit_before_tax"}}
