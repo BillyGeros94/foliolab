@@ -56,8 +56,15 @@ def _trend_facts(points: list[tuple[str, float]], fmt, what: str) -> list[str]:
              if points[i - 1][1] and points[i - 1][1] > 0 and points[i][1] > 0]
     if len(moves) >= 2:
         best, worst = max(moves, key=lambda m: m[1]), min(moves, key=lambda m: m[1])
-        out.append(f"The strongest year was {best[0]} ({pct(best[1])}), the weakest {worst[0]} ({pct(worst[1])}"
-                   + (", still growth)." if worst[1] > 0 else ")."))
+        # growth, named as growth: "the strongest year 2018, the weakest 2019" was written as amounts, "the weakest
+        # being 2019 (EUR 1.1 bn)" over a loss in 2016 (live, 2026-12-04)
+        if best[1] > 0:
+            out.append(f"Year on year, the largest rise was in {best[0]} ({pct(best[1])}) and the "
+                       + (f"smallest rise in {worst[0]} ({pct(worst[1])})." if worst[1] > 0 else
+                          f"largest fall in {worst[0]} ({pct(worst[1])})."))
+        else:
+            out.append(f"Year on year, the smallest fall was in {best[0]} ({pct(best[1])}) and the largest in "
+                       f"{worst[0]} ({pct(worst[1])}).")
     out.append(_direction([(points[i][0], points[i][1] - points[i - 1][1]) for i in range(1, len(points))], what))
     peak = max(points, key=lambda p: p[1])
     if peak[0] not in (y1,) and len(points) >= 3:

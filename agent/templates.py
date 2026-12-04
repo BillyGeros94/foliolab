@@ -425,7 +425,7 @@ def _statements(con, vals, p, cid, name, cur):
     return Answer("company_snapshot", p | {"from_year": frm, "to_year": to, "currency": cur}, title, table=table,
                   rows=[(f"{r.metric}|{r.fiscal_year}", r.amount) for r in df.itertuples() if pd.notna(r.amount)],
                   sources=sources(con, [(cid, f) for f in df.filing_id]), notes=notes, sql=[sql],
-                  text=f"{name}'s figures for fiscal {_span(years)}, {len(order)} lines.")
+                  text=f"{name}'s figures for fiscal {_span(years)}.")
 
 
 # ---------------------------------------------------------------- 2. metric_trend

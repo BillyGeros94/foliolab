@@ -647,6 +647,12 @@ class Agent:
             tiles = layout(ans, self.vals, self.names, "el").tiles
             if tiles:
                 fallback = plain = i18n.fallback(tiles)
+        if ans.template == "company_snapshot" and any("|" in str(k) for k, _ in ans.rows or []):
+            # several years of five lines moving different ways: the writer named wrong directions the check cannot
+            # catch ("total equity decreased from EUR 815.7 m in 2022 to EUR 1.1 bn in 2023", 2026-12-04), so our
+            # own sentences, every direction computed (insights._snapshot_years)
+            self.last_write = {"text": None, "accepted": False, "observations": obs, "skipped": "several years"}
+            return fallback
         n = 1 + min(3, len(obs))                         # length by how much there is to say: 1-4 sentences after the answer
         if BRIEF.search(question):
             n = 1                                        # "briefly": the answer, nothing more
@@ -799,6 +805,10 @@ def _steer(plan: dict, question: str, today: date | None = None) -> dict:
         p["to_year"] = p["from_year"]             # "in 2024" is that year, not 2024 to the latest (S03)
     elif len(years) == 1 and OPEN_START.search(question) and p.get("from_year") == int(years[0]) == p.get("to_year"):
         p["to_year"] = None                       # "since 2021", "από το 2021": from that year to the latest, not one year
+    if template == "coverage" and p.get("by") == "indicator" and not ECONOMY_WORDS.search(question):
+        # "What data do you have about Greece?" came back as the economic data only (live, 2026-12-04): a question
+        # that names no economic data gets the companies, whose answer ends with a line on the economic data
+        p["by"] = None
     if template == "company_snapshot" and judgement(question) == "health" and not years and p.get("from_year") is None:
         # "Is Ubisoft failing?": a company's health is a trend, so five years, never one (D120)
         p["from_year"], p["to_year"] = (p.get("year") or this_year - 1) - 4, p.get("year")
@@ -908,6 +918,8 @@ def judgement(question: str) -> str:
     return "value" if JUDGE_VALUE.search(question) else "health" if JUDGE_HEALTH.search(question) else ""
 
 
+ECONOMY_WORDS = re.compile(r"\b(macro\w*|econom\w*|indicators?|gdp|inflation|unemployment|interest\s+rates?|"
+                           r"government\s+debt|population)\b", re.I)
 # "What macro economic data do you have for Greece?": the economic indicators held (coverage by indicator)
 MACRO_HELD = re.compile(r"^(?=.*\b(macro\w*|econom\w*|indicators?)\b)(?=.*\b(have|hold|holds|cover\w*|available|offer|got|"
                         r"is\s+there|are\s+there)\b)", re.I)

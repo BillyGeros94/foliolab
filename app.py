@@ -510,6 +510,9 @@ def show_reply(reply, i: int, last: bool, animate: bool):
     from agent.agent import language as _lang_of
     # a Greek answer's numbers in Greek form (10,3%), whoever wrote the sentence (2026-11-29)
     text = i18n.digits(reply.text, _lang_of(getattr(reply, "question", "") or reply.text))
+    # a dollar sign is text, never the start of a formula: "GDP (current US$), ... (current US$)" was set as maths
+    # between the two (2026-12-04)
+    text = text.replace("$", r"\$")
     if animate and not st.session_state.get("_no_typing"):
         st.write_stream(typed(text))
     else:

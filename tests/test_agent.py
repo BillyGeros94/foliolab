@@ -138,6 +138,28 @@ def test_economic_data_held_answered_without_a_model_call(con):
     r = Agent(con, llm, write=False).ask("What macro economic data do you have for Greece?")
     assert r.kind == "answer" and r.template == "coverage" and r.params["by"] == "indicator" and llm.sent == []
     assert "GDP growth" in r.text
+    # live, 2026-12-04: "What data do you have about Greece?" got the economic data only: the companies, then a line
+    llm = FakeLLM([route("coverage", country="GR", by="indicator")])
+    r = Agent(con, llm, write=False).ask("What data do you have about Greece?")
+    assert r.params["by"] == "list" and "Also 1 economic indicators for Greece" in r.text
+
+
+def test_a_snapshot_over_several_years_is_told_in_our_own_sentences(con):
+    """Live, 2026-12-04: the writer wrote "total equity decreased from EUR 815.7 m in 2022 to EUR 1.1 bn in 2023"."""
+    llm = FakeLLM([route("company_snapshot", company="A", from_year=2022, to_year=2023)])
+    ag = Agent(con, llm)                                   # the writer on: never called for several years
+    r = ag.ask("Alpha's figures for 2022-2023")
+    assert r.kind == "answer" and llm.usage.calls == 1 and ag.last_write["skipped"] == "several years"
+    assert r.text.startswith("Alpha's figures for fiscal 2022-2023. Revenue went from ")
+
+
+def test_growth_by_year_is_named_as_growth():
+    """Live, 2026-12-04: "the strongest year 2018, the weakest 2019" became "the weakest being 2019 (EUR 1.1 bn)"."""
+    from agent.insights import _trend_facts
+    out = _trend_facts([("2020", 100.0), ("2021", 150.0), ("2022", 120.0), ("2023", 130.0)], str, "Revenue")
+    assert "Year on year, the largest rise was in 2021 (+50.0%) and the largest fall in 2022 (-20.0%)." in out
+    out = _trend_facts([("2020", 100.0), ("2021", 90.0), ("2022", 60.0)], str, "Revenue")
+    assert "Year on year, the smallest fall was in 2021 (-10.0%) and the largest in 2022 (-33.3%)." in out
 
 
 def test_a_judgement_gets_figures_and_no_verdict(con):
@@ -371,7 +393,7 @@ def test_the_analysts_interpretation_uses_only_checked_numbers(con):
     assert r.text.startswith("Alpha's revenue rose to EUR 320.0") and llm.usage.calls == 2   # the writer's text accepted
     obs = facts(r.answer, Agent(con, FakeLLM([])).vals, {"A": "Alpha"}, con)
     assert any("+300.0% in total" in o and "a year on average" in o for o in obs)
-    assert any("strongest year was 2021 (+100.0%)" in o for o in obs)
+    assert any("the largest rise was in 2021 (+100.0%)" in o for o in obs)
 
 
 def test_number_check_reads_typographic_dashes_but_keeps_the_sign():

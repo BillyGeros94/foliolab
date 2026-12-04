@@ -128,3 +128,21 @@ def test_the_currency_button_through_the_app(make):
     second = at.session_state["messages"][-1]["reply"]
     assert second.params["currency"] == "USD" and "USD" in second.answer.table.columns[1]
     assert at.session_state["messages"][1]["reply"].params["currency"] == "GBP"     # the earlier answer unchanged
+
+
+def test_a_dollar_sign_is_never_a_formula(make):
+    """2026-12-04, live: "GDP (current US$), ... (current US$)" was set as maths between the two dollar signs."""
+    _make, con = make
+    con.execute("INSERT INTO macro_indicators VALUES ('gdp_usd', 'GDP (current US$)', 'USD'), "
+                "('gdp_per_capita_usd', 'GDP per capita (current US$)', 'USD')")
+    con.execute("INSERT INTO macro VALUES ('US', 'gdp_usd', 2023, 2.7e13, 'World Bank WDI', 'x', DATE '2026-07-01'), "
+                "('US', 'gdp_per_capita_usd', 2023, 8.1e4, 'World Bank WDI', 'x', DATE '2026-07-01')")
+    try:
+        at = _make([])
+        at.chat_input[0].set_value("What macro economic data do you have for the United States?").run()
+        assert not at.exception
+        texts = [m.value for m in at.markdown if "economic indicators" in m.value]
+        assert texts and all("US\\$" in t and "$" not in t.replace("\\$", "") for t in texts), texts
+    finally:
+        con.execute("DELETE FROM macro WHERE indicator IN ('gdp_usd', 'gdp_per_capita_usd')")
+        con.execute("DELETE FROM macro_indicators WHERE indicator IN ('gdp_usd', 'gdp_per_capita_usd')")
