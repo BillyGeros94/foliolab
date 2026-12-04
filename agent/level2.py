@@ -86,11 +86,32 @@ class Spec:
     value_label: str = ""       # the number's name for a reader, in the question's language (axis and column)
 
 
+GENERIC = {"label", "key", "name", "group", "grp", "category", "bucket", "item"}
+
+
+def _header(con, c: str, values) -> str:
+    """A column as the reader sees it: a generic name ('label', live 2026-12-04: "How many companies had negative
+    total equity in 2024, by region?" showed "label" over Europe, North America...) named by what its values are;
+    every header with a capital."""
+    if c.lower() in GENERIC:
+        vals = {str(v) for v in values if v is not None and str(v) != "nan"}
+        kinds = [("Region", "SELECT DISTINCT region FROM countries"), ("Country", "SELECT DISTINCT name FROM countries"),
+                 ("Country", "SELECT DISTINCT country FROM countries"),
+                 ("Sector", "SELECT DISTINCT sector FROM companies WHERE sector IS NOT NULL"),
+                 ("Company", "SELECT name FROM companies")]
+        for head, sql in kinds:
+            if vals and vals <= {str(r[0]) for r in con.execute(sql).fetchall()}:
+                return head
+    c = c.replace("_", " ")
+    return c[:1].upper() + c[1:]
+
+
 def _value_name(s: Spec) -> str:
     """The value column as the reader sees it: the model's name for it when it holds no number of its own, else the
     column's name ('avg_dividend_yield' -> 'avg dividend yield')."""
     v = (s.value_label or "").strip()
-    return v if v and not re.search(r"\d", v) and len(v) <= 60 else s.value.replace("_", " ")
+    v = v if v and not re.search(r"\d", v) and len(v) <= 60 else s.value.replace("_", " ")
+    return v[:1].upper() + v[1:]
 
 
 def parse(text: str) -> Spec | str:
@@ -246,12 +267,13 @@ def answer(con: duckdb.DuckDBPyConnection, sandbox: Sandbox, s: Spec, question: 
         key = _key(r[s.label]) if not s.series else f"{_key(r[s.series])}|{_key(r[s.label])}"
         rows.append((key, v))
     # the table as the reader sees it: names for IDs, every number by its unit, the ID columns renamed
-    shown = pd.DataFrame()
+    shown, heads = pd.DataFrame(), {}
     for c in df.columns:
         col = df[c] if pd.api.types.is_numeric_dtype(df[c]) else df[c].map(named)
         if pd.api.types.is_numeric_dtype(df[c]) and units[c]:
             col = df[c].map(lambda v, u=units[c]: _fmt(v, u))
-        shown["company" if c == "company_id" else (_value_name(s) if c == s.value else c.replace("_", " "))] = col
+        heads[c] = "Company" if c == "company_id" else (_value_name(s) if c == s.value else _header(con, c, col))
+        shown[heads[c]] = col
     chart = _chart(s, df, title, named)
     # the companies shown: a company_id column, else any column whose values are company IDs (a label named "key")
     id_cols = ["company_id"] if "company_id" in raw.columns else \
@@ -262,7 +284,7 @@ def answer(con: duckdb.DuckDBPyConnection, sandbox: Sandbox, s: Spec, question: 
              else sorted({int(y) for y in YEARS.findall(s.sql)}))
     src = year_sources(con, cids, years) if cids and years else year_sources(con, [], [])
     first = shown.iloc[0]
-    lab = first["company" if s.label == "company_id" else s.label.replace("_", " ")]
+    lab = first[heads[s.label]]
     val = first[_value_name(s)] if s.value != "company_id" else ""
     text = (f"{title}: {lab}, {val}." if len(df) == 1 else f"{title}: {len(df)} rows; the first is {lab}, {val}.")
     notes = ["A custom query (level 2): written for this question and checked before it ran; the figures are the "

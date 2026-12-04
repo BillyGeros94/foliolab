@@ -85,7 +85,7 @@ def test_custom_answer_names_its_number_for_the_reader():
     s = Spec("q", "t", "country", "avg_dividend_yield", None, {}, "bar", value_label="Μέση μερισματική απόδοση")
     assert _value_name(s) == "Μέση μερισματική απόδοση"
     s.value_label = "Top 5 in 2024"                                   # a number of its own: the column's name instead
-    assert _value_name(s) == "avg dividend yield"
+    assert _value_name(s) == "Avg dividend yield"
 
 
 def test_the_agents_own_replies_follow_the_question():

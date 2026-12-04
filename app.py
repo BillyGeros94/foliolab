@@ -236,7 +236,8 @@ header[data-testid="stHeader"] button, header[data-testid="stHeader"] a { pointe
 .note { color: var(--muted); font-size: .8rem; line-height: 1.5; margin: .2rem 0; }
 [data-testid="stExpander"] details { border: 0; border-top: 1px solid var(--line); border-radius: 0; }
 [data-testid="stExpander"] summary { padding-left: 0; }
-[data-testid="stExpander"] summary p, [data-testid="stExpander"] summary span { font-family: var(--mono) !important;
+[data-testid="stExpander"] summary p,
+[data-testid="stExpander"] summary span:not([data-testid="stIconMaterial"]) { font-family: var(--mono) !important;
   font-size: .7rem !important; letter-spacing: .08em; text-transform: uppercase; color: var(--muted) !important; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0; margin: 1rem 0 .8rem;
   border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }

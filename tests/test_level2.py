@@ -27,8 +27,8 @@ def test_a_good_query_becomes_an_answer_built_by_our_code(con):
     assert r.kind == "answer" and r.template is None and r.rows == gold and llm.usage.calls == 2
     a = r.answer
     assert a.template == level2.TEMPLATE and a.chart is not None and not a.sources.empty
-    assert "company" in a.table.columns and "Alpha" in set(a.table["company"])          # names, never IDs
-    assert a.table["net margin"].iloc[0].endswith("%") and "EUR" in a.table["revenue eur"].iloc[0]
+    assert "Company" in a.table.columns and "Alpha" in set(a.table["Company"])          # names, never IDs
+    assert a.table["Net margin"].iloc[0].endswith("%") and "EUR" in a.table["Revenue eur"].iloc[0]
     assert r.params["sql"] == TOP and any("custom query" in n for n in a.notes)
     assert "Companies named" not in llm.sent[1][2]
     from agent.suggest import follow_ups
@@ -143,7 +143,7 @@ def test_a_value_without_a_unit_is_read_from_its_name_and_a_group_result_says_wh
              "AND y.net_margin IS NOT NULL GROUP BY 1 ORDER BY 1")
     llm = FakeLLM([SQL_ROUTE, spec(group, label="yr", value="avg_net_margin", units={}, chart="line")])
     a = Agent(con, llm, write=False).ask("Average net margin each year").answer
-    assert a.table["avg net margin"].iloc[0].endswith("%") and "," not in a.table["n"].iloc[0]
+    assert a.table["Avg net margin"].iloc[0].endswith("%") and "," not in a.table["N"].iloc[0]
     assert any("many companies" in n for n in a.notes)
     assert level2.guess_unit("revenue_eur") == "eur" and level2.guess_unit("pe") == "multiple"
     assert level2.guess_unit("loss_share") == "percent" and level2.guess_unit("value") == "number"
@@ -204,3 +204,13 @@ def test_an_empty_column_and_the_reply_formats_own_names_are_not_refusals(con):
     r = Agent(con, llm, write=False).ask("Which sector had the highest median net margin in 2023?")
     assert r.kind == "answer" and len(r.rows) == 1 and llm.usage.calls == 2            # no retry, no question back
     assert "series" not in r.answer.table.columns and r.answer.table.iloc[0, 1].endswith("%")
+
+
+def test_a_generic_column_is_named_by_its_values(con):
+    """Live, 2026-12-04: "How many companies had negative total equity in 2024, by region?" showed "label"."""
+    from agent.level2 import _header
+    assert _header(con, "label", ["Europe", "North America"]) == "Region"
+    assert _header(con, "label", ["Greece", "United States"]) == "Country"
+    assert _header(con, "key", ["Alpha", "Beta"]) == "Company"
+    assert _header(con, "label", ["Europe", "something else"]) == "Label"
+    assert _header(con, "fiscal_year", [2023]) == "Fiscal year"
