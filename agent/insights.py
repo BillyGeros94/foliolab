@@ -329,8 +329,41 @@ def _valuation(a, vals, names, con):
     return out
 
 
+SNAPSHOT_TRENDS = ("revenue", "net_income", "operating_cash_flow", "total_equity", "cash")
+
+
+def _snapshot_years(a, vals) -> list[str]:
+    """A snapshot over several years (rows "revenue|2022"): where the main lines went, and in which years they fell,
+    so the writer can say "fell" and "swung to a loss" only where our code did (2026-12-04: "Is Ubisoft failing?"
+    over five years had no observation, and every direction the writer wrote was refused)."""
+    by: dict[str, list] = {}
+    for k, v in _series(a.rows):
+        if "|" in k:
+            m, y = k.split("|", 1)
+            by.setdefault(m, []).append((y, v))
+    cur = a.params.get("currency") or "EUR"
+    out = []
+    for m in SNAPSHOT_TRENDS:
+        s = sorted(by.get(m, []))
+        if len(s) < 2:
+            continue
+        lab = vals.metrics[m][0] if m in vals.metrics else m.replace("_", " ")
+        (y0, v0), (y1, v1) = s[0], s[-1]
+        verb = "swung" if (v0 < 0) != (v1 < 0) else "went"
+        steps = [(s[i][0], s[i][1] - s[i - 1][1]) for i in range(1, len(s))]
+        way = _direction(steps, lab)
+        out.append(f"{lab} {verb} from {money(v0, cur)} in {y0} to {money(v1, cur)} in {y1}"
+                   + (f"; {way[0].lower() + way[1:]}" if way else "."))
+    return out
+
+
 def _snapshot(a, vals, names, con):
     d = dict(a.rows)
+    if any("|" in str(k) for k in d):
+        out = _snapshot_years(a, vals)[:5]
+        if a.params.get("company"):
+            out.append(_mcap_rank(con, a.params["company"], names))
+        return out
     out = []
     if d.get("revenue") and d.get("net_income") is not None and d["revenue"] > 0:
         out.append(f"Net margin: {d['net_income'] / d['revenue']:.1%}.")

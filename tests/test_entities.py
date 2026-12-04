@@ -204,3 +204,21 @@ def test_greek_common_names_and_a_ticker_inside_a_longer_name():
     assert r.resolve("Τα κέρδη των ΕΛΠΕ").companies == ["LEI:213800YUBJMZYR1SNG35"]
     assert r.resolve("Coca-Cola HBC revenue").companies == ["LEI:549300EFP3TNG7JGVE49"]     # not Hofseth's ticker HBC
     assert r.resolve("HBC revenue").companies == ["LEI:5967007LIEEXZXGGEO44"]               # the ticker alone still works
+    # reviewed short names (D121, 2026-12-04: "Piraeus" was asked back at every question)
+    assert r.resolve("Piraeus revenue").companies == ["LEI:M6AD1Y1KW32H8THQ6F76"] and not r.resolve("Piraeus revenue").ambiguous
+
+
+def test_reviewed_short_names_need_their_capital_when_a_word():
+    import duckdb
+    from agent.entities import Resolver
+    con = duckdb.connect()
+    con.execute("CREATE TABLE companies (company_id VARCHAR, name VARCHAR)")
+    con.executemany("INSERT INTO companies VALUES (?, ?)", [("CIK:37996", "Ford Motor Company"),
+                                                            ("CIK:1059556", "Moody's Corporation")])
+    con.execute("CREATE TABLE aliases AS SELECT company_id, name AS alias, 'name' AS kind FROM companies")
+    r = Resolver(con)
+    assert r.resolve("Ford net income 2024").companies == ["CIK:37996"]
+    assert r.resolve("Is Moody's profitable?").companies == ["CIK:1059556"]
+    for words in ["where to ford the river", "a moody market"]:
+        x = r.resolve(words)
+        assert x.companies == [] and x.ambiguous == [], words

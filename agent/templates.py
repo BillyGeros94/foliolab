@@ -1292,7 +1292,64 @@ def filing_source(con, vals, p, mode):
 
 # ---------------------------------------------------------------- 14. coverage
 
+def _macro_where(p: dict) -> str:
+    """The economies a coverage question names, as macro areas: a country, a region's or a group's countries."""
+    if p.get("country"):
+        return f"m.area = {q(p['country'])}"
+    if p.get("group"):
+        return f"m.area IN ({', '.join(q(m) for m in GROUP_MEMBERS[p['group']])})"
+    if p.get("region"):
+        return f"m.area IN (SELECT country FROM countries WHERE region = {q(p['region'])})"
+    return "true"
+
+
+def _macro_held(con, p: dict) -> tuple[pd.DataFrame, str]:
+    sql = f"""SELECT i.indicator, i.name, i.unit, min(m.year) AS first_year, max(m.year) AS last_year,
+                     count(DISTINCT m.area) AS areas, string_agg(DISTINCT m.source, ', ' ORDER BY m.source) AS source
+              FROM macro m JOIN macro_indicators i USING (indicator)
+              WHERE {_macro_where(p)} AND m.value IS NOT NULL GROUP BY 1, 2, 3 ORDER BY i.name"""
+    return con.execute(sql).df(), sql
+
+
+def _place(p: dict, con) -> str:
+    return peer_text({k: p.get(k) for k in ("country", "region", "group")}, con).removeprefix("companies").strip() \
+        .removeprefix("in ") or "every economy"
+
+
+def macro_line(con, p: dict) -> str:
+    """One line on the economic data held for the place a coverage list names (2026-12-04, the owner: "I asked what
+    data do you have about Greece and he answered I have 116 companies. I want the macro data")."""
+    if not (p.get("country") or p.get("region") or p.get("group")) or p.get("sector") or p.get("banks"):
+        return ""
+    df, _ = _macro_held(con, p)
+    if df.empty:
+        return ""
+    return (f" Also {len(df)} economic indicators for {_place(p, con)}, {int(df.first_year.min())}-"
+            f"{int(df.last_year.max())} (GDP, inflation, unemployment and more).")
+
+
+def macro_coverage(con, p, mode):
+    """The economic indicators held for a country, region or group (by: indicator): which, which years, from whom."""
+    df, sql = _macro_held(con, p)
+    place = _place(p, con)
+    if df.empty:
+        return no_data("coverage", p, f"Economic data: {place}", f"No economic indicators for {place} in the data.")
+    many = df.areas.max() > 1
+    table = pd.DataFrame({"Indicator": df.name, "Unit": df.unit,
+                          "Years": [f"{a}-{b}" for a, b in zip(df.first_year, df.last_year)],
+                          **({"Economies": df.areas} if many else {}), "Source": df.source})
+    sources = sorted({s for x in df.source for s in x.split(", ")})
+    text = (f"{len(df)} economic indicators for {place} in the data ({' and '.join(sources)}), "
+            f"{int(df.first_year.min())}-{int(df.last_year.max())}: " + ", ".join(df.name) + ".")
+    notes = ["Past years only, as the World Bank and the IMF publish them; no forecasts.",
+             "Ask for one by name, e.g. \"Greece's GDP growth since 2015\" or \"inflation in Greece and Italy\"."]
+    return Answer("coverage", p | {"by": "indicator"}, f"Economic data: {place}", table=table,
+                  rows=[("count", len(df))], notes=notes, sql=[sql], text=text)
+
+
 def coverage(con, vals, p, mode):
+    if p.get("by") == "indicator":
+        return macro_coverage(con, p, mode)
     where = peer_where(p)
     group = peer_text(p, con)
     total = con.execute(f"SELECT count(*) FROM companies c JOIN countries k ON k.country = c.country WHERE {where}").fetchone()[0]
@@ -1313,6 +1370,7 @@ def coverage(con, vals, p, mode):
         counts = df.sector.fillna("No sector").value_counts()
         chart = charts.bars(list(counts.items()), f"{group[0].upper() + group[1:]} by sector", "Companies", mode=mode) if len(df) > 8 else None
         text = f"{total} {group} in the data: " + ", ".join(df.name.head(8)) + (" and others" if total > 8 else "") + "."
+        text += macro_line(con, p)
         return Answer("coverage", p | {"by": by}, title, table=table, rows=[("count", total)],
                       chart=chart, notes=notes, sql=[sql], text=text)
     key = "k.name" if by == "country" else "coalesce(c.sector, 'No sector')"
@@ -1329,6 +1387,7 @@ def coverage(con, vals, p, mode):
     notes = ["Coverage: listed companies filing annual reports with the SEC (US and foreign filers) or in the "
              "European ESEF format; Germany, Switzerland and others file elsewhere and are covered only through the SEC."]
     text = f"{total} {group} in the data; most from " + ", ".join(f"{r.k} ({r.n})" for r in df.head(top or 3).itertuples()) + "."
+    text += macro_line(con, p)
     return Answer("coverage", p | {"by": by}, title, table=table, rows=list(zip(df.k, df.n)), chart=chart, notes=notes,
                   sql=[sql], text=text)
 

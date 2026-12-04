@@ -165,10 +165,11 @@ TEMPLATES = {
     "coverage": {
         "companies": (0, 0),
         "answers": "Which companies the data holds: a list for a group, or counts by country and sector, with the "
-                   "years covered.",
+                   "years covered; or which economic indicators it holds for a country, region or group (by: indicator).",
         "use_when": ["Which Greek companies do you have? (a list)", "How many banks are in the data?",
                      "Which countries have the most banks? (by: country)", "What do you cover? (by: country)",
-                     "Which 3 countries have the most banks? (by: country, n: 3)"],
+                     "Which 3 countries have the most banks? (by: country, n: 3)",
+                     "What macro data do you have for Greece? (by: indicator)"],
         "not_when": "any figure (the other templates)",
         "params": {**GROUP, "by": ("by", False), "n": ("n", False)},
         "chart": "bars of company counts (the list as a table)"},
@@ -330,7 +331,7 @@ def _check(kind: str, v, vals: Values, problems: list[str], name: str):
     if kind == "stat":
         return v if v in ("total", "median", "average") else bad("'total', 'median' or 'average'")
     if kind == "by":
-        return v if v in ("list", "country", "sector") else bad("'list', 'country' or 'sector'")
+        return v if v in ("list", "country", "sector", "indicator") else bad("'list', 'country', 'sector' or 'indicator'")
     if kind == "bool":
         return v if isinstance(v, bool) else bad("true or false")
     if kind == "date":

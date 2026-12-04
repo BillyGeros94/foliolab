@@ -26,7 +26,7 @@ KINDS = {   # parameter kind -> the short form shown to the model
     "company": "ID", "companies": f"[IDs, 1-{MAX_COMPANIES}]", "metric": "metric", "ratio": "ratio",
     "measure": "measure", "year": "year", "country": "country", "region": "region", "group": "group", "sector": "sector",
     "currency": "ISO currency", "n": f"1-{MAX_N}", "order": "desc|asc", "bool": "true", "date": "YYYY-MM-DD",
-    "frequency": "monthly|daily", "stat": "total|median|average", "by": "list|country|sector",
+    "frequency": "monthly|daily", "stat": "total|median|average", "by": "list|country|sector|indicator",
     "conditions": f"[1-{MAX_CONDITIONS} conditions]",
     "metric_or_ratio": "metric or ratio", "indicator": "indicator", "area": "area", "areas": f"[areas, 1-{MAX_AREAS}]",
     "macro_year": "year",
@@ -61,6 +61,10 @@ numbers: never answer from memory, never compute. Reply with one JSON object:
   income instead", "show their share") is a follow-up: keep "previous_turn"'s template and its other parameters.
 - Questions may come in any language (Greek too): read them as they are; set countries, sectors and banks from the
   question yourself when the message lists none; write "ask" in the question's language.
+- A judgement of a company's state ("is X failing", "going bankrupt", "a bubble", "overvalued"): not advice, so not
+  declined; fetch the figures that bear on it: its health = company_snapshot from_year {five_years_ago} (losses, cash,
+  debt); a bubble or a price = valuation from_year {five_years_ago}. Our code says that Folio does not judge.
+  Advice is still declined: whether to buy, sell or hold, what to invest in.
 - A question that states a claim ("Apple's revenue fell in 2024, right?", "Shell is bigger than BP?") = the template
   that fetches the figures to check it (for a change over a year, include the year before); never decline it.
 - Growth with no metric named ("grew faster") = revenue. "Most valuable", "biggest by market cap" = market_value,
@@ -105,7 +109,7 @@ def system_prompt(vals: Values, cands: tuple) -> str:
                           tuple(sorted(vals.countries)), tuple(vals.years), need_market,
                           tuple(vals.indicators) if need_macro else (), tuple(vals.macro_years) if need_macro else (None, None))
     today = date.today()
-    return (RULES.replace("{last_year}", str(today.year - 1)).replace("{today}", today.isoformat())
+    return (RULES.replace("{last_year}", str(today.year - 1)).replace("{five_years_ago}", str(today.year - 5)).replace("{today}", today.isoformat())
             + "\n\nCandidate templates:\n" + "\n".join(tpl)
             + "\n\n" + values)
 

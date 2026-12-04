@@ -302,6 +302,19 @@ def test_coverage_top_n_by_country(db):
     assert a.rows == [("Greece", 3)] and len(a.table) == 1 and "most from Greece (3)." in a.text
 
 
+def test_coverage_of_economic_data(db):
+    """2026-12-04, the owner: "What macro economic data do you have for Greece?" was asked back; "What data do you
+    have about Greece?" listed only the companies."""
+    a = go(db, "coverage", country="GR", by="indicator")
+    assert a.kind == "answer" and a.rows == [("count", 1)] and list(a.table.Indicator) == ["GDP growth (annual %)"]
+    assert a.table.Years[0] == "2020-2023" and "World Bank WDI" in a.text and "Economies" not in a.table
+    us = go(db, "coverage", country="US", by="indicator")
+    assert len(us.table) == 2 and list(us.table.Years) == ["2020-2023", "2020-2023"]
+    lst = go(db, "coverage", country="GR")
+    assert lst.text.endswith("Also 1 economic indicators for Greece, 2020-2023 (GDP, inflation, unemployment and more).")
+    assert "economic" not in go(db, "coverage", by="country").text          # no place named: companies only
+
+
 def test_growth_of_one_company_shows_every_year(db):
     a = go(db, "growth_compare", companies=["A"], metric="revenue", from_year=2021, to_year=2023)
     assert a.rows == [("A", pytest.approx(2 ** 0.5 - 1))]                      # the headline: average annual growth
@@ -379,6 +392,19 @@ def test_profit_bridge_in_the_observations(db):
     f = facts(a, vals, {"A": "Alpha"}, con)
     # Alpha: revenue 300 -> 400, net income 30 -> 40, the margin 10% both years: all of it from sales
     assert "From 2022 to 2023, net income changed +33.3% in USD as reported: +33.3% from sales (+33.3%) and +0.0% from the margin (10.0% -> 10.0%)." in f
+
+
+def test_snapshot_over_years_says_where_the_main_lines_went(db):
+    """2026-12-04: "Is Ubisoft failing?" over five years had no observation, so every direction the writer wrote was
+    refused and the reader got "figures for fiscal 2021-2026, 13 lines"."""
+    from agent.insights import facts
+    con, vals = db
+    a = go(db, "company_snapshot", company="A", from_year=2022, to_year=2023)
+    f = facts(a, vals, {"A": "Alpha"}, con)
+    rows = dict(a.rows)
+    rev = [s for s in f if s.startswith("Revenue")]
+    assert len(rev) == 1 and rows["revenue|2022"] < rows["revenue|2023"] and "rose in every year shown" not in rev[0]
+    assert rev[0].startswith("Revenue went from ") and " in 2022 to " in rev[0] and rev[0].endswith(" in 2023.")
 
 
 def test_charts_mark_the_point_the_text_names():

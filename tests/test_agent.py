@@ -116,6 +116,54 @@ def test_yes_to_do_you_mean_answers_and_no_asks_which(con):
     assert r.kind == "answer" and r.question == "Alpha revenue 2023"
 
 
+def test_a_confirmed_name_is_kept_for_the_conversation(con):
+    """2026-12-04, the owner: "Do you mean Ubisoft Entertainment SA?" was asked at every question."""
+    from agent.agent import Reply, apply_chosen
+    prev = Reply("ask_back", "Do you mean Alpha?", options=["Alpha"], ambiguous="Alpah")
+    prev.question = "Alpah revenue 2023"
+    llm = FakeLLM([route("metric_trend", company="A", metric="revenue", from_year=2023, to_year=2023),
+                   route("metric_trend", company="A", metric="net_income", from_year=2023, to_year=2023)])
+    ag = Agent(con, llm, write=False)
+    r1 = ag.follow("yes", prev)
+    assert r1.chosen == {"alpah": "Alpha"}
+    r2 = ag.follow("Alpah net income 2023", r1)                          # no question back this time
+    assert r2.kind == "answer" and r2.question == "Alpha net income 2023" and r2.chosen == {"alpah": "Alpha"}
+    assert apply_chosen("Ubisoft and Ubisoft Entertainment SA", {"ubisoft": "Ubisoft Entertainment SA"}) ==         "Ubisoft and Ubisoft Entertainment SA"                           # the full name written: left alone
+    assert apply_chosen("Ubisofts or ubisoft?", {"ubisoft": "Ubisoft Entertainment SA"}) ==         "Ubisofts or Ubisoft Entertainment SA?"
+    assert Agent(con, FakeLLM([]), write=False).follow("Alpah revenue 2023").kind == "ask_back"   # a new chat asks
+
+
+def test_economic_data_held_answered_without_a_model_call(con):
+    llm = FakeLLM([])
+    r = Agent(con, llm, write=False).ask("What macro economic data do you have for Greece?")
+    assert r.kind == "answer" and r.template == "coverage" and r.params["by"] == "indicator" and llm.sent == []
+    assert "GDP growth" in r.text
+
+
+def test_a_judgement_gets_figures_and_no_verdict(con):
+    """2026-12-04: "Is Aston Martin going bankrupt?" was answered "No." over a net loss (D120)."""
+    from agent.agent import judgement, note_problems
+    assert judgement("Is Ubisoft failing?") == "health" and judgement("Is Aston Martin going bankrupt?") == "health"
+    assert judgement("Is Nvidia a bubble?") == "value" and judgement("Is Tesla overvalued?") == "value"
+    assert judgement("Alpha revenue 2023") == "" and judgement("Which companies failed to grow?") == ""
+    q = "Is Alpha going bankrupt?"
+    for verdict in ["No. Alpha had revenue of 320.", "Unlikely: revenue was 320.", "Revenue was 320, no sign of distress.",
+                    "Revenue was 320; bankruptcy is not indicated."]:
+        assert any("verdict" in x for x in note_problems(verdict, ["320"], [], q)), verdict
+    assert not note_problems("Alpha's revenue was 320.", ["320"], [], q)
+    v = "Is Alpha a bubble?"
+    for verdict in ["Its P/E of 32 remains high relative to peers.", "A P/E of 32: a premium on its earnings."]:
+        assert any("verdict" in x for x in note_problems(verdict, ["32"], [], v)), verdict
+    assert not note_problems("Alpha's P/E was 32 at the end of fiscal 2023, up from 20 in 2022.", ["32", "20", "2023",
+                                                                                                  "2022"], [], v)
+    assert not any("verdict" in x for x in note_problems("No change: 320.", ["320"], [], "Alpha revenue 2023"))
+    llm = FakeLLM([route("company_snapshot", company="A", year=2023)])
+    r = Agent(con, llm, write=False).ask(q)
+    assert r.kind == "answer" and r.text.startswith("Folio does not judge whether a company will fail")
+    # five years asked (2019-2023); the fixture starts in 2020, so the answer begins there and says so
+    assert r.params["from_year"] == 2020 and r.params["to_year"] == 2023 and r.params["year"] is None
+
+
 def test_english_only_release_says_so_to_a_greek_question(con, monkeypatch):
     """Owner, 2026-11-30: the release is English only; a question in Greek is told so, with no model call, and the
     conversation goes on; an English question naming a Greek company is answered in English."""
@@ -142,8 +190,13 @@ def test_a_question_back_is_always_in_the_readers_language(con):
     """2026-11-30: "Transform them to dollars" was asked back in Greek."""
     ask = {"action": "ask_back", "template": None, "params": {}, "decline_reason": None,
            "ask": "Παρακαλώ διευκρινίστε ποια δεδομένα θέλετε να μετατραπούν σε δολάρια."}
-    r = Agent(con, FakeLLM([ask]), write=False).ask("Transform them to dollars")
+    r = Agent(con, FakeLLM([ask, ask]), write=False).ask("Transform them to dollars")
     assert r.kind == "ask_back" and r.text == "Could you say which company and which figure you mean?"
+    # 2026-12-04: asked once more first, told the language, and it may answer ("Aston Martin stock price")
+    llm = FakeLLM([dict(ask, ask="Ποια εταιρεία;"), route("metric_trend", company="A", metric="revenue", from_year=2023,
+                                                         to_year=2023)])
+    r = Agent(con, llm, write=False).ask("Alpha revenue 2023")
+    assert r.kind == "answer" and "wrong language" in llm.sent[1][2] and r.route["first_try"]["action"] == "ask_back"
     ok = dict(ask, ask="Which figures should I convert to dollars?")
     assert Agent(con, FakeLLM([ok]), write=False).ask("Transform them to dollars").text == ok["ask"]
 
@@ -622,3 +675,13 @@ def test_the_currency_button_changed_in_a_conversation(con):
     assert r4.params["currency"] == "USD"
     r5 = ag.follow("and for 2023 alone", r4, currency="GBP")         # the button changed: it wins
     assert r5.params["currency"] == "GBP" and r5.currency_asked is None
+
+
+def test_a_sector_list_keeps_the_one_the_question_names():
+    """N07, 2026-12-02: "US technology companies" -> ['Technology', 'Communication Services'], refused, asked back."""
+    from agent.agent import _steer
+    plan = {"template": "group_trend", "params": {"metric": "operating_margin", "country": "US",
+                                                  "sector": ["Technology", "Communication Services"]}}
+    assert _steer(plan, "Median operating margin of US technology companies from 2020 to 2024")["params"]["sector"] == "Technology"
+    both = _steer(plan, "Technology and communication services companies' margin")["params"]["sector"]
+    assert both == ["Technology", "Communication Services"]                  # both named: left to the check

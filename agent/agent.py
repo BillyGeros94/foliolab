@@ -223,6 +223,7 @@ class Reply:
     interprets: "Reply | None" = None                # an interpretation: the answer it is about
     currency_asked: str | None = None                # a currency the conversation named in words ('USD'), for follow-ups
     button: str = "EUR"                              # the display currency set when this reply was made
+    chosen: dict = field(default_factory=dict)       # names confirmed in this conversation: {"ubisoft": full name}
 
     @property
     def answers(self) -> list:
@@ -231,6 +232,15 @@ class Reply:
     @property
     def rows(self):
         return self.answer.rows if self.answer is not None and self.kind == "answer" else []
+
+
+def apply_chosen(question: str, chosen: dict) -> str:
+    """A name confirmed earlier in the conversation, written short again ("Ubisoft"), read as the company confirmed;
+    left alone where the question already writes the full name."""
+    for short, full in chosen.items():
+        if full.lower() not in question.lower():
+            question = re.sub(rf"(?<![\w-]){re.escape(short)}(?![\w-])", lambda _: full, question, flags=re.I)
+    return question
 
 
 MODES = ("both", "templates", "sql")
@@ -294,7 +304,9 @@ class Agent:
             elif prev is not None:
                 r.context = prev.context
             r.question = prev.question if prev is not None else ""
+            r.chosen = dict(prev.chosen) if prev is not None else {}
             return r
+        chosen = dict(prev.chosen) if prev is not None else {}
         if prev is not None and prev.kind == "ask_back" and prev.ambiguous and len(prev.options) == 1:
             # "Do you mean Nvidia?" answered in words (2026-11-30: "yes" took the misspelt name's place and the question
             # read "yes revnue in 2024"); a no asks which company, keeping the question
@@ -304,6 +316,12 @@ class Agent:
                 r = Reply("ask_back", say("which_then", language(prev.question)), ambiguous=prev.ambiguous)
                 r.question, r.context = prev.question, prev.context
                 return r
+        if prev is not None and prev.kind == "ask_back" and prev.ambiguous:
+            # a name the reader picked is kept for the conversation (2026-12-04, the owner: "Do you mean Ubisoft
+            # Entertainment SA?" was asked at every question): later questions read it as the name confirmed
+            pick = next((o for o in prev.options if o.lower() == question.lower()), None)
+            if pick is not None:
+                chosen[prev.ambiguous.lower()] = pick
         if prev is not None:
             if prev.kind == "ask_back" and prev.ambiguous:
                 question = re.sub(re.escape(prev.ambiguous), question, prev.question, count=1, flags=re.I)
@@ -315,8 +333,11 @@ class Agent:
                        "params": {k: v for k, v in prev.params.items() if v is not None}, "companies": prev.companies}
             else:
                 ctx = prev.context
+        question = apply_chosen(question, chosen)
         if prev is not None and prev.kind == "answer" and prev.answers and EXPLAIN.match(question):
-            return self._explain(question, prev)
+            r = self._explain(question, prev)
+            r.chosen = chosen
+            return r
         # the currency (2026-12-01, the owner: "what if I alter it during a chat"): a currency the question names; else
         # one an earlier question of this conversation named, while the button is unchanged; else the button. The
         # router copies the previous turn's currency, so a changed button was ignored by a follow-up ("and BP?").
@@ -325,11 +346,12 @@ class Agent:
         self.asked_now = bool(CURRENCY_ASKED.search(question))
         self.carry = (prev.currency_asked if prev is not None and prev.kind == "answer" and prev.button == button
                       else None)
-        key = (question.lower(), json.dumps(ctx, sort_keys=True, default=str), self.currency, self.carry)
+        key = (question.lower(), json.dumps(ctx, sort_keys=True, default=str), self.currency, self.carry,
+               json.dumps(chosen, sort_keys=True))
         if key in self._cache:
             return self._cache[key]
         reply = self._answer(question, ctx)
-        reply.question, reply.context, reply.button = question, ctx, button
+        reply.question, reply.context, reply.button, reply.chosen = question, ctx, button, chosen
         if reply.kind == "answer":
             reply.currency_asked = ((reply.params.get("currency") or "EUR") if self.asked_now else self.carry)
         if reply.kind != "busy":
@@ -373,6 +395,24 @@ class Agent:
                 reply = busy_reply(e, question)
             reply.companies = companies
             return self._done(reply, t0, calls0, tok0)
+        places = [("country", c) for c in res.countries] + [("region", g) for g in res.regions] + \
+                 [("group", g) for g in res.groups]
+        if not companies and len(places) == 1 and not (res.sectors or res.banks) and language(question) == "en" \
+                and MACRO_HELD.search(question):
+            # "What macro economic data do you have for Greece?" (2026-12-04): the router asked back, in Greek
+            p = {places[0][0]: places[0][1], "by": "indicator"}
+            try:
+                ans = run(self.con, self.vals, "coverage", p)
+            except ParamError:
+                ans = None
+        else:
+            ans = None
+        if ans is not None:
+            kind = "answer" if ans.kind == "answer" else "decline"
+            reply = Reply(kind, ans.text, template="coverage", params=ans.params, answer=ans,
+                          route={"action": "template", "template": "coverage", "params": p, "quick": "economic data held"})
+            reply.companies = companies
+            return self._done(reply, t0, calls0, tok0)
         if previous and previous.get("template"):  # the previous template first: follow-ups usually keep it
             cands = [previous["template"]] + [c for c in cands if c != previous["template"]]
             quick = self._period_follow_up(question, previous)
@@ -389,6 +429,9 @@ class Agent:
             reply = busy_reply(e, question)
         except ValueError as e:                     # a reply the model could not get right twice: never a crash
             reply = Reply("ask_back", say("rephrase", language(question)), route={"error": str(e)[:300]})
+        j = judgement(question)
+        if j and reply.kind == "answer":            # no verdict, ever: our line first, then the figures (D120)
+            reply.text = say(f"judge_{j}", language(question)) + " " + reply.text
         reply.companies = companies
         return self._done(reply, t0, calls0, tok0)
 
@@ -437,7 +480,19 @@ class Agent:
                 # the model's own question, only in the reader's language (2026-11-30: "Transform them to dollars"
                 # was asked back in Greek); otherwise our own words
                 ask = route["ask"]
-                if not ask or written_in_greek(ask) != (language(question) == "el"):
+                wrong = not ask or written_in_greek(ask) != (language(question) == "el")
+                if wrong and ask and attempt == 0:
+                    # 2026-12-04: "Aston Martin stock price" was asked back in Greek and got our "which company and
+                    # which figure?", both named; once more, told so, and it usually answers
+                    lang = "Greek" if language(question) == "el" else "English"
+                    first = {**route, "problems": ["asked back in the wrong language"]}
+                    text, _ = self.llm.chat(ROUTER, system, user + f"\nYour last reply asked back in the wrong language. "
+                                            f"The question is in {lang}: answer it with a template if one fits; ask "
+                                            f"back only if it cannot be answered, in {lang}.", self.router_tokens,
+                                            reasoning=self.reasoning)
+                    route = {**parse_reply(text), "first_try": first}
+                    continue
+                if wrong:
                     ask = say("which_what", language(question))
                 return Reply("ask_back", ask, route=route)
             if action == "sql":
@@ -481,6 +536,9 @@ class Agent:
                 first = done[0]
                 if len(done) == 1 and not gaps:
                     text = self._write(question, first) if self.write and first.template in WRITE else first.text
+                    tail = re.search(r" Also \d+ economic indicators for .*$", first.text or "")
+                    if tail and tail.group().strip() not in text:     # the economic data a place has: never dropped
+                        text = text.rstrip() + tail.group()
                 else:
                     text = " ".join([a.text for a in done] + [g.text for g in gaps])
                 return Reply("answer", text, template=first.template, params=first.params, answer=first,
@@ -599,6 +657,9 @@ class Agent:
                 f"Observations: {' '.join(obs) or 'none'}\nThe plain answer: {ans.text}\n"
                 f"How to write it: answer in one sentence, then at most {n - 1} sentence{'s' if n - 1 != 1 else ''} of "
                 f"interpretation{' (none if there is nothing to add)' if n == 1 else ''}. {shape}"
+                + (" The question asks for a judgement the data cannot make (D120): never answer yes or no, never say "
+                   "whether the company is failing, going bankrupt, a bubble, overvalued or undervalued; begin with "
+                   "the figures and say only what they show." if judgement(question) else "")
                 + in_language(language(question)))
         if BRIEF.search(question) and not CLAIM_WORDS.search(question):
             return plain                                 # "briefly" and no claim to check: our sentence, no model call
@@ -716,6 +777,14 @@ def _steer(plan: dict, question: str, today: date | None = None) -> dict:
     (the growth template), not the amounts; "profits" are net income unless the question names another profit; a
     year the question never stated, this year or later, is dropped for the latest year the data holds."""
     template, p = plan.get("template"), dict(plan.get("params") or {})
+    if isinstance(p.get("sector"), list) and len(p["sector"]) > 1:
+        # "US technology companies" came back as ['Technology', 'Communication Services'] (N07, 2026-12-02) and was
+        # asked back: the one sector the question names is kept; none or several named: left to the check
+        # by the word's first four letters, so "tech" names Technology ("tech and energy": two named, left alone)
+        named = [s for s in p["sector"] if isinstance(s, str) and s.strip()
+                 and re.search(r"\b" + re.escape(s.split()[0].lower()[:4]), question.lower())]
+        if len(named) == 1:
+            p["sector"] = named[0]
     if p.get("metric") == "profit_before_tax" and PROFIT.search(question) and not OTHER_PROFIT.search(question):
         p["metric"] = "net_income"
     years = YEAR.findall(question)
@@ -730,6 +799,10 @@ def _steer(plan: dict, question: str, today: date | None = None) -> dict:
         p["to_year"] = p["from_year"]             # "in 2024" is that year, not 2024 to the latest (S03)
     elif len(years) == 1 and OPEN_START.search(question) and p.get("from_year") == int(years[0]) == p.get("to_year"):
         p["to_year"] = None                       # "since 2021", "από το 2021": from that year to the latest, not one year
+    if template == "company_snapshot" and judgement(question) == "health" and not years and p.get("from_year") is None:
+        # "Is Ubisoft failing?": a company's health is a trend, so five years, never one (D120)
+        p["from_year"], p["to_year"] = (p.get("year") or this_year - 1) - 4, p.get("year")
+        p["year"] = None
     if template == "metric_trend" and GROWTH.search(question) and p.get("company"):
         template = "growth_compare"
         p = {"companies": [p["company"]], "metric": p.get("metric"), "from_year": p.get("from_year"),
@@ -804,7 +877,40 @@ def note_problems(text: str, sources: list[str], obs: list[str], question: str, 
     m = unstated_multiple(text, sources + obs + [question])
     if m:
         out.append(f"a multiple in words ('{m}') the observations do not state: use their 'N times' figure")
+    if judgement(question) and (VERDICT.match(text) or JUDGED.search(text) or
+                                (judgement(question) == "value" and JUDGED_VALUE.search(text))):
+        out.append("a verdict on the question's judgement (yes or no, bankrupt, failing, a bubble, overvalued...): "
+                   "state only what the figures show")
     return out
+
+
+# judgement questions (2026-12-04, the owner: "is Ubisoft failing, is Aston Martin going bankrupt, is Nvidia a bubble
+# ... how should they be handled?"; D120): never a verdict or a prediction. The figures that bear on it, after one
+# plain line of ours; the writer's note may not answer yes or no or use the judgement's words ("Is Aston Martin going
+# bankrupt?" was answered "No." over a net loss of EUR 575.6 m)
+JUDGE_HEALTH = re.compile(r"\b(bankrupt\w*|insolven\w*|go(es|ing)?\s+(bust|under|broke)|fail(s|ing)?|collaps\w*|"
+                          r"surviv\w*|in\s+trouble|doomed|dying|sinking|healthy|financially\s+(sound|strong|stable|weak))\b",
+                          re.I)
+JUDGE_VALUE = re.compile(r"\b(bubble|over-?valued|under-?valued|over-?priced|over-?hyped)\b", re.I)
+VERDICT = re.compile(r"\s*(yes|no|not\s+(yet|really|necessarily|at\s+all)|unlikely|likely|probably|certainly|definitely|"
+                     r"absolutely)\b", re.I)
+# a valuation verdict in other words (2026-12-04: "Is Nvidia a bubble?": "multiples remain high relative to peers ...
+# a continued premium"): the multiples are stated, never weighed
+JUDGED_VALUE = re.compile(r"\b(elevated|premium|stretched|frothy|lofty|rich|cheap|expensive|justif\w*|attractive|"
+                          r"(remains?|stays?|looks?|appears?|seems?)\s+(high|low)|high(er)?\s+(relative|compared)|"
+                          r"low(er)?\s+(relative|compared))\b", re.I)
+JUDGED = re.compile(r"\b(bankrupt\w*|insolven\w*|bubble|over-?valu\w*|under-?valu\w*|over-?priced|doomed|collaps\w*|"
+                    r"surviv\w*|distress\w*|fail\w*|(un)?healthy)\b", re.I)
+
+
+def judgement(question: str) -> str:
+    """'health' (failing, bankrupt), 'value' (a bubble, overvalued) or '': a judgement the data cannot make."""
+    return "value" if JUDGE_VALUE.search(question) else "health" if JUDGE_HEALTH.search(question) else ""
+
+
+# "What macro economic data do you have for Greece?": the economic indicators held (coverage by indicator)
+MACRO_HELD = re.compile(r"^(?=.*\b(macro\w*|econom\w*|indicators?)\b)(?=.*\b(have|hold|holds|cover\w*|available|offer|got|"
+                        r"is\s+there|are\s+there)\b)", re.I)
 
 
 def nearest_id(c: str, allowed) -> str | None:
@@ -910,6 +1016,14 @@ SAY = {
                   "Ποιες χώρες εννοείτε με τον όρο «{g}»; Οι πάροχοι δεικτών (MSCI, FTSE, S&P) δεν τις ορίζουν το ίδιο· "
                   "πείτε μου τις χώρες ή μια περιοχή και θα απαντήσω για αυτές."),
     "do_you_mean": ("Do you mean {x}?", "Εννοείτε την {x};"),
+    "judge_health": ("Folio does not judge whether a company will fail or go bankrupt; these are the figures that "
+                     "bear on it.",
+                     "Το Folio δεν κρίνει αν μια εταιρεία θα καταρρεύσει ή θα χρεοκοπήσει· αυτά είναι τα στοιχεία που "
+                     "σχετίζονται με το ερώτημα."),
+    "judge_value": ("Folio does not judge whether a share is a bubble or mispriced; these are the valuation figures "
+                    "that bear on it.",
+                    "Το Folio δεν κρίνει αν μια μετοχή είναι φούσκα, υπερτιμημένη ή υποτιμημένη· αυτοί είναι οι δείκτες "
+                    "αποτίμησης που σχετίζονται με το ερώτημα."),
     "which_one": ('Which "{t}" do you mean: {xs}?', "Ποια εννοείτε με το «{t}»: {xs};"),
     "no_template": ("None of my fixed analyses fits that question.",
                     "Καμία από τις έτοιμες αναλύσεις μου δεν ταιριάζει σε αυτή την ερώτηση."),

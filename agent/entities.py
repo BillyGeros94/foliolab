@@ -55,6 +55,7 @@ european europe greek greece us usa american british uk tech technology energy o
 telecom insurance real estate property industrial industrials materials mining financial financials consumer
 target block match global international general national new one two three four five ten hellenic
 every ever always never often again still within without across among per whose whether instead
+macro macroeconomic macroeconomics
 rise rose risen rising fall fell fallen falling increase increased decrease decreased change changed higher lower
 """.split())
 # ("every" was read as a typo of Evergy, 2026-12-01: "Which Greek companies grew revenue every year from 2021 to 2024"
@@ -151,6 +152,29 @@ GREEK_COMMON = {
     "Βιοχάλκο": "LEI:549300U0BOLVY36TGJ31", "ΕλβαλΧάλκορ": "LEI:213800EYWS2GY56AWP42",
     "Optima": "LEI:2138008NSD1X1XFUK750", "Τζάμπο": "LEI:549300TGIVUUMY40MZ05",
 }
+# the short names readers use for well-known companies whose filed name only begins with them (reviewed 2026-12-04, D121:
+# "Ubisoft" was asked back at every question as "Do you mean Ubisoft Entertainment SA?"). Only a word that means this
+# one company in finance; first words that are also other companies' names stay asked back ("Vertex", "Marathon",
+# "Phillips", "Cadence", "Hewlett", "Western"), as does any other single word (a name confirmed once is kept for the
+# rest of the conversation: agent.apply_chosen)
+BRANDS = {
+    "Ubisoft": "LEI:969500I7C8V1LBIMSM05", "Piraeus": "LEI:M6AD1Y1KW32H8THQ6F76", "Metlen": "LEI:213800KT8MEUJEJ2KW41",
+    "Aegean": "LEI:213800VI8OH5EJM18L21", "Sarantis": "LEI:21380078FJXYHFE8KP46",
+    "Anheuser-Busch": "LEI:5493008H3828EMEXB082", "AB InBev": "LEI:5493008H3828EMEXB082",
+    "Lloyds": "LEI:549300PPXHEU2JF0AM85",
+    "Mizuho": "EDINET:E03615", "Chugai": "EDINET:E00932", "Murata": "EDINET:E01914",
+    "Eli Lilly": "CIK:59478", "Lilly": "CIK:59478", "Micron": "CIK:723125", "Palantir": "CIK:1321655",
+    "Procter": "CIK:80424", "P&G": "CIK:80424", "Goldman": "CIK:886982", "Arista": "CIK:1596532",
+    "Gilead": "CIK:882095", "Dell": "CIK:1571996", "McDonald": "CIK:63908", "McDonalds": "CIK:63908",
+    "Abbott": "CIK:1800", "NextEra": "CIK:753308", "Lockheed": "CIK:936468", "Spotify": "CIK:1639920",
+    "Marvell": "CIK:1835632", "Seagate": "CIK:1137789", "Petrobras": "CIK:1119639", "Marriott": "CIK:1048286",
+    "Regeneron": "CIK:872589", "Valero": "CIK:1035002", "Mondelez": "CIK:1103982", "Elevance": "CIK:1156039",
+    "Itau": "CIK:1132597", "Moody": "CIK:1059556", "Colgate": "CIK:21665", "Northrop": "CIK:1133421",
+    "Suncor": "CIK:311337", "Honeywell": "CIK:773840", "Manulife": "CIK:1086888", "Robinhood": "CIK:1783879",
+    "Barrick": "CIK:756894", "Truist": "CIK:92230", "Agilent": "CIK:1090872", "Cenovus": "CIK:1475260",
+    "Ford": "CIK:37996", "Keurig": "CIK:1418135", "Motorola": "CIK:68505", "Freeport": "CIK:831259",
+    "Occidental": "CIK:797468", "Idexx": "CIK:874716", "Becton": "CIK:10795", "Thermo Fisher": "CIK:97745",
+}
 # macro indicators (D97, phase 5b step 1): English phrases matched whole, longest first ("gdp growth" before "gdp");
 # Greek by the start of the word after transliteration (case endings vary: πληθωρισμός, πληθωρισμού)
 INDICATOR_WORDS = {
@@ -182,6 +206,7 @@ CAPITALISED_ONLY = set("""
 action admiral appear ball capital compass conduit crescent delta everest flex fox future gym high humble hunter hunting
 ideal investor kid less man moment momentum news noble note option opus orange personal pierce prim princes profile
 quest rank reach record saga sage signify sol solar text triad unite vale wise zest mosaic booking amigo apetit
+moody ford dell freeport
 """.split())
 PLACE_KEY = {w: (kind, key) for kind, d in (("country", DEMONYMS), ("region", REGIONS), ("group", GROUP_NAMES),
                                              ("sector", SECTORS))
@@ -295,7 +320,7 @@ class Resolver:
             words = n.split()
             for k in range(1, len(words)):
                 self.first.setdefault(" ".join(words[:k]), set()).add(cid)
-        for greek, cid in GREEK_COMMON.items():          # the names Greeks use, not the filed legal names
+        for greek, cid in (GREEK_COMMON | BRANDS).items():   # the names readers use, not the filed legal names
             if cid in self.names:
                 for key in {norm(greek, legal=False), norm(greek, legal=False).replace(" ", "")}:
                     if key:
@@ -423,7 +448,7 @@ class Resolver:
         # countries, regions, sectors, banks: only from words no company name used
         text = " " + " ".join(place_word(w) for w, u in zip(words, used) if not u) + " " + " ".join(claimed) + " "
         text = self._groups(text, r)                      # groups first: "Southern Europe" is not all of Europe
-        text = self._greek(text, r)
+        text = self._greek(text, r, greek_words)
         # countries and continents together, the longest words first, each taking its words: "North America" is the
         # continent, not also "America" (the US); "South African" is the country, not also "African" (the continent)
         place_text = text
@@ -494,9 +519,11 @@ class Resolver:
         return text
 
     @staticmethod
-    def _greek(text: str, r: Resolution) -> str:
+    def _greek(text: str, r: Resolution, written: set | None = None) -> str:
         """Greek place words after transliteration, by the start of the word (Greek case endings vary): groups
-        ("σκανδιναβικές", "Δυτική Ευρώπη"), countries ("γερμανικές", "ΗΠΑ") and continents ("ευρωπαϊκές")."""
+        ("σκανδιναβικές", "Δυτική Ευρώπη"), countries ("γερμανικές", "ΗΠΑ") and continents ("ευρωπαϊκές"). One-word
+        starts only for words written in Greek letters (written; None: every word): English "indicators" began like
+        "ινδικές" and was India (2026-12-04)."""
         def starts(start: str) -> str:
             *head, last = start.split()
             return r"(?<= )" + "".join(re.escape(h) + r"\w* " for h in head) + re.escape(last) + r"\w*(?= )"
@@ -517,7 +544,7 @@ class Resolver:
                     r.regions.append(region)
                 text = re.sub(starts(start), "", text)
         for w in text.split():
-            if w.startswith(GREEK_NOT_PLACES):
+            if w.startswith(GREEK_NOT_PLACES) or (written is not None and w not in written):
                 continue
             code = next((c for s, c in GREEK_COUNTRIES if w.startswith(s)), None)
             if code and code not in r.countries:
